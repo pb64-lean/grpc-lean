@@ -1,0 +1,86 @@
+load("@rules_lean//lean:defs.bzl", "lean_binary")
+load("@rules_proto//proto:defs.bzl", "proto_library")
+load("//:defs.bzl", "lean_proto_library")
+
+package(default_visibility = ["//visibility:private"])
+
+# The upstream protobuf conformance runner drives `testee` with the binary
+# proto3 cases of `TestAllTypesProto3`. JSON and text-format cases, and the
+# proto2 and editions test messages, are reported as skipped.
+
+MODULE_PREFIX = "ConformanceProto"
+
+[
+    lean_proto_library(
+        name = name + "_lean_proto",
+        module_prefix = MODULE_PREFIX,
+        proto = "@protobuf//:" + name + "_proto",
+    )
+    for name in [
+        "any",
+        "field_mask",
+        "struct",
+        "wrappers",
+    ]
+]
+
+lean_proto_library(
+    name = "conformance_lean_proto",
+    module_prefix = MODULE_PREFIX,
+    proto = "@protobuf//conformance:conformance_proto",
+)
+
+# Copied from the pinned protobuf release, whose own target is not visible to
+# other modules. Keep it in step with the `protobuf` version in MODULE.bazel.
+proto_library(
+    name = "test_messages_proto3_proto",
+    srcs = ["google/protobuf/test_messages_proto3.proto"],
+    strip_import_prefix = "/conformance",
+    deps = [
+        "@protobuf//:any_proto",
+        "@protobuf//:duration_proto",
+        "@protobuf//:field_mask_proto",
+        "@protobuf//:struct_proto",
+        "@protobuf//:timestamp_proto",
+        "@protobuf//:wrappers_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "test_messages_proto3_lean_proto",
+    module_prefix = MODULE_PREFIX,
+    proto = ":test_messages_proto3_proto",
+    proto_deps = [
+        ":any_lean_proto",
+        ":field_mask_lean_proto",
+        ":struct_lean_proto",
+        ":wrappers_lean_proto",
+    ],
+)
+
+lean_binary(
+    name = "testee",
+    testonly = True,
+    srcs = ["Testee.lean"],
+    strip_module_prefix = "conformance",
+    deps = [
+        ":conformance_lean_proto",
+        ":test_messages_proto3_lean_proto",
+    ],
+)
+
+sh_test(
+    name = "conformance_test",
+    size = "medium",
+    srcs = ["run_conformance.sh"],
+    args = [
+        "$(rootpath @protobuf//conformance:conformance_test_runner)",
+        "$(rootpath :testee)",
+        "$(rootpath failure_list.txt)",
+    ],
+    data = [
+        "failure_list.txt",
+        ":testee",
+        "@protobuf//conformance:conformance_test_runner",
+    ],
+)

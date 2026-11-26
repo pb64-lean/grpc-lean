@@ -529,6 +529,10 @@ def generate_code (request : CodeGeneratorRequest) : ExceptT String IO CodeGener
           , "open Protobuf Encoding"
           , "open scoped Protobuf.Notation"
           , ""
+          -- Messages with many fields elaborate to deeply nested terms.
+          , "set_option maxRecDepth 16384"
+          , "set_option maxHeartbeats 0"
+          , ""
           ]
     let contentParts := #[body, descriptors, services].filter (fun part => !part.isEmpty)
     let r := header ++ String.intercalate "\n\n" contentParts.toList

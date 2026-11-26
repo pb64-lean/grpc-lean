@@ -1,0 +1,47 @@
+diff --git a/ruby/defs.bzl b/ruby/defs.bzl
+--- a/ruby/defs.bzl
++++ b/ruby/defs.bzl
+@@ -1,24 +1,9 @@
+-"""Wrapper around internal_ruby_proto_library to supply our rules_ruby"""
++"""Ruby rules are a development-only dependency of this module, so packages
++that mention them cannot be loaded by a dependent module. These stand-ins omit
++the Ruby targets."""
+ 
+-load("@rules_ruby//ruby:defs.bzl", "rb_library")
+-load("//:protobuf.bzl", _internal_ruby_proto_library = "internal_ruby_proto_library")
++def internal_ruby_proto_library(name, **kwargs):
++    pass
+ 
+-def internal_ruby_proto_library(
+-        name,
+-        **kwargs):
+-    """Bazel rule to create a Ruby protobuf library from proto source files
+-
+-    NOTE: the rule is only an internal workaround to generate protos. The
+-    interface may change and the rule may be removed when bazel has introduced
+-    the native rule.
+-
+-    Args:
+-      name: the name of the ruby_proto_library.
+-      **kwargs: other keyword arguments that are passed to rb_library.
+-
+-    """
+-    _internal_ruby_proto_library(
+-        name,
+-        rb_library,
+-        **kwargs
+-    )
++def rb_binary(name, **kwargs):
++    pass
+diff --git a/conformance/BUILD b/conformance/BUILD
+--- a/conformance/BUILD
++++ b/conformance/BUILD
+@@ -12,7 +12,7 @@ load("@rules_cc//cc:cc_test.bzl", "cc_test")
+ load("@rules_cc//cc:defs.bzl", "cc_binary", "objc_library")
+ load("@rules_java//java:defs.bzl", "java_binary")
+ load("@rules_python//python:py_binary.bzl", "py_binary")
+-load("@rules_ruby//ruby:defs.bzl", "rb_binary")
++load("//ruby:defs.bzl", "rb_binary")
+ load(
+     "//:protobuf.bzl",
+     "internal_csharp_proto_library",

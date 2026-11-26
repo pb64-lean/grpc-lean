@@ -1,4 +1,5 @@
 exports_files([
+    "protobuf_conformance_runner.patch",
     "rules_lean_deployment_target.patch",
     "rules_lean_ir_signature.patch",
     "tls13_lean_4_35.patch",

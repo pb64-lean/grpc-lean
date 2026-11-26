@@ -72,6 +72,14 @@ register_toolchains("@nix_cc_toolchains//:all", dev_dependency = True)
 bazel_dep(name = "rules_proto", version = "7.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.17")
 bazel_dep(name = "protobuf", version = "33.4")
+# Lets this module build the upstream conformance runner for its own tests; the
+# runner's package otherwise needs Ruby rules that only exist when protobuf is
+# the root module. Applies only when this module is the root.
+single_version_override(
+    module_name = "protobuf",
+    patch_strip = 1,
+    patches = ["//build:protobuf_conformance_runner.patch"],
+)
 bazel_dep(name = "zlib", version = "1.3.1.bcr.5")
 bazel_dep(name = "grpc-proto", version = "0.0.0-20240627-ec30f58")
 # 1.62.2's extension refers to protobuf's removed javalite repository. This
