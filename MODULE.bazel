@@ -21,18 +21,17 @@ module(
 bazel_dep(name = "rules_lean", version = "0.1.0")
 git_override(
     module_name = "rules_lean",
-    commit = "767cb45fdfd7019193caf726be619c13299fcf58",
+    commit = "745d47536de57720ed4e3e92a908bce94dcacbeb",
     remote = "https://github.com/pb64-lean/rules_lean-priv.git",
 )
 
+# HTTP/2 framing, HPACK, and the shared transport runtime. Private successor of
+# the archived public repository, like rules_lean above.
 bazel_dep(name = "http2-lean", version = "0.1.0", repo_name = "http2_lean")
-archive_override(
+git_override(
     module_name = "http2-lean",
-    integrity = "sha256-GhJ4sgNpK6ny0QvhjfmcUx0nlb6uVogY8wJYkJp91Ng=",
-    strip_prefix = "http2-lean-6ab07dd24d35a2bcef1cdefadba4c2bd6dd640f7",
-    urls = [
-        "https://github.com/pb64-lean/http2-lean/archive/6ab07dd24d35a2bcef1cdefadba4c2bd6dd640f7.tar.gz",
-    ],
+    commit = "6ab07dd24d35a2bcef1cdefadba4c2bd6dd640f7",
+    remote = "https://github.com/pb64-lean/http2-lean-priv.git",
 )
 
 # Lean 4.35.0 compiler and standard library, built by Nix.
@@ -98,6 +97,6 @@ local_path_override(
 bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
 git_override(
     module_name = "tls13-lean",
-    commit = "f475373f5c46b9917d72089f37d1ee1062e58756",
+    commit = "e03f7f58c0f5edd57643f04633da349ca9b759ee",
     remote = "https://github.com/pb64-lean/tls13-lean-priv.git",
 )
