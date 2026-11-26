@@ -98,6 +98,6 @@ local_path_override(
 bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
 git_override(
     module_name = "tls13-lean",
-    commit = "17b71325d8f2fe56321dc9fb15b77c582a8117e2",
+    commit = "f475373f5c46b9917d72089f37d1ee1062e58756",
     remote = "https://github.com/pb64-lean/tls13-lean-priv.git",
 )
