@@ -5,6 +5,8 @@ name: ci
 # even when main is otherwise quiet.
 # NEVER add pull_request here: these jobs run on self-hosted runners.
 # examples/grpc_service is deliberately out of CI scope (no test targets).
+# rules_lean, tls13-lean, and http2-lean are fetched from private repositories
+# with the PB64_READ_TOKEN secret, which must be able to read them.
 
 on:
   push:
@@ -17,17 +19,24 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    uses: pb64-lean/.github/.github/workflows/bazel-ci.yml@main
+    uses: ./.github/workflows/hermetic-bazel.yml
+    secrets:
+      PB64_READ_TOKEN: ${{ secrets.PB64_READ_TOKEN }}
 
   interop:
     # Explicit target name runs it despite its `manual` tag. The client
     # deadline check is timing-sensitive under load; bazel-level retries
     # report transient losses as FLAKY while real breakage still fails.
     needs: test
-    uses: pb64-lean/.github/.github/workflows/bazel-ci.yml@main
+    uses: ./.github/workflows/hermetic-bazel.yml
     with:
       targets: "//examples/lean_proto:note_grpcurl_interop_test //examples/lean_proto:note_grpcurl_tls_interop_test"
       extra_args: "--test_env=TEST_GRPC_PORT=50153 --test_env=TEST_GRPC_TLS_PORT=50154 --flaky_test_attempts=3"
       timeout_minutes: 30
+    secrets:
+      PB64_READ_TOKEN: ${{ secrets.PB64_READ_TOKEN }}
