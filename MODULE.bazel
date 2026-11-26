@@ -15,21 +15,14 @@ module(
     compatibility_level = 1,
 )
 
-# Base Lean build rules. The patches preserve Lean 4.35 IR signatures and the
-# native deployment target.
+# Base Lean build rules, from the private successor of the archived public
+# repository. Fetching it needs GitHub credentials for the pb64-lean
+# organization.
 bazel_dep(name = "rules_lean", version = "0.1.0")
-archive_override(
+git_override(
     module_name = "rules_lean",
-    integrity = "sha256-uOKwWzQTFRRrLlL70Vl/LYGln6g+Kx7in5bGr01GkV8=",
-    patch_strip = 1,
-    patches = [
-        "//build:rules_lean_ir_signature.patch",
-        "//build:rules_lean_deployment_target.patch",
-    ],
-    strip_prefix = "rules_lean-945812c9b672f4eda9ac9ea87c2129d7a6842ce6",
-    urls = [
-        "https://github.com/pb64-lean/rules_lean/archive/945812c9b672f4eda9ac9ea87c2129d7a6842ce6.tar.gz",
-    ],
+    commit = "767cb45fdfd7019193caf726be619c13299fcf58",
+    remote = "https://github.com/pb64-lean/rules_lean-priv.git",
 )
 
 bazel_dep(name = "http2-lean", version = "0.1.0", repo_name = "http2_lean")
@@ -100,16 +93,11 @@ local_path_override(
 )
 
 # TLS 1.3 and HACL* cryptographic primitives used by direct TLS tests and the
-# shared transport dependency.
+# shared transport dependency. Private successor of the archived public
+# repository, like rules_lean above.
 bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
-archive_override(
+git_override(
     module_name = "tls13-lean",
-    integrity = "sha256-vgargdfA7hhiIIaXP14okda2Zo4nFRLus1nPVTfRvsc=",
-    # Retain the original do-elaboration semantics in the dependency's proofs.
-    patch_strip = 1,
-    patches = ["//build:tls13_lean_4_35.patch"],
-    strip_prefix = "tls13-lean-0c61f21f3f0e46aa8789cd10f4e03871d1c002db",
-    urls = [
-        "https://github.com/pb64-lean/tls13-lean/archive/0c61f21f3f0e46aa8789cd10f4e03871d1c002db.tar.gz",
-    ],
+    commit = "17b71325d8f2fe56321dc9fb15b77c582a8117e2",
+    remote = "https://github.com/pb64-lean/tls13-lean-priv.git",
 )

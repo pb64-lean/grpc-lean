@@ -18,8 +18,8 @@ package «rules-lean-grpc» where
   leanOptions := #[⟨`experimental.module, true⟩]
 
 require «tls13-lean» from git
-  "https://github.com/pb64-lean/tls13-lean.git" @
-  "0c61f21f3f0e46aa8789cd10f4e03871d1c002db"
+  "https://github.com/pb64-lean/tls13-lean-priv.git" @
+  "17b71325d8f2fe56321dc9fb15b77c582a8117e2"
 require «http2-lean» from git
   "https://github.com/pb64-lean/http2-lean.git" @
   "6ab07dd24d35a2bcef1cdefadba4c2bd6dd640f7"

@@ -417,9 +417,11 @@ authoritative build. The optional `tools/link-lean-nix-toolchain.sh` helper
 exposes the Nix build under the local alias `rules-lean-grpc-nix-4.35` for
 direct comparison or manual selection.
 
-The `rules_lean` and `tls13-lean` archives are patched for Lean 4.35 by the
-files under `build/`. A consuming root module needs the same overrides until
-those repositories carry the changes themselves.
+`rules_lean` and `tls13-lean` are pinned to commits of their private
+repositories (`pb64-lean/rules_lean-priv`, `pb64-lean/tls13-lean-priv`), which
+build with Lean 4.35 unpatched. Bazel fetches them with Git, so the build needs
+GitHub credentials for the organization, and a consuming root module needs the
+same two overrides. The archived public repositories stop before those commits.
 
 `bazel test //...` runs the hermetic suite: the upstream protobuf conformance
 suite (`//conformance`, binary proto3), the generated-codec unit tests, a check
