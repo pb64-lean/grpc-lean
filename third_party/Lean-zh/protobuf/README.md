@@ -17,6 +17,12 @@ Use the generator through `lean_proto_library` in the parent module. It is
 built and tested from there; this directory is a Bazel module only so that
 consumers can depend on the runtime without the gRPC library.
 
+`nixpkgs.nix`, `nixpkgs.json`, and the toolchain declaration in `MODULE.bazel`
+define Lean 4.31. Sibling repositories that have not moved to 4.35 load them
+from this module by label, and their lockfiles record that declaration, so they
+are kept unchanged. The parent module builds with the 4.35 definition under its
+own `nix/` directory.
+
 ## Generated code
 
 Each `.proto` file becomes one Lean module. Names follow the schema: package
