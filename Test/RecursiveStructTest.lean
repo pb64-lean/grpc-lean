@@ -48,7 +48,7 @@ def testRecursiveMapRoundTrip : IO Unit := do
     | throw (IO.userError "recursive map value changed oneof case")
   expectEq decodedNumber 42.5 "recursive map value did not round-trip"
   expectEq decodedStruct.«message» "nested recursive value"
-    "protobuf field matching a notation keyword did not round-trip"
+    "protobuf field named like a schema keyword did not round-trip"
 
 def testRecursiveMapMergeRightWins : IO Unit := do
   let left : _root_.test.recursive.Struct := {

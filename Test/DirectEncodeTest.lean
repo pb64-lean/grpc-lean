@@ -1,88 +1,16 @@
 import Protobuf.Encoding
-import Protobuf.Notation
-import Test.ImportedGeneratedChild
-import Test.LegacyChild
+import DirectEncodeProto.direct_encode
+
+/-!
+The direct encoder must produce exactly the bytes, and the errors, of the
+generic path that first builds a wire message. Each case compares
+`T.encode` with serializing `T.toMessageWithOptions`. The types come from
+`Test/direct_encode.proto`.
+-/
 
 open Protobuf Encoding
-open scoped Protobuf.Notation
 
-namespace DirectEncodeBazel
-
-message Widget {
-  uint64 id = 1;
-  string name = 2;
-  string sku = 3;
-  string description = 4;
-  uint32 quantity = 5;
-  uint64 owner_id = 6;
-}
-
-message ListWidgetsResponse {
-  repeated Widget widgets = 1;
-}
-
-message WidgetResponse {
-  Widget widget = 1;
-}
-
-message DeleteWidgetResponse {
-  bool deleted = 1;
-}
-
-oneof FallbackChoice {
-  int32 number = 10;
-  string text = 11;
-}
-
-message FallbackEnvelope {
-  int32 count = 1;
-  map<string, int32> labels = 2;
-  FallbackChoice choice = 0;
-  repeated Widget widgets = 3;
-}
-
-/- This parent is in the direct subset, while each nested child uses the
-generic fallback plan. -/
-message FallbackList {
-  repeated FallbackEnvelope entries = 1;
-}
-
-message ImportedGeneratedList {
-  repeated ImportedGenerated.Child children = 1;
-}
-
-message ImportedLegacyList {
-  repeated ImportedLegacy.LegacyChild children = 1;
-}
-
-message ImportedLegacyEnvelope {
-  ImportedLegacy.LegacyChild child = 1;
-}
-
-/- Alternate singular and repeated children so direct-plan setup errors must
-follow schema field order across both child container shapes. -/
-message InterleavedChildren {
-  Widget first = 1;
-  repeated Widget widgets = 2;
-  ImportedLegacy.LegacyChild legacy = 3;
-  repeated ImportedGenerated.Child generated = 4;
-  Widget last = 5;
-}
-
-/- Groups deliberately stay outside the bounded direct subset. -/
-message GroupEnvelope {
-  Widget widget = 1 [wired_as_group = true];
-}
-
-/- These four legal protobuf field names matched PB-02's first helper names.
-The remaining internal hook uses a component containing `$`, so all projections
-and the adopted direct encoder can coexist. -/
-message DirectHelperNameCollision {
-  string directPlanWithOptions = 1;
-  string directPlan = 2;
-  string encodeDirectWithOptions = 3;
-  string encodeDirect = 4;
-}
+namespace direct_encode
 
 def ofExcept {α} (result : Except ProtoError α) : IO α := do
   match result with
@@ -363,54 +291,17 @@ def testFallbackSemantics : IO Unit := do
   assertEq plan.size bytes.size "fallback child plan size"
 
 def testImportedChildren : IO Unit := do
-  let generated : ImportedGeneratedList := {
+  let list : ImportedChildList := {
     children := #[{ id := 7, label := "generated" }, { id := 128, label := "跨模块" }]
   }
   assertGenerated
-    (legacyEncodeWithOptions ImportedGeneratedList.toMessageWithOptions
-      EncodeOptions.default generated)
-    (ImportedGeneratedList.encode generated)
-    "imported generated direct child"
-
-  let legacy : ImportedLegacyList := {
-    children := #[{ id := 9, label := "legacy" }, { id := 16384, label := "fallback" }]
-  }
-  assertGenerated
-    (legacyEncodeWithOptions ImportedLegacyList.toMessageWithOptions
-      EncodeOptions.default legacy)
-    (ImportedLegacyList.encode legacy)
-    "imported conventional child without direct hook"
-
-  let legacyAbsent : ImportedLegacyEnvelope := default
-  assertGenerated
-    (legacyEncodeWithOptions ImportedLegacyEnvelope.toMessageWithOptions
-      EncodeOptions.default legacyAbsent)
-    (ImportedLegacyEnvelope.encode legacyAbsent)
-    "absent imported conventional singular child"
-  let legacyDefault : ImportedLegacyEnvelope := { child := some default }
-  assertGenerated
-    (legacyEncodeWithOptions ImportedLegacyEnvelope.toMessageWithOptions
-      EncodeOptions.default legacyDefault)
-    (ImportedLegacyEnvelope.encode legacyDefault)
-    "present default imported conventional singular child"
-  assertEq (← ofExcept (ImportedLegacyEnvelope.encode legacyDefault))
-    (ByteArray.mk #[0x0a, 0x00])
-    "fallback singular child must preserve explicit empty presence"
-  let legacyPresent : ImportedLegacyEnvelope := { child := some legacy.children[1]! }
-  assertGenerated
-    (legacyEncodeWithOptions ImportedLegacyEnvelope.toMessageWithOptions
-      EncodeOptions.default legacyPresent)
-    (ImportedLegacyEnvelope.encode legacyPresent)
-    "imported conventional singular child without direct hook"
+    (legacyEncodeWithOptions ImportedChildList.toMessageWithOptions
+      EncodeOptions.default list)
+    (ImportedChildList.encode list)
+    "child declared in another file"
 
 def invalidWidgetWith (fieldNumber : Nat) (value : ProtoVal) : Widget := {
   widgetCorpus[1]! with
-  «Unknown.Fields» := (Std.HashMap.emptyWithCapacity 1).insert fieldNumber #[value]
-}
-
-def invalidLegacyWith (fieldNumber : Nat) (value : ProtoVal) : ImportedLegacy.LegacyChild := {
-  id := 3
-  label := "invalid"
   «Unknown.Fields» := (Std.HashMap.emptyWithCapacity 1).insert fieldNumber #[value]
 }
 
@@ -418,7 +309,7 @@ def testInterleavedChildren : IO Unit := do
   let value : InterleavedChildren := {
     first := some widgetCorpus[1]!
     widgets := widgetCorpus.extract 2 4
-    legacy := some { id := 7, label := "legacy" }
+    fallback := some fallbackValue
     generated := #[{ id := 8, label := "generated" }]
     last := some widgetCorpus[4]!
     «Unknown.Fields» := richUnknownFields
@@ -455,11 +346,12 @@ def testInterleavedChildren : IO Unit := do
   assertGenerated firstLegacy (InterleavedChildren.encode firstInvalid)
     "singular-before-repeated field error ordering"
 
-  -- With fields 1 and 2 valid, the fallback singular field 3 must fail before
-  -- the direct singular field 5 and the parent's unknown fields.
+  -- With fields 1 and 2 valid, the generic-path singular field 3 must fail
+  -- before the direct singular field 5 and the parent's unknown fields.
   let legacyInvalid : InterleavedChildren := {
     value with
-    legacy := some (invalidLegacyWith 101 (.VARINT UInt64.size))
+    fallback := some { fallbackValue with
+      «Unknown.Fields» := (Std.HashMap.emptyWithCapacity 1).insert 101 #[.VARINT UInt64.size] }
     last := some (invalidWidgetWith 0 (.VARINT 1))
     «Unknown.Fields» := (Std.HashMap.emptyWithCapacity 1).insert 0 #[.VARINT 1]
   }
@@ -471,27 +363,6 @@ def testInterleavedChildren : IO Unit := do
   | .ok _ => throw (IO.userError "third interleaved error oracle unexpectedly succeeded")
   assertGenerated legacyThird (InterleavedChildren.encode legacyInvalid)
     "fallback-singular field-order error semantics"
-
-def testGroupFallback : IO Unit := do
-  let absent : GroupEnvelope := default
-  assertGenerated
-    (legacyEncodeWithOptions GroupEnvelope.toMessageWithOptions
-      EncodeOptions.default absent)
-    (GroupEnvelope.encode absent)
-    "absent group fallback"
-  let present : GroupEnvelope := {
-    widget := some { id := 1 }
-    «Unknown.Fields» := richUnknownFields
-  }
-  assertGenerated
-    (legacyEncodeWithOptions GroupEnvelope.toMessageWithOptions
-      EncodeOptions.default present)
-    (GroupEnvelope.encode present)
-    "group remains generic fallback"
-  let bare : GroupEnvelope := { widget := some { id := 1 } }
-  assertEq (← ofExcept (GroupEnvelope.encode bare))
-    (ByteArray.mk #[0x0b, 0x08, 0x01, 0x0c])
-    "group fallback must retain start/end-group wire tags"
 
 def testHelperNameCollision : IO Unit := do
   let value : DirectHelperNameCollision :=
@@ -515,9 +386,8 @@ def testDirectEncode : IO Unit := do
   testFallbackSemantics
   testImportedChildren
   testInterleavedChildren
-  testGroupFallback
   testHelperNameCollision
 
-end DirectEncodeBazel
+end direct_encode
 
-def main : IO Unit := DirectEncodeBazel.testDirectEncode
+def main : IO Unit := direct_encode.testDirectEncode

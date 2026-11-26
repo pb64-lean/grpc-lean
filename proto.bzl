@@ -86,7 +86,6 @@ def _lean_proto_generate_impl(ctx):
     args.add("--lean4_opt=lean4_prefix=" + module_prefix)
     if ctx.attr.reflection_descriptors_only:
         args.add("--lean4_opt=reflection_descriptors_only=true")
-    args.add("--lean4_opt=backend=" + ctx.attr.backend)
     if dep_module_entries:
         args.add("--lean4_opt=dep_modules=" + ";".join(dep_module_entries))
     args.add_all([src.path for src in proto_sources])
@@ -152,11 +151,6 @@ _lean_proto_generate = rule(
             default = False,
             doc = "Emit only embedded gRPC reflection descriptors.",
         ),
-        "backend": attr.string(
-            default = "plain",
-            doc = "\"plain\" emits ordinary Lean declarations; \"notation\" emits the protobuf notation.",
-            values = ["notation", "plain"],
-        ),
         "deps": attr.label_list(
             doc = "Codegen targets of other lean_proto_library targets whose protos this target imports.",
             providers = [_LeanProtoLibraryGenInfo],
@@ -189,7 +183,6 @@ def lean_proto_library(
         proto_deps = None,
         deps = None,
         visibility = None,
-        backend = "plain",
         **kwargs):
     """Generates protobuf Lean modules and builds them as a lean_library.
 
@@ -218,7 +211,6 @@ def lean_proto_library(
         # name, not the internal "<name>_gen" codegen target.
         module_prefix = module_prefix or _default_module_prefix(name),
         reflection_descriptors_only = False,
-        backend = backend,
         deps = [_gen_label(d) for d in (proto_deps or [])],
         visibility = visibility,
     )

@@ -1,0 +1,9 @@
+syntax = "proto3";
+
+package direct_encode_child;
+
+// A directly encoded message declared in another file than its parents.
+message Child {
+  uint64 id = 1;
+  string label = 2;
+}

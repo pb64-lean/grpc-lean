@@ -22,6 +22,32 @@ lean_test(
     size = "small",
 )
 
+# The generator reads descriptors through types it generated itself, so that
+# output is checked in. This test fails when it no longer matches what the
+# generator produces.
+GENERATED_GOOGLE_SOURCES = [
+    "@grpc_lean_protobuf//Protobuf/Google:descriptor.lean",
+    "@grpc_lean_protobuf//Protobuf/Google:duration.lean",
+    "@grpc_lean_protobuf//Protobuf/Google:plugin.lean",
+    "@grpc_lean_protobuf//Protobuf/Google:timestamp.lean",
+]
+
+sh_test(
+    name = "protobuf_generated_sources_test",
+    size = "small",
+    srcs = ["tools/check_generated_sources.sh"],
+    args = ["$(rootpath %s)" % source for source in GENERATED_GOOGLE_SOURCES] +
+           ["$(rootpaths @grpc_lean_protobuf//:google_protos_generated)"],
+    data = GENERATED_GOOGLE_SOURCES + ["@grpc_lean_protobuf//:google_protos_generated"],
+)
+
+sh_binary(
+    name = "update_protobuf_generated_sources",
+    srcs = ["tools/update_generated_sources.sh"],
+    args = ["$(rootpaths @grpc_lean_protobuf//:google_protos_generated)"],
+    data = ["@grpc_lean_protobuf//:google_protos_generated"],
+)
+
 proto_library(
     name = "recursive_struct_proto",
     srcs = ["Test/recursive_struct.proto"],
@@ -40,6 +66,62 @@ lean_test(
         ":recursive_struct_lean",
         "@grpc_lean_protobuf//:protobuf",
     ],
+)
+
+proto_library(
+    name = "proto3_codec_proto",
+    srcs = ["Test/proto3_codec.proto"],
+)
+
+lean_proto_library(
+    name = "proto3_codec_lean",
+    proto = ":proto3_codec_proto",
+    module_prefix = "Proto3CodecProto",
+)
+
+lean_test(
+    name = "proto3_codec_test",
+    srcs = ["Test/Proto3CodecTest.lean"],
+    deps = [
+        ":proto3_codec_lean",
+        "@grpc_lean_protobuf//:protobuf",
+        "@grpc_lean_protobuf_binary//:binary",
+    ],
+    size = "small",
+)
+
+proto_library(
+    name = "direct_encode_child_proto",
+    srcs = ["Test/direct_encode_child.proto"],
+)
+
+lean_proto_library(
+    name = "direct_encode_child_lean",
+    proto = ":direct_encode_child_proto",
+    module_prefix = "DirectEncodeProto",
+)
+
+proto_library(
+    name = "direct_encode_proto",
+    srcs = ["Test/direct_encode.proto"],
+    deps = [":direct_encode_child_proto"],
+)
+
+lean_proto_library(
+    name = "direct_encode_lean",
+    proto = ":direct_encode_proto",
+    module_prefix = "DirectEncodeProto",
+    proto_deps = [":direct_encode_child_lean"],
+)
+
+lean_test(
+    name = "direct_encode_test",
+    srcs = ["Test/DirectEncodeTest.lean"],
+    deps = [
+        ":direct_encode_lean",
+        "@grpc_lean_protobuf//:protobuf",
+    ],
+    size = "small",
 )
 
 proto_library(

@@ -1,6 +1,6 @@
 module
 
 public import Protobuf.Encoding
-public import Protobuf.Elab
-public import Protobuf.Notation
 public import Protobuf.Base64
+public import Protobuf.Internal.Desc
+public import Protobuf.WellKnown

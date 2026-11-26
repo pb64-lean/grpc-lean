@@ -1,76 +1,18 @@
 import Protobuf.Encoding
-import Protobuf.Notation
 import Binary.Hex
+import Proto3CodecProto.proto3_codec
+
+/-!
+Wire-level behaviour of generated proto3 codecs: defaults and presence,
+last-one-wins and merge rules, packed and unpacked repeated fields, maps,
+oneofs, unknown fields, and decode limits. The types come from
+`Test/proto3_codec.proto`.
+-/
 
 open Protobuf Encoding
-open scoped Protobuf.Notation
 
-namespace Proto3Bazel
-
-message Sub {
-  int32 id = 1;
-  string label = 2;
-}
-
-enum Color {
-  COLOR_UNSPECIFIED = 0;
-  RED = 1;
-  GREEN = 2;
-}
-
-oneof Choice {
-  int32 oneof_int32 = 22;
-  string oneof_string = 23;
-  Sub oneof_sub = 24;
-}
-
-message All {
-  int32 int32_field = 1;
-  string string_field = 2;
-  bool bool_field = 3;
-  bytes bytes_field = 4;
-  float float_field = 5;
-  double double_field = 6;
-  uint32 uint32_field = 7;
-  uint64 uint64_field = 8;
-  sint32 sint32_field = 9;
-  sint64 sint64_field = 10;
-  fixed32 fixed32_field = 11;
-  fixed64 fixed64_field = 12;
-  sfixed32 sfixed32_field = 13;
-  sfixed64 sfixed64_field = 14;
-  Color color = 15;
-  Sub sub = 16;
-  optional int32 opt_int32 = 17;
-  repeated int32 rep_int32 = 18 [packed = true];
-  repeated int32 rep_int32_unpacked = 19;
-  repeated Color rep_color = 20 [packed = true];
-  map<string, int32> map_str_int32 = 21;
-  Choice choice = 0;
-  repeated Sub rep_sub = 25;
-  repeated fixed32 rep_fixed32 = 26 [packed = true];
-  repeated fixed64 rep_fixed64 = 27 [packed = true];
-}
-
-message MaxFieldNumber {
-  int32 value = 536870911;
-}
-
-message RequiredAndDefault {
-  required int32 req_int32 = 1 [default = 0];
-  optional int32 opt_int32 = 2 [default = 7];
-}
-
-message StringBytesDefault {
-  string str_value = 1 [default = "hello"];
-  bytes bytes_value = 2 [default = "world"];
-}
-
-extend All {
-  optional int32 ext_int32 = 100;
-  repeated int32 ext_rep_int32 = 101 [packed = true];
-  optional Sub ext_sub = 102;
-}
+-- Sharing the schema's namespace lets `Sub` name the message, not the class.
+namespace proto3_codec
 
 def ofExcept {α} (e : Except ProtoError α) : IO α := do
   match e with
@@ -153,32 +95,6 @@ def testSubPresence : IO Unit := do
       assertEq v.label "z" "message field nested label mismatch"
   | none => throw (IO.userError "message field presence mismatch")
 
-def testRequiredAndDefaultPresence : IO Unit := do
-  let val : RequiredAndDefault := default
-  assertEq val.opt_int32 none "optional field with default should start absent"
-  let msg ← ofExcept (RequiredAndDefault.toMessage val)
-  ensure ((Message.getRecordsOf msg 1).size == 1) "required scalar should serialize even at default value"
-  ensure ((Message.getRecordsOf msg 2).isEmpty) "absent optional default should not serialize"
-  let withDefault : RequiredAndDefault := { val with opt_int32 := some 7 }
-  let withDefaultMsg ← ofExcept (RequiredAndDefault.toMessage withDefault)
-  ensure ((Message.getRecordsOf withDefaultMsg 2).size == 1) "present optional default should serialize"
-  let decoded ← ofExcept (RequiredAndDefault.fromMessage (Message.set Message.empty 1 (.VARINT 0)))
-  assertEq decoded.opt_int32 none "missing optional default should decode as absent"
-  match RequiredAndDefault.fromMessage Message.empty with
-  | .error (.missingRequiredField _) => pure ()
-  | .error err => throw (IO.userError s!"missing required scalar should report missingRequiredField, got {err}")
-  | .ok _ => throw (IO.userError "missing required scalar should fail")
-
-def testStringBytesDefaultLiterals : IO Unit := do
-  let val : StringBytesDefault := default
-  assertEq val.str_value "hello" "string default literal should not be interpreted as base64"
-  assertEq val.bytes_value "world".toUTF8 "bytes default literal should use literal UTF-8 bytes"
-  let msg ← ofExcept (StringBytesDefault.toMessage val)
-  ensure msg.records.isEmpty "fields equal to string/bytes defaults should not serialize"
-  let decoded ← ofExcept (StringBytesDefault.fromMessage Message.empty)
-  assertEq decoded.str_value "hello" "missing string field should decode to default literal"
-  assertEq decoded.bytes_value "world".toUTF8 "missing bytes field should decode to default literal"
-
 def testSingularLastWins : IO Unit := do
   let msg := Message.set Message.empty 1 (.VARINT 1)
   let msg := Message.set msg 1 (.VARINT 9)
@@ -205,14 +121,14 @@ def testSubMessageMerge : IO Unit := do
   | none => throw (IO.userError "submessage merge presence mismatch")
 
 def testOneof : IO Unit := do
-  let choice : Choice := Choice.oneof_int32 7
+  let choice : All.choice_Type := All.choice_Type.oneof_int32 7
   let base : All := default
   let val : All := { base with choice := some choice }
   let msg ← ofExcept (All.toMessage val)
   ensure ((Message.getRecordsOf msg 22).size == 1) "oneof field did not serialize"
   let decoded ← ofExcept (All.fromMessage msg)
   match decoded.choice with
-  | some (Choice.oneof_int32 v) => assertEq v (7 : Int32) "oneof int32 value mismatch"
+  | some (All.choice_Type.oneof_int32 v) => assertEq v (7 : Int32) "oneof int32 value mismatch"
   | _ => throw (IO.userError "oneof decode mismatch")
   ensure ((decoded.«Unknown.Fields».get? 22).isNone) "decoded oneof field should not be preserved as unknown"
   let roundtrip ← ofExcept (All.toMessage decoded)
@@ -223,7 +139,7 @@ def testOneofLastWins : IO Unit := do
   let msg := Message.set msg 23 (.LEN "later".toUTF8)
   let decoded ← ofExcept (All.fromMessage msg)
   match decoded.choice with
-  | some (Choice.oneof_string v) => assertEq v "later" "oneof should keep the last wire member"
+  | some (All.choice_Type.oneof_string v) => assertEq v "later" "oneof should keep the last wire member"
   | _ => throw (IO.userError "oneof last-one-wins mismatch")
 
 def testOneofMessageMergesSameCase : IO Unit := do
@@ -237,7 +153,7 @@ def testOneofMessageMergesSameCase : IO Unit := do
   let msg := Message.set msg 24 val2
   let decoded ← ofExcept (All.fromMessage msg)
   match decoded.choice with
-  | some (Choice.oneof_sub v) =>
+  | some (All.choice_Type.oneof_sub v) =>
       assertEq v.id (1 : Int32) "oneof message merge should retain earlier scalar when later message omits it"
       assertEq v.label "later" "oneof message merge should apply later fields"
   | _ => throw (IO.userError "oneof message merge mismatch")
@@ -246,18 +162,18 @@ def testOneofMerge : IO Unit := do
   let base : All := default
   let leftSub : Sub := { id := 1, label := "" }
   let rightSub : Sub := { id := 0, label := "merged" }
-  let left : All := { base with choice := some (Choice.oneof_sub leftSub) }
-  let right : All := { base with choice := some (Choice.oneof_sub rightSub) }
+  let left : All := { base with choice := some (All.choice_Type.oneof_sub leftSub) }
+  let right : All := { base with choice := some (All.choice_Type.oneof_sub rightSub) }
   let merged := All.merge left right
   match merged.choice with
-  | some (Choice.oneof_sub sub) =>
+  | some (All.choice_Type.oneof_sub sub) =>
       assertEq sub.id (1 : Int32) "merged oneof message case should retain earlier scalar when right omits it"
       assertEq sub.label "merged" "merged oneof message case should apply right-hand fields"
   | _ => throw (IO.userError "merged same oneof message case should remain oneof_sub")
-  let replacement : All := { base with choice := some (Choice.oneof_int32 5) }
+  let replacement : All := { base with choice := some (All.choice_Type.oneof_int32 5) }
   let replaced := All.merge left replacement
   match replaced.choice with
-  | some (Choice.oneof_int32 n) => assertEq n (5 : Int32) "different oneof case should replace"
+  | some (All.choice_Type.oneof_int32 n) => assertEq n (5 : Int32) "different oneof case should replace"
   | _ => throw (IO.userError "different oneof case should replace previous case")
 
 def testPackedAndUnpacked : IO Unit := do
@@ -446,59 +362,6 @@ def testKnownWrongWireTypePreserved : IO Unit := do
   let roundtrip ← ofExcept (All.toMessage decoded)
   ensure ((Message.getRecordsOf roundtrip 1).size == 1) "wrong wire type should round-trip as unknown"
 
-def testExtensions : IO Unit := do
-  let base : All := default
-  let withInt ← ofExcept (All.set_ext_int32 base 3)
-  ensure (All.has_ext_int32 withInt) "extension setter should mark field present"
-  let extInt ← ofExcept (All.get_ext_int32? withInt)
-  assertEq extInt (some (3 : Int32)) "extension int32 round-trip mismatch"
-  let unknownInt := (Std.HashMap.emptyWithCapacity 1).insert 100
-    #[.VARINT 3, .LEN "not an int32".toUTF8]
-  let rawInt : All := { base with «Unknown.Fields» := unknownInt }
-  ensure (All.has_ext_int32 rawInt) "extension has should report valid typed scalar presence"
-  let extInt ← ofExcept (All.get_ext_int32? rawInt)
-  assertEq extInt (some (3 : Int32)) "wrong-wire extension scalar should be skipped"
-  let wrongOnlyIntMap := (Std.HashMap.emptyWithCapacity 1).insert 100
-    #[.LEN "not an int32".toUTF8]
-  let wrongOnlyInt : All := { base with «Unknown.Fields» := wrongOnlyIntMap }
-  ensure (!All.has_ext_int32 wrongOnlyInt) "extension has should ignore wrong-wire-only scalar records"
-  let extInt ← ofExcept (All.get_ext_int32? wrongOnlyInt)
-  assertEq extInt none "wrong-wire-only scalar extension should decode as absent"
-  let packed := mkPackedVarints #[2, 3]
-  let unknownRep := (Std.HashMap.emptyWithCapacity 1).insert 101
-    #[.VARINT 1, packed, .I32 (0 : UInt32).toBitVec]
-  let rawRep : All := { base with «Unknown.Fields» := unknownRep }
-  ensure (All.has_ext_rep_int32 rawRep) "extension has should report valid repeated values"
-  let extRep ← ofExcept (All.get_ext_rep_int32? rawRep)
-  assertEq extRep #[(1 : Int32), 2, 3] "repeated extension should accept packed and unpacked records and skip invalid records"
-  let wrongOnlyRepMap := (Std.HashMap.emptyWithCapacity 1).insert 101
-    #[.I32 (0 : UInt32).toBitVec]
-  let wrongOnlyRep : All := { base with «Unknown.Fields» := wrongOnlyRepMap }
-  ensure (!All.has_ext_rep_int32 wrongOnlyRep) "extension has should ignore wrong-wire-only repeated records"
-  let withRep ← ofExcept (All.set_ext_rep_int32 base #[(4 : Int32), 5])
-  let extRep ← ofExcept (All.get_ext_rep_int32? withRep)
-  assertEq extRep #[(4 : Int32), 5] "packed repeated extension setter/getter mismatch"
-  let sub1 : Sub := { id := 7, label := "" }
-  let sub2 : Sub := { id := 0, label := "merged" }
-  let subMsg1 ← ofExcept sub1.toMessage
-  let subMsg2 ← ofExcept sub2.toMessage
-  let subVal1 ← ofExcept <| ProtoVal.ofMessage subMsg1
-  let subVal2 ← ofExcept <| ProtoVal.ofMessage subMsg2
-  let unknownSub := (Std.HashMap.emptyWithCapacity 1).insert 102
-    #[subVal1, .I32 (0 : UInt32).toBitVec, subVal2]
-  let rawSub : All := { base with «Unknown.Fields» := unknownSub }
-  ensure (All.has_ext_sub rawSub) "extension has should report valid message extension records"
-  let extSub ← ofExcept (All.get_ext_sub? rawSub)
-  match extSub with
-  | some sub =>
-      assertEq sub.id (7 : Int32) "message extension should merge valid records"
-      assertEq sub.label "merged" "message extension should apply later valid record"
-  | none => throw (IO.userError "message extension should decode")
-  let wrongOnlySubMap := (Std.HashMap.emptyWithCapacity 1).insert 102
-    #[.I32 (0 : UInt32).toBitVec]
-  let wrongOnlySub : All := { base with «Unknown.Fields» := wrongOnlySubMap }
-  ensure (!All.has_ext_sub wrongOnlySub) "extension has should ignore wrong-wire-only message records"
-
 def testOneofWrongWireTypePreserved : IO Unit := do
   let raw := "not an int32".toUTF8
   let msg := Message.set Message.empty 22 (.LEN raw)
@@ -616,7 +479,7 @@ def testNestedDecodeLimits : IO Unit := do
     "oneof submessage should respect recursion depth limit"
   let oneofDecoded ← ofExcept (All.fromMessageWithOptions depthOne 0 oneofRecord)
   match oneofDecoded.choice with
-  | some (Choice.oneof_sub sub) => assertEq sub.label "nested" "oneof submessage should decode within depth limit"
+  | some (All.choice_Type.oneof_sub sub) => assertEq sub.label "nested" "oneof submessage should decode within depth limit"
   | _ => throw (IO.userError "oneof submessage missing within depth limit")
   let entry ← ofExcept <| mkMapEntry "limited" (some 1)
   let mapRecord := Message.set Message.empty 21 entry
@@ -643,13 +506,11 @@ def runTest (name : String) (t : IO Unit) (errs : IO.Ref (Array String)) : IO Un
   catch e =>
     errs.modify (·.push s!"{name}: {e.toString}")
 
-def testProto3Bazel : IO Unit := do
+def run : IO Unit := do
   let errs ← IO.mkRef #[]
   runTest "testDefaults" testDefaults errs
   runTest "testOptionalPresence" testOptionalPresence errs
   runTest "testSubPresence" testSubPresence errs
-  runTest "testRequiredAndDefaultPresence" testRequiredAndDefaultPresence errs
-  runTest "testStringBytesDefaultLiterals" testStringBytesDefaultLiterals errs
   runTest "testSingularLastWins" testSingularLastWins errs
   runTest "testSubMessageMerge" testSubMessageMerge errs
   runTest "testOneof" testOneof errs
@@ -671,7 +532,6 @@ def testProto3Bazel : IO Unit := do
   runTest "testUnknownEnum" testUnknownEnum errs
   runTest "testUnknownFields" testUnknownFields errs
   runTest "testKnownWrongWireTypePreserved" testKnownWrongWireTypePreserved errs
-  runTest "testExtensions" testExtensions errs
   runTest "testOneofWrongWireTypePreserved" testOneofWrongWireTypePreserved errs
   runTest "testFieldNumberRange" testFieldNumberRange errs
   runTest "testRejectMalformedWire" testRejectMalformedWire errs
@@ -684,6 +544,6 @@ def testProto3Bazel : IO Unit := do
     let msg := String.intercalate "\n" failures.toList
     throw (IO.userError msg)
 
-end Proto3Bazel
+end proto3_codec
 
-def main : IO Unit := Proto3Bazel.testProto3Bazel
+def main : IO Unit := proto3_codec.run

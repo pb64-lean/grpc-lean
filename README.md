@@ -259,12 +259,19 @@ lean_proto_library(
 )
 ```
 
-`lean_proto_library` runs `protoc` with the vendored
-`protoc-gen-lean4` plugin (`third_party/Lean-zh/protobuf`, which also provides
-the Lean protobuf runtime) and compiles the result with `rules_lean`. For each
-proto3 `service` it generates a structure of typed handlers plus a
+`lean_proto_library` runs `protoc` with `protoc-gen-lean4`
+(`third_party/Lean-zh/protobuf`, which also provides the Lean protobuf runtime)
+and compiles the result with `rules_lean`. The plugin writes ordinary Lean
+source: a structure per message, an inductive per enum and oneof, and their
+codecs. For each proto3 `service` it adds a structure of typed handlers plus a
 `register : Grpc.Registry → Service → Grpc.Registry`; cross-file imports are
 wired with `proto_deps`. Only Lean is emitted — no C++ adapter code.
+
+`google/protobuf/descriptor.proto`, `timestamp.proto`, and `duration.proto` are
+provided by the runtime; other well-known types need their own
+`lean_proto_library`. The generated names, the proto2 subset, and the
+limitations (no JSON or text format, no extension accessors) are described in
+the [protobuf README](third_party/Lean-zh/protobuf/README.md).
 
 ## HTTP/2 integration scope
 
@@ -414,7 +421,9 @@ The `rules_lean` and `tls13-lean` archives are patched for Lean 4.35 by the
 files under `build/`. A consuming root module needs the same overrides until
 those repositories carry the changes themselves.
 
-`bazel test //...` runs the hermetic suite: the runtime tests
+`bazel test //...` runs the hermetic suite: the upstream protobuf conformance
+suite (`//conformance`, binary proto3), the generated-codec unit tests, a check
+that the generator's checked-in descriptor types are current, the runtime tests
 (gRPC protocol validation, all four dispatch shapes, flow control, live h2c
 loopback servers), plus hardening
 (padding/CONTINUATION/keepalive/crash paths), early-authentication, client,

@@ -2,32 +2,60 @@ load("@rules_lean//lean:defs.bzl", "lean_binary", "lean_library")
 
 package(default_visibility = ["//visibility:public"])
 
+# The runtime: wire encoding, base64, descriptor types, and the well-known
+# types generated code shares.
 lean_library(
     name = "protobuf",
-    srcs = glob([
-        "Protobuf.lean",
-    ]),
+    srcs = ["Protobuf.lean"],
     strip_module_prefix = "",
-    deps = ["//Protobuf"],
+    deps = [
+        "//Protobuf:base64",
+        "//Protobuf:encoding",
+        "//Protobuf:well_known",
+        "//Protobuf/Internal",
+    ],
 )
 
 lean_binary(
     name = "protoc-gen-lean4",
     srcs = ["Plugin.lean"],
-    compile_env = {
-        "PROTOC": "$(location @protobuf//:protoc)",
-    },
-    compile_tools = ["@protobuf//:protoc"],
-    data = [
-        "proto/google/protobuf/compiler/plugin.proto",
-        "proto/google/protobuf/descriptor.proto",
-    ],
     out = "protoc-gen-lean4",
     strip_module_prefix = "",
     deps = [
         ":protobuf",
-        "//Protobuf:versions",
         "//Protobuf/Codegen",
-        "//Protobuf/Internal",
+        "//Protobuf/Google:plugin",
+    ],
+)
+
+# Lean types for the descriptors the generator reads and for the well-known
+# types the runtime provides. The generator cannot be built without them, so
+# its output for these files is checked in under Protobuf/Google.
+GOOGLE_PROTOS = {
+    "descriptor": "proto/google/protobuf/descriptor.proto",
+    "plugin": "proto/google/protobuf/compiler/plugin.proto",
+    "timestamp": "proto/google/protobuf/timestamp.proto",
+    "duration": "proto/google/protobuf/duration.proto",
+}
+
+genrule(
+    name = "google_protos_generated",
+    srcs = GOOGLE_PROTOS.values(),
+    outs = ["generated/Protobuf/Google/%s.lean" % name for name in GOOGLE_PROTOS],
+    cmd = """
+set -eu
+root="$(execpath proto/google/protobuf/descriptor.proto)"
+root="$${root%/google/protobuf/descriptor.proto}"
+"$(execpath @protobuf//:protoc)" \
+  --plugin=protoc-gen-lean4="$(execpath :protoc-gen-lean4)" \
+  --lean4_out="$(RULEDIR)/generated/Protobuf/Google" \
+  --lean4_opt=lean4_prefix=Protobuf.Google,messages_only=true,allow_proto2=true \
+  --proto_path="$$root" \
+  google/protobuf/descriptor.proto google/protobuf/compiler/plugin.proto \
+  google/protobuf/timestamp.proto google/protobuf/duration.proto
+""",
+    tools = [
+        ":protoc-gen-lean4",
+        "@protobuf//:protoc",
     ],
 )

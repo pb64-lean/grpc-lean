@@ -29,45 +29,13 @@ lean_library(
     deps = ["//Protobuf/Encoding"],
 )
 
-lean_library(
-    name = "notation",
-    srcs = ["Notation.lean"],
-    strip_module_prefix = "",
-    deps = ["//Protobuf/Notation"],
-)
-
-lean_library(
-    name = "versions",
-    srcs = ["Versions.lean"],
-    strip_module_prefix = "",
-    deps = ["//Protobuf/Versions"],
-)
-
-# Well-known types (google.protobuf.Timestamp/Duration) shared by generated
-# code; protoc-gen-lean4 maps their proto imports to this module.
+# google.protobuf.Timestamp and Duration, shared by generated code.
 lean_library(
     name = "well_known",
     srcs = ["WellKnown.lean"],
     strip_module_prefix = "",
     deps = [
-        ":base64",
-        ":encoding",
-        ":notation",
-    ],
-)
-
-# Umbrella for the whole Protobuf.* namespace. Compiles the remaining top-level module
-# (Elab) and pulls in every other Protobuf.* module transitively.
-lean_library(
-    name = "Protobuf",
-    srcs = ["Elab.lean"],
-    strip_module_prefix = "",
-    deps = [
-        ":base64",
-        ":utils",
-        ":encoding",
-        ":notation",
-        ":versions",
-        ":well_known",
+        "//Protobuf/Google:duration",
+        "//Protobuf/Google:timestamp",
     ],
 )

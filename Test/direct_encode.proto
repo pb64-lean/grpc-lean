@@ -1,0 +1,68 @@
+syntax = "proto3";
+
+package direct_encode;
+
+import "Test/direct_encode_child.proto";
+
+// Shapes for Test/DirectEncodeTest.lean. A message is encoded directly when it
+// has only bool, string, uint32, and uint64 fields and submessages; any other
+// field makes it build a generic wire message first.
+
+message Widget {
+  uint64 id = 1;
+  string name = 2;
+  string sku = 3;
+  string description = 4;
+  uint32 quantity = 5;
+  uint64 owner_id = 6;
+}
+
+message ListWidgetsResponse {
+  repeated Widget widgets = 1;
+}
+
+message WidgetResponse {
+  Widget widget = 1;
+}
+
+message DeleteWidgetResponse {
+  bool deleted = 1;
+}
+
+// The map, the oneof, and the int32 each keep this message on the generic path.
+message FallbackEnvelope {
+  int32 count = 1;
+  map<string, int32> labels = 2;
+  oneof choice {
+    int32 number = 10;
+    string text = 11;
+  }
+  repeated Widget widgets = 3;
+}
+
+// A directly encoded parent whose children use the generic path.
+message FallbackList {
+  repeated FallbackEnvelope entries = 1;
+}
+
+message ImportedChildList {
+  repeated direct_encode_child.Child children = 1;
+}
+
+// Singular and repeated children alternate, and one child uses the generic
+// path, so errors must surface in schema field order across all of them.
+message InterleavedChildren {
+  Widget first = 1;
+  repeated Widget widgets = 2;
+  FallbackEnvelope fallback = 3;
+  repeated direct_encode_child.Child generated = 4;
+  Widget last = 5;
+}
+
+// Legal field names that resemble the generated direct-encoding helper.
+message DirectHelperNameCollision {
+  string directPlanWithOptions = 1;
+  string directPlan = 2;
+  string encodeDirectWithOptions = 3;
+  string encodeDirect = 4;
+}

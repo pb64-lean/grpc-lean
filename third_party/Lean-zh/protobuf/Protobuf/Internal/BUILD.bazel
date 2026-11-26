@@ -8,8 +8,5 @@ lean_library(
         "*.lean",
     ]),
     strip_module_prefix = "",
-    deps = [
-        "//Protobuf:encoding",
-        "//Protobuf:notation",
-    ],
+    deps = ["//Protobuf/Google:descriptor"],
 )

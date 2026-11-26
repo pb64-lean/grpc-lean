@@ -1,158 +1,77 @@
-# Vendored Dependency: Lean-zh/protobuf
+# Protobuf runtime and code generator
 
-Repo: https://github.com/Lean-zh/protobuf
+The protobuf half of `rules_lean_grpc`: a wire-format runtime and
+`protoc-gen-lean4`, a protoc plugin that writes ordinary Lean source. It began
+as a copy of [Lean-zh/protobuf](https://github.com/Lean-zh/protobuf) and has
+since diverged; that project's schema notation and `#load_proto_file` commands
+are not part of it.
 
-# protobuf
-`protobuf` is an implementation of Google's Protocol Buffers in Lean 4, supporting `proto2`, `proto3`, and `edition`.
+| Path | Contents |
+|---|---|
+| `Protobuf/Encoding` | Wire types, varints, message parsing and serialization, the direct encoder, and the helpers generated codecs call (`Generated.lean`). |
+| `Protobuf/Codegen` | The source emitter: descriptor analysis (`Model`), declarations (`Emit`), per-file ordering (`File`), identifier quoting (`Names`). |
+| `Protobuf/Google` | Generated types for `descriptor.proto`, `plugin.proto`, `timestamp.proto`, and `duration.proto`. |
+| `Plugin.lean` | `protoc-gen-lean4`: module headers, reflection descriptors, and gRPC service bindings around the emitter's output. |
 
-The goal of this package is to be the standard choice among all Lean 4 protobuf implementations. So far (1/7/2026), this packages has been fully featured in terms of **all core protobuf features** a user would expect.
+Use the generator through `lean_proto_library` in the parent module. It is
+built and tested from there; this directory is a Bazel module only so that
+consumers can depend on the runtime without the gRPC library.
 
-# Usage
+## Generated code
 
-There are 5 methods to use this library:
+Each `.proto` file becomes one Lean module. Names follow the schema: package
+`a.b` with message `M` gives the structure `a.b.M`, a nested enum `M.E` gives
+`a.b.M.E`, and a oneof `o` gives the sum type `a.b.M.o_Type` held in the field
+`o : Option a.b.M.o_Type`.
 
-1. Load a standalone .proto file.
-2. Load a folder containing .proto files.
-3. As a protoc plugin.
-4. Use the internal notation.
-5. Use the encoding/decoding utilities directly.
+| Schema | Lean |
+|---|---|
+| scalar or enum field | the value itself; its zero value is not serialized |
+| `optional` scalar or enum | `Option` |
+| message field | `Option` |
+| `repeated` | `Array` |
+| `map<K, V>` | `Std.HashMap K V` (`Protobuf.RecursiveMap` when `V` is in the same recursive group) |
+| enum | an inductive with one constructor per value and `«Unknown.Value» (raw : Int32)` |
 
-**The first 3 methods require the `protoc` command.
-The last tested `protoc` version is `libprotoc 30.2`.**
+Every message also carries `«Unknown.Fields»`, so fields the schema does not
+declare survive a decode and re-encode.
 
-Downstream users of this package can expect the first 3 methods to be always reliable and production ready. The first two methods are highly recommended for production use.
+For a message `T` the generator emits `T.encode`, `T.decode`, their
+`WithOptions` forms, `T.merge`, `T.«Default.Value»`, an `Inhabited` instance,
+presence predicates `T.has_<field>`, and `T.<field>D` readers that return the
+default for an absent optional field. Oneof members get the same readers on the
+enclosing message.
 
-## Standalone .proto file
+Generated source has no macro hygiene. It refers to core declarations through
+`_root_`, and to schema types by their full names. A field whose name is a Lean
+keyword is written between `«»`; `Protobuf/Codegen/Names.lean` holds the keyword
+list for the supported compiler.
 
-Say you have a file `proto/A.proto` relative to **package root**:
+## Schema support
 
-```protobuf
-syntax = "proto3";
+proto3 binary encoding and decoding pass the upstream conformance suite, which
+`//conformance` in the parent module runs. JSON and text format are not
+implemented.
 
-package test.a;
+proto2 input is accepted only with the plugin option `allow_proto2=true`, which
+`lean_proto_library` does not set, and only as far as `descriptor.proto` needs:
+explicit presence, `required`, and unpacked repeated fields. Groups are
+rejected. Enums are decoded as open, `default` options are not applied, and
+editions are not supported.
 
-message A {
-    optional int32 t = 1;
-}
+Extensions are not modelled. Their values remain in the unknown fields of the
+extended message.
 
-message Q {
-    oneof q {
-        A a = 1;
-        Q b = 2;
-    }
-    map<int32, int32> s = 4;
-}
+## Regenerating the checked-in types
+
+The generator reads descriptors through the types in `Protobuf/Google`, so they
+cannot be produced during its own build. After changing the emitter or the
+files under `proto/`, run from the parent module:
+
+```sh
+bazel run //:update_protobuf_generated_sources
+bazel test //:protobuf_generated_sources_test
 ```
 
-In any Lean source file:
-
-```lean
-import Protobuf
-
-open Protobuf Encoding Notation
-
-#load_proto_file "proto/A.proto"
-
-#check test.a.A.t
-
-instance : Repr ByteArray where
-  reprPrec x p := s!"{reprPrec x.data p}"
-
-#eval test.a.Q.encode { q := test.a.Q.q_Type.a { t := some 1 } }
-```
-
-## A folder of .proto files
-
-```lean
-import Protobuf
-
-open Protobuf Encoding Notation
-
-#load_proto_dir "folder"
-...
-```
-
-## As a protoc plugin
-
-**Warning: Currently (v4.26.0) Lean 4 compiler does not prune the `meta` imports, causing executables to be exceedingly huge (180 MiB).**
-
-First prepare a folder to contain the plugin, say `<plugin_folder>`.
-
-```bash
-clone https://github.com/Lean-zh/protobuf.git
-cd protobuf
-lake build Plugin
-cp ./.lake/build/bin/protoc-gen-lean4 <plugin_folder>
-```
-
-Then create a Lean 4 project, with name `Foo`.
-
-```bash
-cd <root_of_Foo>
-mkdir Foo/Proto
-protoc --plugin=protoc-gen-lean4=<plugin_folder>/protoc-gen-lean4 --lean4_out=./Foo/Proto --lean4_opt=lean4_prefix=Foo.Proto -I <proto_files_search_path> <proto_file>
-```
-
-## Internal notation
-
-**NOTE: the internal notation is protobuf-version-neutral, that is, you have to specify very specific behaviors of the encoding.**
-
-One example is, in any lean source file:
-
-```lean
-import Protobuf
-
-open Protobuf Encoding Notation
-
-message A {
-  repeated int32 a = 1 [packed = true];
-}
-
-#eval A.encode { a := #[1, 2, 3] }
-```
-
-With this you can define messages in a very convenient and compact way, and it does not require the `protoc` command to be present.
-
-## Using encoding/decoding API
-Please read the source code under the folder `Encoding` to learn their usage.
-
-This usage is highly unrecommended and should only serve for debugging purposes.
-
-# Missing features
-
-Work in progress:
-
-1. Reflection API: e.g. function `descriptor : MsgType -> Descriptor`. The option `no_standard_descriptor_accessor` is currently ignored.
-2. Json mapping: designing, likely to be an add-on after we have reflection API.
-3. Service/RPC: we will need to think through frameworking issues first. Currently services are ignored.
-
-## Less likely to have
-Some of them may never be supported:
-
-### -Proto1 behaviors
-`proto1` has been too old and is not worth an implementation.
-For example, option `message_set_wire_format` is forbidden.
-
-
-### -SGROUP/EGROUP in serialization 
-The delimited serialization of message is not allowed, though they can be deserialized from wire format. The `edition` `features` enabling this are forbidden.
-
-Note: It is indiscernible to an end user whether the wire format of a submessage is delimited or nested, since all protobuf implementations are expected to parse both, and so is this package.
-
-Thus the absence of this feature does not affect protobuf functionality in an observable way.
-### -Group fields
-Only `proto2` allows group fields, for example:
-```protobuf
-repeated group Result = 1 { fields... }
-```
-
-This is forbidden. Use nested messages instead.
-
-### -Options of extension fields
-For example:
-```protobuf
-extend A {
-  optional int32 a = 42 [default = 1];
-}
-```
-The `default` option (and other options) of `extend`ed field `a` has no effects.
+If an emitter change breaks those types' own compilation, fix the emitter with
+the previous copy in place and regenerate afterwards.

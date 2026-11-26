@@ -9,6 +9,6 @@ lean_library(
     strip_module_prefix = "",
     deps = [
         "//Protobuf:utils",
-        "//Protobuf/Internal",
+        "//Protobuf/Google:descriptor",
     ],
 )

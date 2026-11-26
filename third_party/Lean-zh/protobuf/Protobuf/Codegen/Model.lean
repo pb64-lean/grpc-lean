@@ -1,6 +1,6 @@
 module
 
-public import Protobuf.Internal.Desc
+public import Protobuf.Google.descriptor
 public import Protobuf.Codegen.Names
 
 /-!
