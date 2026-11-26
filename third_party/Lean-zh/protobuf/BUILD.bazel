@@ -27,6 +27,7 @@ lean_binary(
     deps = [
         ":protobuf",
         "//Protobuf:versions",
+        "//Protobuf/Codegen",
         "//Protobuf/Internal",
     ],
 )
