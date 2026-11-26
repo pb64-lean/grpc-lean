@@ -19,7 +19,7 @@ package «rules-lean-grpc» where
 
 require «tls13-lean» from git
   "https://github.com/pb64-lean/tls13-lean-priv.git" @
-  "e03f7f58c0f5edd57643f04633da349ca9b759ee"
+  "8c434ee6d7915489a522667aa6f409e39cd38f61"
 require «http2-lean» from git
   "https://github.com/pb64-lean/http2-lean-priv.git" @
   "6ab07dd24d35a2bcef1cdefadba4c2bd6dd640f7"
