@@ -125,12 +125,14 @@ def enumFunctions (e : Enum) : Except String (Array String) := do
       s!"  return values.map {ref}.fromInt32"]
   ]
 
+/-- A schema marks an element deprecated without saying when, so `since`, which
+the attribute requires, names the schema as the source. -/
 def enumAttributes (e : Enum) : Array String :=
   let ref := declName e.parts
-  let own := if e.deprecated then #[s!"attribute [deprecated \"protobuf: deprecated enum\"] {ref}"] else #[]
+  let own := if e.deprecated then #[s!"attribute [deprecated \"protobuf: deprecated enum\" (since := \"schema\")] {ref}"] else #[]
   own ++ e.values.filterMap fun value =>
     if value.deprecated then
-      some s!"attribute [deprecated \"protobuf: deprecated field\"] {ref}.{value.ident}"
+      some s!"attribute [deprecated \"protobuf: deprecated field\" (since := \"schema\")] {ref}.{value.ident}"
     else none
 
 /-! ### Oneofs -/
@@ -548,10 +550,10 @@ def messagePostFunctions (m : Message) : Array String :=
 
 def messageAttributes (m : Message) : Array String :=
   let ref := declName m.parts
-  let own := if m.deprecated then #[s!"attribute [deprecated \"protobuf: deprecated message\"] {ref}"] else #[]
+  let own := if m.deprecated then #[s!"attribute [deprecated \"protobuf: deprecated message\" (since := \"schema\")] {ref}"] else #[]
   own ++ m.fields.filterMap fun field =>
     if field.deprecated then
-      some s!"attribute [deprecated \"protobuf: deprecated field\"] {ref}.{field.ident}"
+      some s!"attribute [deprecated \"protobuf: deprecated field\" (since := \"schema\")] {ref}.{field.ident}"
     else none
 
 /-- The direct encoder writes bytes without building an intermediate message.

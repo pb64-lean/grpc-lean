@@ -2290,7 +2290,7 @@ def google.protobuf.FieldOptions.has_feature_support (m : google.protobuf.FieldO
 def google.protobuf.FieldOptions.has_uninterpreted_option (m : google.protobuf.FieldOptions) : _root_.Bool :=
   !m.uninterpreted_option.isEmpty
 
-attribute [deprecated "protobuf: deprecated field"] google.protobuf.FieldOptions.weak
+attribute [deprecated "protobuf: deprecated field" (since := "schema")] google.protobuf.FieldOptions.weak
 
 structure google.protobuf.FieldDescriptorProto where
   name : _root_.Option _root_.String := _root_.Option.none
@@ -2990,7 +2990,7 @@ def google.protobuf.EnumOptions.has_features (m : google.protobuf.EnumOptions) :
 def google.protobuf.EnumOptions.has_uninterpreted_option (m : google.protobuf.EnumOptions) : _root_.Bool :=
   !m.uninterpreted_option.isEmpty
 
-attribute [deprecated "protobuf: deprecated field"] google.protobuf.EnumOptions.deprecated_legacy_json_field_conflicts
+attribute [deprecated "protobuf: deprecated field" (since := "schema")] google.protobuf.EnumOptions.deprecated_legacy_json_field_conflicts
 
 structure google.protobuf.EnumDescriptorProto.EnumReservedRange where
   start : _root_.Option _root_.Int32 := _root_.Option.none
@@ -4141,7 +4141,7 @@ def google.protobuf.MessageOptions.has_features (m : google.protobuf.MessageOpti
 def google.protobuf.MessageOptions.has_uninterpreted_option (m : google.protobuf.MessageOptions) : _root_.Bool :=
   !m.uninterpreted_option.isEmpty
 
-attribute [deprecated "protobuf: deprecated field"] google.protobuf.MessageOptions.deprecated_legacy_json_field_conflicts
+attribute [deprecated "protobuf: deprecated field" (since := "schema")] google.protobuf.MessageOptions.deprecated_legacy_json_field_conflicts
 
 structure google.protobuf.DescriptorProto.ReservedRange where
   start : _root_.Option _root_.Int32 := _root_.Option.none
@@ -5451,7 +5451,7 @@ def google.protobuf.FileOptions.has_features (m : google.protobuf.FileOptions) :
 def google.protobuf.FileOptions.has_uninterpreted_option (m : google.protobuf.FileOptions) : _root_.Bool :=
   !m.uninterpreted_option.isEmpty
 
-attribute [deprecated "protobuf: deprecated field"] google.protobuf.FileOptions.java_generate_equals_and_hash
+attribute [deprecated "protobuf: deprecated field" (since := "schema")] google.protobuf.FileOptions.java_generate_equals_and_hash
 
 structure google.protobuf.SourceCodeInfo.Location where
   path : _root_.Array _root_.Int32 := #[]
