@@ -30,11 +30,11 @@ def ofExcept {α} (e : Except ProtoError α) : IO α := do
   | .ok v => pure v
   | .error err => throw (IO.userError err.toString)
 
-def assert (cond : Bool) (msg : String) : IO Unit := do
+def ensure (cond : Bool) (msg : String) : IO Unit := do
   if cond then pure () else throw (IO.userError msg)
 
 def assertEq [BEq α] (a b : α) (msg : String) : IO Unit := do
-  assert (a == b) msg
+  ensure (a == b) msg
 
 def mkPackedVarints (xs : Array Nat) : ProtoVal :=
   ProtoVal.of_packed (xs.map ProtoVal.VARINT)
@@ -57,7 +57,7 @@ def mkMapEntry (key : String) (value? : Option Int32 := none) : Except ProtoErro
 def testDefaults : IO Unit := do
   let val : _root_.test.proto3.All := default
   let msg ← ofExcept (_root_.test.proto3.All.toMessage val)
-  assert msg.records.isEmpty "proto3 defaults should not serialize"
+  ensure msg.records.isEmpty "proto3 defaults should not serialize"
   let decoded ← ofExcept (_root_.test.proto3.All.fromMessage Message.empty)
   assertEq decoded.int32_field (0 : Int32) "default int32_field mismatch"
   assertEq decoded.string_field "" "default string_field mismatch"
@@ -74,22 +74,22 @@ def testDefaults : IO Unit := do
   assertEq decoded.sfixed32_field (0 : Int32) "default sfixed32_field mismatch"
   assertEq decoded.sfixed64_field (0 : Int64) "default sfixed64_field mismatch"
   assertEq decoded.color _root_.test.proto3.Color.COLOR_UNSPECIFIED "default enum mismatch"
-  assert decoded.sub.isNone "default sub mismatch"
+  ensure decoded.sub.isNone "default sub mismatch"
   assertEq decoded.opt_int32 none "default opt_int32 mismatch"
   assertEq decoded.rep_int32 #[] "default rep_int32 mismatch"
   assertEq decoded.rep_int32_unpacked #[] "default rep_int32_unpacked mismatch"
   assertEq decoded.rep_color #[] "default rep_color mismatch"
   assertEq decoded.rep_fixed32 #[] "default rep_fixed32 mismatch"
   assertEq decoded.rep_fixed64 #[] "default rep_fixed64 mismatch"
-  assert (decoded.map_str_int32.size == 0) "default map mismatch"
-  assert decoded.choice.isNone "default choice mismatch"
-  assert decoded.rep_sub.isEmpty "default rep_sub mismatch"
+  ensure (decoded.map_str_int32.size == 0) "default map mismatch"
+  ensure decoded.choice.isNone "default choice mismatch"
+  ensure decoded.rep_sub.isEmpty "default rep_sub mismatch"
 
 def testOptionalPresence : IO Unit := do
   let base : _root_.test.proto3.All := default
   let val : _root_.test.proto3.All := { base with opt_int32 := some 0 }
   let msg ← ofExcept (_root_.test.proto3.All.toMessage val)
-  assert ((Message.getRecordsOf msg 17).size == 1) "optional field should serialize when set"
+  ensure ((Message.getRecordsOf msg 17).size == 1) "optional field should serialize when set"
   let decoded ← ofExcept (_root_.test.proto3.All.fromMessage msg)
   assertEq decoded.opt_int32 (some (0 : Int32)) "optional presence mismatch"
 
@@ -98,7 +98,7 @@ def testSubPresence : IO Unit := do
   let base : _root_.test.proto3.All := default
   let val : _root_.test.proto3.All := { base with sub := some sub }
   let msg ← ofExcept (_root_.test.proto3.All.toMessage val)
-  assert ((Message.getRecordsOf msg 16).size == 1) "message field should serialize when present"
+  ensure ((Message.getRecordsOf msg 16).size == 1) "message field should serialize when present"
   let decoded ← ofExcept (_root_.test.proto3.All.fromMessage msg)
   match decoded.sub with
   | some v =>
@@ -110,11 +110,11 @@ def testRequiredAndDefaultPresence : IO Unit := do
   let val : RequiredAndDefault := default
   assertEq val.opt_int32 none "optional field with default should start absent"
   let msg ← ofExcept (RequiredAndDefault.toMessage val)
-  assert ((Message.getRecordsOf msg 1).size == 1) "required scalar should serialize even at default value"
-  assert ((Message.getRecordsOf msg 2).isEmpty) "absent optional default should not serialize"
+  ensure ((Message.getRecordsOf msg 1).size == 1) "required scalar should serialize even at default value"
+  ensure ((Message.getRecordsOf msg 2).isEmpty) "absent optional default should not serialize"
   let withDefault : RequiredAndDefault := { val with opt_int32 := some 7 }
   let withDefaultMsg ← ofExcept (RequiredAndDefault.toMessage withDefault)
-  assert ((Message.getRecordsOf withDefaultMsg 2).size == 1) "present optional default should serialize"
+  ensure ((Message.getRecordsOf withDefaultMsg 2).size == 1) "present optional default should serialize"
   let decoded ← ofExcept (RequiredAndDefault.fromMessage (Message.set Message.empty 1 (.VARINT 0)))
   assertEq decoded.opt_int32 none "missing optional default should decode as absent"
   match RequiredAndDefault.fromMessage Message.empty with
@@ -152,14 +152,14 @@ def testOneof : IO Unit := do
   let base : _root_.test.proto3.All := default
   let val : _root_.test.proto3.All := { base with choice := some choice }
   let msg ← ofExcept (_root_.test.proto3.All.toMessage val)
-  assert ((Message.getRecordsOf msg 22).size == 1) "oneof field did not serialize"
+  ensure ((Message.getRecordsOf msg 22).size == 1) "oneof field did not serialize"
   let decoded ← ofExcept (_root_.test.proto3.All.fromMessage msg)
   match decoded.choice with
   | some (.oneof_int32 v) => assertEq v (7 : Int32) "oneof int32 value mismatch"
   | _ => throw (IO.userError "oneof decode mismatch")
-  assert ((decoded.«Unknown.Fields».get? 22).isNone) "decoded oneof field should not be preserved as unknown"
+  ensure ((decoded.«Unknown.Fields».get? 22).isNone) "decoded oneof field should not be preserved as unknown"
   let roundtrip ← ofExcept (_root_.test.proto3.All.toMessage decoded)
-  assert ((Message.getRecordsOf roundtrip 22).size == 1) "decoded oneof field should not be duplicated on round-trip"
+  ensure ((Message.getRecordsOf roundtrip 22).size == 1) "decoded oneof field should not be duplicated on round-trip"
 
 def testOneofLastWins : IO Unit := do
   let msg := Message.set Message.empty 22 (.VARINT 7)
@@ -219,12 +219,12 @@ def testPackedAndUnpacked : IO Unit := do
   }
   let msg ← ofExcept (_root_.test.proto3.All.toMessage val)
   let repPacked := Message.getRecordsOf msg 18
-  assert (repPacked.size == 1) "packed repeated field should be a single record"
+  ensure (repPacked.size == 1) "packed repeated field should be a single record"
   match repPacked[0]!.value with
   | .LEN _ => pure ()
   | _ => throw (IO.userError "packed repeated field should use LEN wire type")
   let repUnpacked := Message.getRecordsOf msg 19
-  assert (repUnpacked.size == 2) "unpacked repeated field should be multiple records"
+  ensure (repUnpacked.size == 2) "unpacked repeated field should be multiple records"
   for r in repUnpacked do
     match r.value with
     | .VARINT _ => pure ()
@@ -274,8 +274,8 @@ def testPackedFixedWidth : IO Unit := do
   let msg ← ofExcept (_root_.test.proto3.All.toMessage val)
   let rep32 := Message.getRecordsOf msg 26
   let rep64 := Message.getRecordsOf msg 27
-  assert (rep32.size == 1) "packed fixed32 field should be a single record"
-  assert (rep64.size == 1) "packed fixed64 field should be a single record"
+  ensure (rep32.size == 1) "packed fixed32 field should be a single record"
+  ensure (rep64.size == 1) "packed fixed64 field should be a single record"
   match rep32[0]!.value, rep64[0]!.value with
   | .LEN _, .LEN _ => pure ()
   | _, _ => throw (IO.userError "packed fixed-width fields should use LEN wire type")
@@ -357,10 +357,10 @@ def testUnknownFields : IO Unit := do
   let msg := Message.set Message.empty 99 (.VARINT 123)
   let decoded ← ofExcept (_root_.test.proto3.All.fromMessage msg)
   match decoded.«Unknown.Fields».get? 99 with
-  | some vals => assert (vals.size == 1) "unknown field should be preserved"
+  | some vals => ensure (vals.size == 1) "unknown field should be preserved"
   | none => throw (IO.userError "unknown field missing")
   let roundtrip ← ofExcept (_root_.test.proto3.All.toMessage decoded)
-  assert ((Message.getRecordsOf roundtrip 99).size == 1) "unknown field should round-trip"
+  ensure ((Message.getRecordsOf roundtrip 99).size == 1) "unknown field should round-trip"
 
 def testKnownWrongWireTypePreserved : IO Unit := do
   let raw := "not an int32".toUTF8
@@ -369,43 +369,43 @@ def testKnownWrongWireTypePreserved : IO Unit := do
   assertEq decoded.int32_field (0 : Int32) "wrong wire type should not update the typed field"
   match decoded.«Unknown.Fields».get? 1 with
   | some vals =>
-      assert (vals.size == 1) "wrong wire type should be preserved as one unknown value"
+      ensure (vals.size == 1) "wrong wire type should be preserved as one unknown value"
       match vals[0]! with
       | .LEN data => assertEq data raw "wrong-wire unknown payload mismatch"
       | _ => throw (IO.userError "wrong-wire unknown payload should retain LEN value")
   | none => throw (IO.userError "wrong wire type for known field should be preserved as unknown")
   let roundtrip ← ofExcept (_root_.test.proto3.All.toMessage decoded)
-  assert ((Message.getRecordsOf roundtrip 1).size == 1) "wrong wire type should round-trip as unknown"
+  ensure ((Message.getRecordsOf roundtrip 1).size == 1) "wrong wire type should round-trip as unknown"
 
 def testExtensions : IO Unit := do
   let base : _root_.test.proto3.All := default
   let withInt ← ofExcept (_root_.test.proto3.All.set_ext_int32 base 3)
-  assert (_root_.test.proto3.All.has_ext_int32 withInt) "extension setter should mark field present"
+  ensure (_root_.test.proto3.All.has_ext_int32 withInt) "extension setter should mark field present"
   let extInt ← ofExcept (_root_.test.proto3.All.get_ext_int32? withInt)
   assertEq extInt (some (3 : Int32)) "extension int32 round-trip mismatch"
   let unknownInt := (Std.HashMap.emptyWithCapacity 1).insert 100
     #[.VARINT 3, .LEN "not an int32".toUTF8]
   let rawInt : _root_.test.proto3.All := { base with «Unknown.Fields» := unknownInt }
-  assert (_root_.test.proto3.All.has_ext_int32 rawInt) "extension has should report valid typed scalar presence"
+  ensure (_root_.test.proto3.All.has_ext_int32 rawInt) "extension has should report valid typed scalar presence"
   let extInt ← ofExcept (_root_.test.proto3.All.get_ext_int32? rawInt)
   assertEq extInt (some (3 : Int32)) "wrong-wire extension scalar should be skipped"
   let wrongOnlyIntMap := (Std.HashMap.emptyWithCapacity 1).insert 100
     #[.LEN "not an int32".toUTF8]
   let wrongOnlyInt : _root_.test.proto3.All := { base with «Unknown.Fields» := wrongOnlyIntMap }
-  assert (!_root_.test.proto3.All.has_ext_int32 wrongOnlyInt) "extension has should ignore wrong-wire-only scalar records"
+  ensure (!_root_.test.proto3.All.has_ext_int32 wrongOnlyInt) "extension has should ignore wrong-wire-only scalar records"
   let extInt ← ofExcept (_root_.test.proto3.All.get_ext_int32? wrongOnlyInt)
   assertEq extInt none "wrong-wire-only scalar extension should decode as absent"
   let packed := mkPackedVarints #[2, 3]
   let unknownRep := (Std.HashMap.emptyWithCapacity 1).insert 101
     #[.VARINT 1, packed, .I32 (0 : UInt32).toBitVec]
   let rawRep : _root_.test.proto3.All := { base with «Unknown.Fields» := unknownRep }
-  assert (_root_.test.proto3.All.has_ext_rep_int32 rawRep) "extension has should report valid repeated values"
+  ensure (_root_.test.proto3.All.has_ext_rep_int32 rawRep) "extension has should report valid repeated values"
   let extRep ← ofExcept (_root_.test.proto3.All.get_ext_rep_int32? rawRep)
   assertEq extRep #[(1 : Int32), 2, 3] "repeated extension should accept packed and unpacked records and skip invalid records"
   let wrongOnlyRepMap := (Std.HashMap.emptyWithCapacity 1).insert 101
     #[.I32 (0 : UInt32).toBitVec]
   let wrongOnlyRep : _root_.test.proto3.All := { base with «Unknown.Fields» := wrongOnlyRepMap }
-  assert (!_root_.test.proto3.All.has_ext_rep_int32 wrongOnlyRep) "extension has should ignore wrong-wire-only repeated records"
+  ensure (!_root_.test.proto3.All.has_ext_rep_int32 wrongOnlyRep) "extension has should ignore wrong-wire-only repeated records"
   let withRep ← ofExcept (_root_.test.proto3.All.set_ext_rep_int32 base #[(4 : Int32), 5])
   let extRep ← ofExcept (_root_.test.proto3.All.get_ext_rep_int32? withRep)
   assertEq extRep #[(4 : Int32), 5] "packed repeated extension setter/getter mismatch"
@@ -418,7 +418,7 @@ def testExtensions : IO Unit := do
   let unknownSub := (Std.HashMap.emptyWithCapacity 1).insert 102
     #[subVal1, .I32 (0 : UInt32).toBitVec, subVal2]
   let rawSub : _root_.test.proto3.All := { base with «Unknown.Fields» := unknownSub }
-  assert (_root_.test.proto3.All.has_ext_sub rawSub) "extension has should report valid message extension records"
+  ensure (_root_.test.proto3.All.has_ext_sub rawSub) "extension has should report valid message extension records"
   let extSub ← ofExcept (_root_.test.proto3.All.get_ext_sub? rawSub)
   match extSub with
   | some sub =>
@@ -428,22 +428,22 @@ def testExtensions : IO Unit := do
   let wrongOnlySubMap := (Std.HashMap.emptyWithCapacity 1).insert 102
     #[.I32 (0 : UInt32).toBitVec]
   let wrongOnlySub : _root_.test.proto3.All := { base with «Unknown.Fields» := wrongOnlySubMap }
-  assert (!_root_.test.proto3.All.has_ext_sub wrongOnlySub) "extension has should ignore wrong-wire-only message records"
+  ensure (!_root_.test.proto3.All.has_ext_sub wrongOnlySub) "extension has should ignore wrong-wire-only message records"
 
 def testOneofWrongWireTypePreserved : IO Unit := do
   let raw := "not an int32".toUTF8
   let msg := Message.set Message.empty 22 (.LEN raw)
   let decoded ← ofExcept (_root_.test.proto3.All.fromMessage msg)
-  assert decoded.choice.isNone "wrong wire type should not set oneof case"
+  ensure decoded.choice.isNone "wrong wire type should not set oneof case"
   match decoded.«Unknown.Fields».get? 22 with
   | some vals =>
-      assert (vals.size == 1) "wrong oneof wire type should be preserved as one unknown value"
+      ensure (vals.size == 1) "wrong oneof wire type should be preserved as one unknown value"
       match vals[0]! with
       | .LEN data => assertEq data raw "wrong oneof unknown payload mismatch"
       | _ => throw (IO.userError "wrong oneof unknown payload should retain LEN value")
   | none => throw (IO.userError "wrong oneof wire type should be preserved as unknown")
   let roundtrip ← ofExcept (_root_.test.proto3.All.toMessage decoded)
-  assert ((Message.getRecordsOf roundtrip 22).size == 1) "wrong oneof wire type should round-trip as unknown"
+  ensure ((Message.getRecordsOf roundtrip 22).size == 1) "wrong oneof wire type should round-trip as unknown"
 
 def expectWireDecodeFailure (bytes : ByteArray) (msg : String) : IO Unit := do
   match (Binary.Get.run (Binary.getThe Message) bytes).toExcept with
@@ -483,7 +483,7 @@ def testFieldNumberRange : IO Unit := do
   match (Binary.Get.run (Binary.getThe Message) hex!"f8ffffff0f00").toExcept with
   | .ok msg =>
       let rs := Message.getRecordsOf msg Protobuf.Encoding.maxFieldNumber
-      assert (rs.size == 1) "maximum valid field number should decode"
+      ensure (rs.size == 1) "maximum valid field number should decode"
   | .error err => throw (IO.userError s!"maximum valid field number was rejected: {err}")
   expectWireDecodeFailure hex!"808080801000" "field number above protobuf maximum should be rejected"
   let maxMsg := Message.set Message.empty Protobuf.Encoding.maxFieldNumber (.VARINT 7)
@@ -565,7 +565,7 @@ def testNestedDecodeLimits : IO Unit := do
   let groupDecoded ← ofExcept (_root_.test.proto3.All.decodeWithOptions depthOne groupBytes)
   match groupDecoded.«Unknown.Fields».get? 30 with
   | some vals =>
-      assert (vals.size == 1) "unknown group should be preserved"
+      ensure (vals.size == 1) "unknown group should be preserved"
       match vals[0]! with
       | .GROUPED _ => pure ()
       | _ => throw (IO.userError "unknown group should retain GROUPED value")

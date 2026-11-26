@@ -89,12 +89,12 @@ def ofExcept {α} (result : Except ProtoError α) : IO α := do
   | .ok value => pure value
   | .error err => throw (IO.userError err.toString)
 
-def assert (condition : Bool) (context : String) : IO Unit := do
+def ensure (condition : Bool) (context : String) : IO Unit := do
   unless condition do
     throw (IO.userError context)
 
 def assertEq [BEq α] (actual expected : α) (context : String) : IO Unit :=
-  assert (actual == expected) context
+  ensure (actual == expected) context
 
 def assertSameOutcome (legacy direct : Except ProtoError ByteArray)
     (context : String) : IO Unit := do

@@ -756,11 +756,11 @@ def validateRequestEncoding (metadata : _root_.Http2.Headers) : Except Status Un
 
 /-- Exact former split/trim/list-any parser retained as the logical reference. -/
 private def valueAcceptsGzipReference (value : String) : Bool :=
-  value.splitOn "," |>.any fun token => token.trim == gzipEncoding
+  value.splitOn "," |>.any fun token => token.trimAscii.copy == gzipEncoding
 
 /-- Whether one comma-delimited token advertises gzip. -/
 private def gzipEncodingToken (token : String) : Bool :=
-  token.trim == gzipEncoding
+  token.trimAscii.copy == gzipEncoding
 
 /-- Observe the legacy comma splitter without constructing its intermediate
 token list. -/
@@ -834,8 +834,8 @@ private theorem valueAcceptsGzipFused_eq_reference (value : String) :
   rw [splitOnAux_comma_any]
   simp
 
-private theorem gzip_trim : "gzip".trim = "gzip" := by
-  unfold String.trim String.trimAscii String.Slice.trimAscii
+private theorem gzip_trim : "gzip".trimAscii.copy = "gzip" := by
+  unfold String.trimAscii String.Slice.trimAscii
     String.Slice.trimAsciiStart String.Slice.trimAsciiEnd
   rw [String.Slice.dropWhile_eq_self (by decide)]
   rw [String.Slice.dropEndWhile_eq_self (by
@@ -847,7 +847,7 @@ private theorem gzip_trim : "gzip".trim = "gzip" := by
 private theorem acceptedEncodings_reference_true :
     valueAcceptsGzipReference acceptedEncodings = true := by
   change ("identity,gzip".splitOn ",").any
-    (fun token => token.trim == "gzip") = true
+    (fun token => token.trimAscii.copy == "gzip") = true
   change valueAcceptsGzipReference "identity,gzip" = true
   rw [← valueAcceptsGzipFused_eq_reference]
   simp +decide [valueAcceptsGzipFusedAux, gzipEncodingToken, gzipEncoding]

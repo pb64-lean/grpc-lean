@@ -7,6 +7,7 @@ meta import Protobuf.Notation
 meta import Protobuf.Elab
 import Protobuf.Notation.Syntax
 import Protobuf.Versions
+import Lean.Data.NameTrie
 
 open Protobuf Encoding Notation
 open Lean

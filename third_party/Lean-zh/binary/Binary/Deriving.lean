@@ -236,7 +236,7 @@ where
         let repr := assignment[ctorIdx]!
         let stx ←
           `(do
-              if (← $(beInfo.decoder)) != $(quote repr) then
+              if (← $(beInfo.decoder):term) != $(quote repr) then
                 throw (DecodeError.userError "")
               else
                 $[let $identNames:ident ← $decodes:doExpr]*

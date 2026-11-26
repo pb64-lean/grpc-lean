@@ -2,9 +2,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TOOLCHAIN_NAME="${1:-rules-lean-grpc-nix-4.31}"
+TOOLCHAIN_NAME="${1:-rules-lean-grpc-nix-4.35}"
 NIX_ATTR="${LEAN_NIX_ATTR:-lean4_upstream_std}"
-NIX_FILE="${LEAN_NIX_FILE:-${ROOT}/third_party/Lean-zh/protobuf/nixpkgs.nix}"
+NIX_FILE="${LEAN_NIX_FILE:-${ROOT}/nix/toolchain.nix}"
 
 if ! command -v nix >/dev/null 2>&1; then
   echo "nix is required to resolve ${NIX_ATTR}" >&2

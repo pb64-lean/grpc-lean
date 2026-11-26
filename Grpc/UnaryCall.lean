@@ -7,6 +7,10 @@ public import Grpc.Execution
 public import Grpc.ManagedChannel.Config
 public import Std.Async.Timer
 
+-- Keep the elaboration used by the dependent command interpreters.
+set_option backward.do.legacy true
+set_option backward.isDefEq.respectTransparency.types false
+
 public section
 
 /-!

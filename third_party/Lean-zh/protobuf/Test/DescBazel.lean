@@ -78,7 +78,7 @@ def isEdition2023 (edition? : Option Edition) : Bool :=
 def isProto2Syntax (syntax? : Option String) : Bool :=
   syntax? == none || syntax? == some "proto2"
 
-def assert (cond : Bool) (msg : String) : IO Unit := do
+def ensure (cond : Bool) (msg : String) : IO Unit := do
   if cond then pure () else throw (IO.userError msg)
 
 def expectSome {α} (o : Option α) (msg : String) : IO α := do
@@ -129,20 +129,20 @@ def testDescriptorSet : IO Unit := do
   let fdUnittestProto3 ← expectSome (findFile set "google/protobuf/unittest_proto3.proto")
     "missing unittest_proto3.proto in FileDescriptorSet"
 
-  assert (fdDescriptor.package == some "google.protobuf")
+  ensure (fdDescriptor.package == some "google.protobuf")
     "descriptor.proto package mismatch"
-  assert (isProto2Syntax fdDescriptor.syntax)
+  ensure (isProto2Syntax fdDescriptor.syntax)
     "descriptor.proto syntax mismatch"
   let _ ← expectSome (findMessage fdDescriptor "FileDescriptorSet")
     "descriptor.proto missing FileDescriptorSet message"
   let _ ← expectSome (findEnum fdDescriptor "Edition")
     "descriptor.proto missing Edition enum"
 
-  assert (fdUnittest.package == some "proto2_unittest")
+  ensure (fdUnittest.package == some "proto2_unittest")
     "unittest.proto package mismatch"
-  assert (isEdition2023 fdUnittest.edition)
+  ensure (isEdition2023 fdUnittest.edition)
     "unittest.proto edition mismatch"
-  assert (fdUnittest.extension.size > 0)
+  ensure (fdUnittest.extension.size > 0)
     "unittest.proto expected to have extensions"
 
   let testAll ← expectSome (findMessage fdUnittest "TestAllTypes")
@@ -155,25 +155,25 @@ def testDescriptorSet : IO Unit := do
     "TestAllTypes missing oneof_field"
   let optInt32 ← expectSome (findField testAll "optional_int32")
     "TestAllTypes missing optional_int32 field descriptor"
-  assert (optInt32.number == some (1 : Int32))
+  ensure (optInt32.number == some (1 : Int32))
     "optional_int32 number mismatch"
-  assert (isLabelOptional optInt32.label)
+  ensure (isLabelOptional optInt32.label)
     "optional_int32 label mismatch"
-  assert (isTypeInt32 optInt32.type)
+  ensure (isTypeInt32 optInt32.type)
     "optional_int32 type mismatch"
   let repInt32 ← expectSome (findField testAll "repeated_int32")
     "TestAllTypes missing repeated_int32 field descriptor"
-  assert (repInt32.number == some (31 : Int32))
+  ensure (repInt32.number == some (31 : Int32))
     "repeated_int32 number mismatch"
-  assert (isLabelRepeated repInt32.label)
+  ensure (isLabelRepeated repInt32.label)
     "repeated_int32 label mismatch"
-  assert (isTypeInt32 repInt32.type)
+  ensure (isTypeInt32 repInt32.type)
     "repeated_int32 type mismatch"
   let optNested ← expectSome (findField testAll "optional_nested_message")
     "TestAllTypes missing optional_nested_message field descriptor"
-  assert (isTypeMessage optNested.type)
+  ensure (isTypeMessage optNested.type)
     "optional_nested_message type mismatch"
-  assert (optNested.type_name == some ".proto2_unittest.TestAllTypes.NestedMessage")
+  ensure (optNested.type_name == some ".proto2_unittest.TestAllTypes.NestedMessage")
     "optional_nested_message type_name mismatch"
 
   let svc ← expectSome (findService fdUnittest "TestService")
@@ -181,9 +181,9 @@ def testDescriptorSet : IO Unit := do
   let _ ← expectSome (findMethod svc "Foo")
     "TestService missing Foo method"
 
-  assert (fdUnittestProto3.package == some "proto3_unittest")
+  ensure (fdUnittestProto3.package == some "proto3_unittest")
     "unittest_proto3.proto package mismatch"
-  assert (fdUnittestProto3.syntax == some "proto3")
+  ensure (fdUnittestProto3.syntax == some "proto3")
     "unittest_proto3.proto syntax mismatch"
   let _ ← expectSome (findMessage fdUnittestProto3 "TestAllTypes")
     "unittest_proto3.proto missing TestAllTypes"

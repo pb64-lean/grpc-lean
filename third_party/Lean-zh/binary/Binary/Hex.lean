@@ -86,7 +86,7 @@ syntax:max (name := hexStrStx) "hex!" hexStr : term
 @[term_elab hexStrStx]
 public meta def elabHexStrStx : TermElab := fun hex _ => do
   let str := hex[1][0][0]
-  let str := str.getAtomVal.trim
+  let str := str.getAtomVal.trimAscii.toString
   assert! str.front == '\"'
   assert! str.back == '\"'
   let content := str.toList.extract 1 (str.length - 1)

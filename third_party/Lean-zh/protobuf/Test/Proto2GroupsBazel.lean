@@ -13,11 +13,11 @@ def ofExcept {α} (e : Except ProtoError α) : IO α := do
   | .ok v => pure v
   | .error err => throw (IO.userError err.toString)
 
-def assert (cond : Bool) (msg : String) : IO Unit := do
+def ensure (cond : Bool) (msg : String) : IO Unit := do
   if cond then pure () else throw (IO.userError msg)
 
 def assertEq [BEq α] (a b : α) (msg : String) : IO Unit := do
-  assert (a == b) msg
+  ensure (a == b) msg
 
 def testProto2Groups : IO Unit := do
   let opt : _root_.test.proto2groups.GroupHolder.OptionalGroup := { value := some (2 : Int32) }
@@ -49,7 +49,7 @@ def testProto2Groups : IO Unit := do
   match decoded.optionalgroup with
   | some group => assertEq group.value (some (2 : Int32)) "optional group value mismatch"
   | none => throw (IO.userError "optional group missing")
-  assert (decoded.repeatedgroup.size == 2) "repeated group count mismatch"
+  ensure (decoded.repeatedgroup.size == 2) "repeated group count mismatch"
   assertEq decoded.repeatedgroup[0]!.name (some "a") "first repeated group mismatch"
   assertEq decoded.repeatedgroup[1]!.name (some "b") "second repeated group mismatch"
   match decoded.requiredgroup with

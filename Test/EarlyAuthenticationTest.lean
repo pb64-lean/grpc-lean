@@ -1,5 +1,8 @@
 import Grpc
 
+-- The authorizer matches on a method entry whose handler type depends on it.
+set_option backward.do.legacy true
+
 open Grpc
 
 namespace Test.EarlyAuthentication

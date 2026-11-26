@@ -11,11 +11,11 @@ def ofExcept {α} (e : Except ProtoError α) : IO α := do
   | .ok value => pure value
   | .error err => throw (IO.userError err.toString)
 
-def assert (cond : Bool) (msg : String) : IO Unit := do
+def ensure (cond : Bool) (msg : String) : IO Unit := do
   if cond then pure () else throw (IO.userError msg)
 
 def assertEq [BEq α] (actual expected : α) (msg : String) : IO Unit := do
-  assert (actual == expected) msg
+  ensure (actual == expected) msg
 
 def runGrpcM (action : Grpc.GrpcM α) : IO α := do
   match (← action.run) with

@@ -7,6 +7,9 @@ import Std.Async.Timer
 import Std.Data.HashMap
 import Std.Sync.Channel
 
+-- Preserve dependent command return types under the pinned compiler.
+set_option backward.do.legacy true
+
 public section
 
 namespace Grpc
@@ -2169,10 +2172,14 @@ private def rejectAggregateRequest (state : State) (streamId : Nat) (status : St
 
 private def rejectActiveRequest (state : State) (streamId : Nat) (status : Status) :
     Except Status (State × SharedFrameResult) := do
-  let commands ← unaryResponseCommands streamId {
-    status := status
-    data := ByteArray.empty
-  }
+  -- An incremental handler may already have sent the initial response headers.
+  -- Its rejection must then be trailers, without a second :status pseudo-header.
+  let sentHeaders := (_root_.Http2.Connection.stream? state.protocol streamId)
+    |>.any (fun stream => stream.sentHeaders)
+  let commands ← if sentHeaders then
+      pure #[.headers streamId (Headers.trailers status) true]
+    else
+      unaryResponseCommands streamId { status := status, data := ByteArray.empty }
   let dispatches := activeDispatchesForStream state.activeDispatches streamId
   let base := {
     state with

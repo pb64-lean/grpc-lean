@@ -1,0 +1,7 @@
+exports_files([
+    "default.nix",
+    "lean-overlay.nix",
+    "sources.json",
+    "toolchain.bzl",
+    "toolchain.nix",
+])

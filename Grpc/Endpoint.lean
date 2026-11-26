@@ -129,6 +129,13 @@ private def parseScheme (normalized : String) : Except Endpoint.ParseError Schem
   else
     .error .unsupportedScheme
 
+/-- Whether nothing usable follows the scheme separator. The standard URI parser
+accepts such input with no authority; an endpoint still reports it as an invalid
+URI, as it did when the parser rejected it. -/
+private def hasEmptyAuthority (normalized : String) : Bool :=
+  let rest := "://".intercalate ((normalized.splitOn "://").drop 1)
+  rest.isEmpty || rest.startsWith "/" || rest.startsWith "?" || rest.startsWith "#"
+
 private def parsedPort? : Std.Http.URI.Port → Option UInt16
   | .omitted | .empty => none
   | .value port => some port
@@ -150,7 +157,7 @@ def Endpoint.parse (address : String) : Except ParseError Endpoint := do
   let scheme ← parseScheme normalized
   let authority ← match uri.authority with
     | some authority => pure authority
-    | none => .error .missingAuthority
+    | none => .error (if hasEmptyAuthority normalized then .invalidUri else .missingAuthority)
   if authority.userInfo.isSome then
     .error .userInfoNotAllowed
   -- `URI.Query` cannot distinguish no query from a trailing bare `?`.

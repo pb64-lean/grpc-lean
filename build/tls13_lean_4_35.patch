@@ -1,0 +1,210 @@
+diff --git a/TLS13/X509/Certificate.lean b/TLS13/X509/Certificate.lean
+--- a/TLS13/X509/Certificate.lean
++++ b/TLS13/X509/Certificate.lean
+@@ -3,6 +3,8 @@
+ public import TLS13.X509.DER
+ public import TLS13.X509.PEM
+ public import TLS13.X509.Time
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/TLS13/X509/Chain.lean b/TLS13/X509/Chain.lean
+--- a/TLS13/X509/Chain.lean
++++ b/TLS13/X509/Chain.lean
+@@ -1,6 +1,8 @@
+ module
+ 
+ public import TLS13.X509.Signature
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/TLS13/X509/ChannelBinding.lean b/TLS13/X509/ChannelBinding.lean
+--- a/TLS13/X509/ChannelBinding.lean
++++ b/TLS13/X509/ChannelBinding.lean
+@@ -2,6 +2,8 @@
+ 
+ public import HaclStar.Sha256
+ public import TLS13.X509.Certificate
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/TLS13/X509/DER.lean b/TLS13/X509/DER.lean
+--- a/TLS13/X509/DER.lean
++++ b/TLS13/X509/DER.lean
+@@ -1,6 +1,8 @@
+ module
+ 
+ public import TLS13.X509.OID
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/TLS13/X509/Hostname.lean b/TLS13/X509/Hostname.lean
+--- a/TLS13/X509/Hostname.lean
++++ b/TLS13/X509/Hostname.lean
+@@ -2,6 +2,8 @@
+ 
+ public import Std.Net.Addr
+ public import TLS13.X509.Certificate
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/TLS13/X509/OID.lean b/TLS13/X509/OID.lean
+--- a/TLS13/X509/OID.lean
++++ b/TLS13/X509/OID.lean
+@@ -1,4 +1,6 @@
+ module
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/TLS13/X509/PEM.lean b/TLS13/X509/PEM.lean
+--- a/TLS13/X509/PEM.lean
++++ b/TLS13/X509/PEM.lean
+@@ -1,4 +1,6 @@
+ module
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/TLS13/X509/RSA.lean b/TLS13/X509/RSA.lean
+--- a/TLS13/X509/RSA.lean
++++ b/TLS13/X509/RSA.lean
+@@ -2,6 +2,8 @@
+ 
+ public import HaclStar.Sha256
+ public import TLS13.X509.Certificate
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/TLS13/X509/Signature.lean b/TLS13/X509/Signature.lean
+--- a/TLS13/X509/Signature.lean
++++ b/TLS13/X509/Signature.lean
+@@ -2,6 +2,8 @@
+ 
+ public import HaclStar.Signature
+ public import TLS13.X509.RSA
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/TLS13/X509/Time.lean b/TLS13/X509/Time.lean
+--- a/TLS13/X509/Time.lean
++++ b/TLS13/X509/Time.lean
+@@ -1,6 +1,8 @@
+ module
+ 
+ public import TLS13.X509.DER
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/Tls/Client.lean b/Tls/Client.lean
+--- a/Tls/Client.lean
++++ b/Tls/Client.lean
+@@ -9,6 +9,8 @@
+ public import Tls.Record
+ public import TLS13.KeySchedule
+ public import TLS13.X509
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/Tls/Client/Laws.lean b/Tls/Client/Laws.lean
+--- a/Tls/Client/Laws.lean
++++ b/Tls/Client/Laws.lean
+@@ -4,6 +4,8 @@
+ public import Tls.Record.Laws
+ import all Tls.Client
+ import all Tls.Record
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/Tls/Handshake.lean b/Tls/Handshake.lean
+--- a/Tls/Handshake.lean
++++ b/Tls/Handshake.lean
+@@ -1,4 +1,6 @@
+ module
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/Tls/Identity.lean b/Tls/Identity.lean
+--- a/Tls/Identity.lean
++++ b/Tls/Identity.lean
+@@ -3,6 +3,8 @@
+ public import HaclStar.Signature
+ public import TLS13.X509
+ public import Std.Sync.Mutex
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/Tls/Record.lean b/Tls/Record.lean
+--- a/Tls/Record.lean
++++ b/Tls/Record.lean
+@@ -2,6 +2,8 @@
+ 
+ import HaclStar.Aead
+ import TLS13.KeySchedule
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/Tls/Record/Laws.lean b/Tls/Record/Laws.lean
+--- a/Tls/Record/Laws.lean
++++ b/Tls/Record/Laws.lean
+@@ -8,6 +8,8 @@
+ -- specification and its refinement by `TLS13.KeySchedule`.
+ public import TLS13.KeySchedule.Refinement
+ import all Tls.Record
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/Tls/Server.lean b/Tls/Server.lean
+--- a/Tls/Server.lean
++++ b/Tls/Server.lean
+@@ -10,6 +10,8 @@
+ public import Tls.Record
+ public import TLS13.KeySchedule
+ public import TLS13.X509
++
++set_option backward.do.legacy true
+ 
+ public section
+ 
+diff --git a/Tls/Server/Laws.lean b/Tls/Server/Laws.lean
+--- a/Tls/Server/Laws.lean
++++ b/Tls/Server/Laws.lean
+@@ -5,6 +5,8 @@
+ public import TLS13.KeySchedule.Refinement
+ import all Tls.Server
+ import all Tls.Record
++
++set_option backward.do.legacy true
+ 
+ public section
+ 

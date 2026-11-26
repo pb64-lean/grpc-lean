@@ -24,7 +24,7 @@ syntax options := "[" options_entry,*,? "]"
 
 syntax enum_entry := ident " = " num ";"
 
-syntax (name := enumDec) "enum " ident (options)? " {" ppLine (enum_entry ppLine)* "}" : command
+scoped syntax (name := enumDec) "enum " ident (options)? " {" ppLine (enum_entry ppLine)* "}" : command
 
 
 syntax message_entry_modifier := &"optional" <|> &"repeated" <|> &"required"
@@ -36,15 +36,15 @@ syntax message_field_type := message_field_type_map <|> message_field_type_norma
 
 syntax message_entry := (message_entry_modifier)? message_field_type ident " = " num (options)? ";"
 
-syntax (name := messageDec) "message " ident (options)? " {" ppLine (message_entry ppLine)* "}" : command
+scoped syntax (name := messageDec) "message " ident (options)? " {" ppLine (message_entry ppLine)* "}" : command
 
-syntax (name := oneofDec) "oneof " ident " {" ppLine (message_entry ppLine)*  "}" : command
+scoped syntax (name := oneofDec) "oneof " ident " {" ppLine (message_entry ppLine)*  "}" : command
 
-syntax (name := extendDec) "extend " ident " {" ppLine (message_entry ppLine)* "}" : command
+scoped syntax (name := extendDec) "extend " ident " {" ppLine (message_entry ppLine)* "}" : command
 
 syntax proto_decl := enumDec <|> messageDec <|> oneofDec
 
-syntax (name := proto_mutual_stx) "proto_mutual " "{" ppLine (proto_decl ppLine)* "}" : command
+scoped syntax (name := proto_mutual_stx) "proto_mutual " "{" ppLine (proto_decl ppLine)* "}" : command
 
 namespace PrettyPrinter
 

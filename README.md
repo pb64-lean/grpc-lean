@@ -157,7 +157,7 @@ shutdown timer wins, `Async.race` leaves that native promise running, holding no
 worker, and the file descriptor is released by finalization only when
 `uv_shutdown` eventually settles. A TLS server handshake send uses the same
 bounded ownership rule: its TLS continuation ends on shutdown, but the
-uncancellable native send promise can remain. Lean 4.31's
+uncancellable native send promise can remain. Lean 4.35's
 `Std.Internal.UV.TCP.Socket` offers `shutdown` but no `close`, so prompt FIN is
 best-effort. A timed-out `uv_shutdown` can retain descriptor ownership until it
 settles. Deterministic descriptor release at the teardown point is outside the
@@ -402,12 +402,17 @@ bazel test //... --lockfile_mode=error
 ```
 
 Prerequisites: Bazel 8.5 (`.bazelversion`) and **Nix** — Bazel's Lean toolchain
-(4.31.0-pre, pinned by `third_party/Lean-zh/protobuf/nixpkgs.{nix,json}`) is
-built by Nix. The `lean-toolchain` selector uses nightly 2026-04-25, which is
-the same Lean commit, for Lake and editor portability. `lakefile.lean` is an
-IDE/LSP project model; Bazel remains the authoritative build. The optional
-`tools/link-lean-nix-toolchain.sh` helper exposes the Nix build under the local
-alias `rules-lean-grpc-nix-4.31` for direct comparison or manual selection.
+(4.35.0, pinned by `nix/sources.json`) is built by Nix. Lean 4.35 is the
+minimum supported compiler; earlier revisions of this repository support 4.31.
+The `lean-toolchain` selector names the same release for Lake and editor
+portability. `lakefile.lean` is an IDE/LSP project model; Bazel remains the
+authoritative build. The optional `tools/link-lean-nix-toolchain.sh` helper
+exposes the Nix build under the local alias `rules-lean-grpc-nix-4.35` for
+direct comparison or manual selection.
+
+The `rules_lean` and `tls13-lean` archives are patched for Lean 4.35 by the
+files under `build/`. A consuming root module needs the same overrides until
+those repositories carry the changes themselves.
 
 `bazel test //...` runs the hermetic suite: the runtime tests
 (gRPC protocol validation, all four dispatch shapes, flow control, live h2c

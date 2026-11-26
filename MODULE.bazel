@@ -15,14 +15,20 @@ module(
     compatibility_level = 1,
 )
 
-# Base Lean build rules.
+# Base Lean build rules. The patches preserve Lean 4.35 IR signatures and the
+# native deployment target.
 bazel_dep(name = "rules_lean", version = "0.1.0")
 archive_override(
     module_name = "rules_lean",
-    integrity = "sha256-tPQDP5DWBNcwtCbZVLPkNqeFjKjWzJulx05ScxooN6M=",
-    strip_prefix = "rules_lean-ac0ad9a76428a9aa05f885a53bab6eb302682649",
+    integrity = "sha256-uOKwWzQTFRRrLlL70Vl/LYGln6g+Kx7in5bGr01GkV8=",
+    patch_strip = 1,
+    patches = [
+        "//build:rules_lean_ir_signature.patch",
+        "//build:rules_lean_deployment_target.patch",
+    ],
+    strip_prefix = "rules_lean-945812c9b672f4eda9ac9ea87c2129d7a6842ce6",
     urls = [
-        "https://github.com/pb64-lean/rules_lean/archive/ac0ad9a76428a9aa05f885a53bab6eb302682649.tar.gz",
+        "https://github.com/pb64-lean/rules_lean/archive/945812c9b672f4eda9ac9ea87c2129d7a6842ce6.tar.gz",
     ],
 )
 
@@ -36,15 +42,31 @@ archive_override(
     ],
 )
 
+# Lean 4.35.0 compiler and standard library, built by Nix.
 lean = use_extension("@rules_lean//lean:extensions.bzl", "lean", dev_dependency = True)
 lean.nix_toolchain(
     name = "lean4",
     attr = "lean4_upstream_std",
-    nix_file = "@grpc_lean_protobuf//:nixpkgs.nix",
-    nix_file_deps = ["@grpc_lean_protobuf//:nixpkgs.json"],
+    nix_file = "//nix:toolchain.nix",
+    nix_file_deps = ["//nix:default.nix", "//nix:lean-overlay.nix", "//nix:sources.json"],
 )
 use_repo(lean, "lean4_toolchain")
 register_toolchains("@lean4_toolchain//:all", dev_dependency = True)
+
+# Lean's generated code and the native runtime adapters use the same compiler
+# closure as the Lean/Std build.
+bazel_dep(name = "rules_nixpkgs_core", version = "0.13.0", dev_dependency = True)
+bazel_dep(name = "rules_nixpkgs_cc", version = "0.13.0", dev_dependency = True)
+archive_override(
+    module_name = "rules_nixpkgs_cc",
+    integrity = "sha256-MCcfe9OA5OIOTXEywySUbE/bwx6+C7tmOKD2GjfnQ5c=",
+    strip_prefix = "rules_nixpkgs-0.13.0/toolchains/cc",
+    urls = ["https://github.com/tweag/rules_nixpkgs/releases/download/v0.13.0/rules_nixpkgs-0.13.0.tar.gz"],
+)
+bazel_dep(name = "platforms", version = "0.0.11")
+native_cc = use_extension("//nix:toolchain.bzl", "native_cc", dev_dependency = True)
+use_repo(native_cc, "nix_cc", "nix_cc_toolchains")
+register_toolchains("@nix_cc_toolchains//:all", dev_dependency = True)
 
 # Proto codegen dependencies.
 bazel_dep(name = "rules_proto", version = "7.1.0")
@@ -75,6 +97,9 @@ bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
 archive_override(
     module_name = "tls13-lean",
     integrity = "sha256-vgargdfA7hhiIIaXP14okda2Zo4nFRLus1nPVTfRvsc=",
+    # Retain the original do-elaboration semantics in the dependency's proofs.
+    patch_strip = 1,
+    patches = ["//build:tls13_lean_4_35.patch"],
     strip_prefix = "tls13-lean-0c61f21f3f0e46aa8789cd10f4e03871d1c002db",
     urls = [
         "https://github.com/pb64-lean/tls13-lean/archive/0c61f21f3f0e46aa8789cd10f4e03871d1c002db.tar.gz",

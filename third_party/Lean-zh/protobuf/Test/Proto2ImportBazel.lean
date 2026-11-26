@@ -12,18 +12,18 @@ def ofExcept {α} (e : Except ProtoError α) : IO α := do
   | .ok v => pure v
   | .error err => throw (IO.userError err.toString)
 
-def assert (cond : Bool) (msg : String) : IO Unit := do
+def ensure (cond : Bool) (msg : String) : IO Unit := do
   if cond then pure () else throw (IO.userError msg)
 
 def assertEq [BEq α] (a b : α) (msg : String) : IO Unit := do
-  assert (a == b) msg
+  ensure (a == b) msg
 
 def assertUnknownVarint (unknowns : Std.HashMap Nat (Array ProtoVal)) (fieldNumber expected : Nat)
     (label : String) : IO Unit := do
   match unknowns.get? fieldNumber with
   | none => throw (IO.userError s!"{label}: missing unknown field")
   | some values =>
-      assert (values.size == 1) s!"{label}: expected one unknown record"
+      ensure (values.size == 1) s!"{label}: expected one unknown record"
       match values[0]! with
       | .VARINT value => assertEq value expected s!"{label}: unknown varint mismatch"
       | _ => throw (IO.userError s!"{label}: expected varint unknown field")
@@ -37,7 +37,7 @@ def assertUnknownsHaveVarint (unknowns : Std.HashMap Nat (Array ProtoVal)) (fiel
         match value with
         | .VARINT actual => actual == expected
         | _ => false)
-      assert found s!"{label}: missing unknown varint {expected}"
+      ensure found s!"{label}: missing unknown varint {expected}"
 
 def assertUnknownsHavePackedBytes (unknowns : Std.HashMap Nat (Array ProtoVal)) (fieldNumber : Nat)
     (expected : ByteArray) (label : String) : IO Unit := do
@@ -48,7 +48,7 @@ def assertUnknownsHavePackedBytes (unknowns : Std.HashMap Nat (Array ProtoVal)) 
         match value with
         | .LEN data => data == expected
         | _ => false)
-      assert found s!"{label}: missing packed bytes"
+      ensure found s!"{label}: missing packed bytes"
 
 def assertHasVarintRecord (msg : Message) (fieldNumber expected : Nat) (label : String) :
     IO Unit := do
@@ -57,7 +57,7 @@ def assertHasVarintRecord (msg : Message) (fieldNumber expected : Nat) (label : 
     match record.value with
     | .VARINT value => value == expected
     | _ => false)
-  assert found s!"{label}: missing varint record {expected}"
+  ensure found s!"{label}: missing varint record {expected}"
 
 def mapEntryProtoVal (key : String) (value : Nat) : IO ProtoVal := do
   let entry := Message.set (Message.set Message.empty 1 (.LEN key.toUTF8)) 2 (.VARINT value)
@@ -82,7 +82,7 @@ def assertProtoValsHaveMapEntry (values : Array ProtoVal) (fieldNumber : Nat) (k
   for protoVal in values do
     if ← protoValIsMapEntry protoVal fieldNumber key value then
       found := true
-  assert found s!"{label}: missing map entry {key}={value}"
+  ensure found s!"{label}: missing map entry {key}={value}"
 
 def assertUnknownMapEntry (unknowns : Std.HashMap Nat (Array ProtoVal)) (fieldNumber : Nat)
     (key : String) (value : Nat) (label : String) : IO Unit := do
@@ -105,10 +105,10 @@ def testImportedStringBytesDefaults : IO Unit := do
   assertEq val.opt_bytes none "optional bytes should start absent"
 
   let msg ← ofExcept (_root_.test.proto2defaults.Defaults.toMessage val)
-  assert ((Message.getRecordsOf msg 1).size == 1) "required string default should serialize"
-  assert ((Message.getRecordsOf msg 2).size == 1) "required bytes default should serialize"
-  assert ((Message.getRecordsOf msg 5).size == 1) "required spaced string default should serialize"
-  assert ((Message.getRecordsOf msg 6).size == 1) "required spaced bytes default should serialize"
+  ensure ((Message.getRecordsOf msg 1).size == 1) "required string default should serialize"
+  ensure ((Message.getRecordsOf msg 2).size == 1) "required bytes default should serialize"
+  ensure ((Message.getRecordsOf msg 5).size == 1) "required spaced string default should serialize"
+  ensure ((Message.getRecordsOf msg 6).size == 1) "required spaced bytes default should serialize"
   let decoded ← ofExcept (_root_.test.proto2defaults.Defaults.fromMessage msg)
   assertEq decoded.req_string "hello" "required string default round-trip mismatch"
   assertEq decoded.req_bytes "world".toUTF8 "required bytes default round-trip mismatch"
@@ -121,8 +121,8 @@ def testImportedStringBytesDefaults : IO Unit := do
     opt_bytes := some "payload".toUTF8
   }
   let presentMsg ← ofExcept (_root_.test.proto2defaults.Defaults.toMessage present)
-  assert ((Message.getRecordsOf presentMsg 3).size == 1) "present optional string default should serialize"
-  assert ((Message.getRecordsOf presentMsg 4).size == 1) "present optional bytes default should serialize"
+  ensure ((Message.getRecordsOf presentMsg 3).size == 1) "present optional string default should serialize"
+  ensure ((Message.getRecordsOf presentMsg 4).size == 1) "present optional bytes default should serialize"
   let decodedPresent ← ofExcept (_root_.test.proto2defaults.Defaults.fromMessage presentMsg)
   assertEq decodedPresent.opt_string (some "fallback") "optional string default round-trip mismatch"
   assertEq decodedPresent.opt_bytes (some "payload".toUTF8) "optional bytes default round-trip mismatch"
@@ -181,7 +181,7 @@ def testClosedEnumUnknowns : IO Unit := do
     match record.value with
     | .LEN data => data == ByteArray.mk #[1]
     | _ => false)
-  assert hasKnownPacked "round-trip known packed enum should stay packed"
+  ensure hasKnownPacked "round-trip known packed enum should stay packed"
   assertHasVarintRecord roundTripPackedMsg 4 2 "round-trip unknown packed enum"
 
   let knownMapEntry ← mapEntryProtoVal "good" 1
@@ -192,7 +192,7 @@ def testClosedEnumUnknowns : IO Unit := do
   assertEq (decodedMap.status_by_name.get? "good")
     (some _root_.test.proto2defaults.Status.STATUS_ONE)
     "known enum map value should decode"
-  assert ((decodedMap.status_by_name.get? "bad").isNone)
+  ensure ((decodedMap.status_by_name.get? "bad").isNone)
     "unknown enum map value should not decode into map"
   assertUnknownMapEntry decodedMap.«Unknown.Fields» 1 "bad" 2 "enum map unknown"
 
