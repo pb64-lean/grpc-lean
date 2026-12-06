@@ -1,6 +1,7 @@
 module(
     name = "grpc_lean_protobuf",
-    version = "0.1.0",
+    version = "0.2.0",
+    compatibility_level = 2,
 )
 
 # ============================================================================
@@ -26,7 +27,7 @@ use_repo(lean, "lean4_toolchain")
 
 register_toolchains("@lean4_toolchain//:all")
 
-bazel_dep(name = "grpc_lean_protobuf_binary", version = "0.1.0")
+bazel_dep(name = "grpc_lean_protobuf_binary", version = "0.2.0")
 local_path_override(
     module_name = "grpc_lean_protobuf_binary",
     path = "../binary",

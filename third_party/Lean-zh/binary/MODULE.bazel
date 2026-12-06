@@ -1,6 +1,7 @@
 module(
     name = "grpc_lean_protobuf_binary",
-    version = "0.1.0",
+    version = "0.2.0",
+    compatibility_level = 2,
 )
 
 # ============================================================================

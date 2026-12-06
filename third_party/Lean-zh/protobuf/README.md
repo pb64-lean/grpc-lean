@@ -2,9 +2,7 @@
 
 The protobuf half of `rules_lean_grpc`: a wire-format runtime and
 `protoc-gen-lean4`, a protoc plugin that writes ordinary Lean source. It began
-as a copy of [Lean-zh/protobuf](https://github.com/Lean-zh/protobuf) and has
-since diverged; that project's schema notation and `#load_proto_file` commands
-are not part of it.
+as a copy of [Lean-zh/protobuf](https://github.com/Lean-zh/protobuf).
 
 | Path | Contents |
 |---|---|
@@ -13,15 +11,41 @@ are not part of it.
 | `Protobuf/Google` | Generated types for `descriptor.proto`, `plugin.proto`, `timestamp.proto`, and `duration.proto`. |
 | `Plugin.lean` | `protoc-gen-lean4`: module headers, reflection descriptors, and gRPC service bindings around the emitter's output. |
 
-Use the generator through `lean_proto_library` in the parent module. It is
-built and tested from there; this directory is a Bazel module only so that
-consumers can depend on the runtime without the gRPC library.
+Use the generator through `lean_proto_library` in the parent module. Consumers
+can depend on `@grpc_lean_protobuf//:protobuf` for the runtime. The public
+`v0.2.0` release archive contains `rules_lean_grpc`, `grpc_lean_protobuf`, and
+`grpc_lean_protobuf_binary`. In the consumer's root `MODULE.bazel`, use
+`version = "0.2.0"` and SHA-256 `archive_override` pins with a separate strip
+prefix for each module. A runtime-only consumer needs the two protobuf module
+overrides and the public `rules_lean` pin.
+[Consumer setup](../../../README.md#consuming-the-bazel-modules)
 
 `nixpkgs.nix`, `nixpkgs.json`, and the toolchain declaration in `MODULE.bazel`
-define Lean 4.31. Sibling repositories that have not moved to 4.35 load them
-from this module by label, and their lockfiles record that declaration, so they
-are kept unchanged. The parent module builds with the 4.35 definition under its
-own `nix/` directory.
+provide Lean 4.31 labels for unmigrated sibling repositories. Register a Lean
+4.35 toolchain in the consuming root module for `0.2.0`.
+
+## 0.2.0 breaking changes and migration
+
+Use Lean 4.35 or later. Move schemas into `.proto` files and import the plain
+Lean modules produced by `lean_proto_library`. Use structure literals and
+updates to build messages and set fields.
+
+The release removes `Protobuf.Notation`, `Protobuf.Elab`, `Protobuf.Versions`,
+`#load_proto_file`, `#load_proto_dir`, the `<~`, `<~?`, `<~f`, and `<~p` setter
+notation, and typed extension accessors. Drop `backend = "notation"` from
+`lean_proto_library` calls.
+
+### Schema support
+
+The binary proto3 codecs pass the upstream conformance suite
+(`//conformance` in the parent module). The bootstrap proto2 subset covers
+explicit presence, `required`, and unpacked repeated fields. To use that
+subset, invoke the protoc plugin with `allow_proto2=true`. The Bazel rule
+generates codecs from proto3 schemas.
+
+Proto2 groups, explicit defaults, and closed enums, protobuf editions, and
+protobuf JSON and text formats are unsupported. Extension bytes are preserved
+in unknown fields of the extended message.
 
 ## Generated code
 
@@ -52,21 +76,6 @@ Generated source has no macro hygiene. It refers to core declarations through
 `_root_`, and to schema types by their full names. A field whose name is a Lean
 keyword is written between `«»`; `Protobuf/Codegen/Names.lean` holds the keyword
 list for the supported compiler.
-
-## Schema support
-
-proto3 binary encoding and decoding pass the upstream conformance suite, which
-`//conformance` in the parent module runs. JSON and text format are not
-implemented.
-
-proto2 input is accepted only with the plugin option `allow_proto2=true`, which
-`lean_proto_library` does not set, and only as far as `descriptor.proto` needs:
-explicit presence, `required`, and unpacked repeated fields. Groups are
-rejected. Enums are decoded as open, `default` options are not applied, and
-editions are not supported.
-
-Extensions are not modelled. Their values remain in the unknown fields of the
-extended message.
 
 ## Regenerating the checked-in types
 

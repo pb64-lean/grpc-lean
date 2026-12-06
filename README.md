@@ -269,9 +269,26 @@ wired with `proto_deps`. Only Lean is emitted — no C++ adapter code.
 
 `google/protobuf/descriptor.proto`, `timestamp.proto`, and `duration.proto` are
 provided by the runtime; other well-known types need their own
-`lean_proto_library`. The generated names, the proto2 subset, and the
-limitations (no JSON or text format, no extension accessors) are described in
-the [protobuf README](third_party/Lean-zh/protobuf/README.md).
+`lean_proto_library`. See the generated-code naming and field mappings.
+[Protobuf README](third_party/Lean-zh/protobuf/README.md#generated-code)
+
+## 0.2.0 breaking changes and migration
+
+Use Lean 4.35 or later and the `0.2.0` Bazel modules (compatibility level 2).
+Move schemas into `.proto` files, generate plain Lean with `lean_proto_library`,
+and import the generated modules. Use Lean structure literals and updates to
+construct messages and set fields.
+
+The release removes `Protobuf.Notation`, `Protobuf.Elab`, `Protobuf.Versions`,
+`#load_proto_file`, `#load_proto_dir`, the `<~`, `<~?`, `<~f`, and `<~p` setter
+notation, and typed extension accessors. Drop `backend = "notation"` from
+`lean_proto_library` calls.
+
+The generator supports binary proto3 and the bootstrap proto2 subset
+(explicit presence, `required`, and unpacked repeated fields) through the
+protoc plugin option `allow_proto2=true`. Proto2 groups, explicit defaults, and
+closed enums, protobuf editions, and protobuf JSON and text formats are
+unsupported. Extension bytes are preserved in unknown fields.
 
 ## HTTP/2 integration scope
 
@@ -409,19 +426,12 @@ bazel test //... --lockfile_mode=error
 ```
 
 Prerequisites: Bazel 8.5 (`.bazelversion`) and **Nix** — Bazel's Lean toolchain
-(4.35.0, pinned by `nix/sources.json`) is built by Nix. Lean 4.35 is the
-minimum supported compiler; earlier revisions of this repository support 4.31.
+(4.35.0, pinned by `nix/sources.json`) is built by Nix.
 The `lean-toolchain` selector names the same release for Lake and editor
 portability. `lakefile.lean` is an IDE/LSP project model; Bazel remains the
 authoritative build. The optional `tools/link-lean-nix-toolchain.sh` helper
 exposes the Nix build under the local alias `rules-lean-grpc-nix-4.35` for
 direct comparison or manual selection.
-
-`rules_lean` and `tls13-lean` are pinned to commits of their private
-repositories (`pb64-lean/rules_lean-priv`, `pb64-lean/tls13-lean-priv`), which
-build with Lean 4.35 unpatched. Bazel fetches them with Git, so the build needs
-GitHub credentials for the organization, and a consuming root module needs the
-same two overrides. The archived public repositories stop before those commits.
 
 `bazel test //...` runs the hermetic suite: the upstream protobuf conformance
 suite (`//conformance`, binary proto3), the generated-codec unit tests, a check
@@ -442,6 +452,58 @@ library), and the two
 PostgreSQL-backed service and in-process proof checking of client-supplied
 Lean terms) and the vendored `third_party` modules are excluded from `//...`
 by `.bazelignore`.
+
+### Consuming the Bazel modules
+
+All three gRPC modules come from the same public release archive. To pin
+`v0.2.0`, download the archive and compute its SHA-256 integrity value once.
+
+```sh
+curl -fL https://github.com/pb64-lean/grpc-lean/archive/refs/tags/v0.2.0.tar.gz \
+  -o grpc-lean-0.2.0.tar.gz &&
+  printf 'sha256-%s\n' "$(openssl dgst -sha256 -binary grpc-lean-0.2.0.tar.gz | openssl base64 -A)"
+```
+
+Add these declarations to your root `MODULE.bazel` and set `grpc_integrity`
+to the value printed above.
+
+```starlark
+bazel_dep(name = "rules_lean_grpc", version = "0.2.0")
+bazel_dep(name = "grpc_lean_protobuf", version = "0.2.0")
+bazel_dep(name = "grpc_lean_protobuf_binary", version = "0.2.0")
+bazel_dep(name = "rules_lean", version = "0.1.0")
+bazel_dep(name = "rules_proto", version = "7.1.0")
+
+grpc_urls = ["https://github.com/pb64-lean/grpc-lean/archive/refs/tags/v0.2.0.tar.gz"]
+grpc_integrity = "<SHA-256 integrity value>"
+
+archive_override(
+    module_name = "rules_lean_grpc",
+    urls = grpc_urls,
+    strip_prefix = "grpc-lean-0.2.0",
+    integrity = grpc_integrity,
+)
+archive_override(
+    module_name = "grpc_lean_protobuf",
+    urls = grpc_urls,
+    strip_prefix = "grpc-lean-0.2.0/third_party/Lean-zh/protobuf",
+    integrity = grpc_integrity,
+)
+archive_override(
+    module_name = "grpc_lean_protobuf_binary",
+    urls = grpc_urls,
+    strip_prefix = "grpc-lean-0.2.0/third_party/Lean-zh/binary",
+    integrity = grpc_integrity,
+)
+```
+
+Bazel reads overrides from the consumer's root module. Copy the three public
+`archive_override` blocks for `rules_lean`, `http2-lean`, and `tls13-lean` into
+that module. [Release module definition](MODULE.bazel)
+
+Register a Lean 4.35 toolchain in the consumer. The service example shows how
+to register the pinned Nix compiler from `@rules_lean_grpc//nix:toolchain.nix`.
+[Example module definition](examples/grpc_service/MODULE.bazel)
 
 ## Assurance and trusted boundary
 

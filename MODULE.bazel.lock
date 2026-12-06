@@ -258,7 +258,7 @@
     "//nix:toolchain.bzl%native_cc": {
       "general": {
         "bzlTransitiveDigest": "TWkRHPdW8XReovJupruxY3Fy0OGjjcwk8cZtazQvJPg=",
-        "usagesDigest": "c+vas1G16RBsrz6c2gdP7Z0LL+G0+y288ykrxsVdq3g=",
+        "usagesDigest": "bozHn+KNetXy7ZZEvFKr9qj+tcqUTsASchxB4L9bB+I=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},
@@ -1276,7 +1276,7 @@
     "@@rules_lean+//lean:extensions.bzl%lean": {
       "general": {
         "bzlTransitiveDigest": "yUE386sf/IF42kbW5L/PrxxyfmPnZ7dLeSJAzaE1+kw=",
-        "usagesDigest": "DCpyM9rfU9OsB5MTlLjJnnJrmpKfhAAwRLB+9+99szk=",
+        "usagesDigest": "5UUxwRziqcudKGcftjexudPDGCK2z5WARe7YrXbCLcc=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},

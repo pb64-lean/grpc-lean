@@ -18,10 +18,10 @@ package «rules-lean-grpc» where
   leanOptions := #[⟨`experimental.module, true⟩]
 
 require «tls13-lean» from git
-  "https://github.com/pb64-lean/tls13-lean-priv.git" @
-  "8c434ee6d7915489a522667aa6f409e39cd38f61"
+  "https://github.com/pb64-lean/tls13-lean.git" @
+  "8cf6e56b95b6804feed0d2c453c093ee623ec895"
 require «http2-lean» from git
-  "https://github.com/pb64-lean/http2-lean-priv.git" @
+  "https://github.com/pb64-lean/http2-lean.git" @
   "6ab07dd24d35a2bcef1cdefadba4c2bd6dd640f7"
 
 /- Keep the editor's Lake module graph aligned with MODULE.bazel. Bazel remains
