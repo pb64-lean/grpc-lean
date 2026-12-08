@@ -16,9 +16,9 @@ module(
 bazel_dep(name = "rules_lean", version = "0.1.0")
 archive_override(
     module_name = "rules_lean",
-    integrity = "sha256-aWkbWWh5F12JWogs5HSCC0Catl7gcH3ffzSDAX4Q3mg=",
-    strip_prefix = "rules_lean-8747b217e8a5b1f161cded119b3c337eab5c3527",
-    urls = ["https://github.com/pb64-lean/rules_lean/archive/8747b217e8a5b1f161cded119b3c337eab5c3527.tar.gz"],
+    integrity = "sha256-+mvsMahwFY5/WcxE89Gqskio6HCFi1XSWEZonNSISpo=",
+    strip_prefix = "rules_lean-9803f8057d142ca3d652a8ba30f91cc260d05acc",
+    urls = ["https://github.com/pb64-lean/rules_lean/archive/9803f8057d142ca3d652a8ba30f91cc260d05acc.tar.gz"],
 )
 
 # Lean 4.35.0 compiler and standard library: the same Nix definition the
@@ -27,11 +27,11 @@ lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")
 lean.nix_toolchain(
     name = "lean4",
     attr = "lean4_upstream_std",
-    nix_file = "@rules_lean_grpc//nix:toolchain.nix",
+    nix_file = "@rules_lean//nix:toolchain.nix",
     nix_file_deps = [
-        "@rules_lean_grpc//nix:default.nix",
-        "@rules_lean_grpc//nix:lean-overlay.nix",
-        "@rules_lean_grpc//nix:sources.json",
+        "@rules_lean//nix:default.nix",
+        "@rules_lean//nix:lean-overlay.nix",
+        "@rules_lean//nix:sources.json",
     ],
 )
 use_repo(lean, "lean4_toolchain")
@@ -51,17 +51,17 @@ local_path_override(
 bazel_dep(name = "http2-lean", version = "0.1.0", repo_name = "http2_lean")
 archive_override(
     module_name = "http2-lean",
-    integrity = "sha256-GhJ4sgNpK6ny0QvhjfmcUx0nlb6uVogY8wJYkJp91Ng=",
-    strip_prefix = "http2-lean-6ab07dd24d35a2bcef1cdefadba4c2bd6dd640f7",
-    urls = ["https://github.com/pb64-lean/http2-lean/archive/6ab07dd24d35a2bcef1cdefadba4c2bd6dd640f7.tar.gz"],
+    integrity = "sha256-Sh8jZRaxo6kEaW9sDrPeB/BxSk0BVpQByHqXVdgLb7M=",
+    strip_prefix = "http2-lean-831cb714aaf404790294807831a8224f12087daf",
+    urls = ["https://github.com/pb64-lean/http2-lean/archive/831cb714aaf404790294807831a8224f12087daf.tar.gz"],
 )
 
 bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
 archive_override(
     module_name = "tls13-lean",
-    integrity = "sha256-EQVkrho0BefZq1mJ2cajwfmXteKNPfBMoJwLa1wQO+0=",
-    strip_prefix = "tls13-lean-8cf6e56b95b6804feed0d2c453c093ee623ec895",
-    urls = ["https://github.com/pb64-lean/tls13-lean/archive/8cf6e56b95b6804feed0d2c453c093ee623ec895.tar.gz"],
+    integrity = "sha256-nDcnQ6pBtxPVM3OBnR0D76YA1uIoQozdz+IuwItGXzk=",
+    strip_prefix = "tls13-lean-0afdbe38f53e5ad3c8906aaf59eb9ff47e1337c0",
+    urls = ["https://github.com/pb64-lean/tls13-lean/archive/0afdbe38f53e5ad3c8906aaf59eb9ff47e1337c0.tar.gz"],
 )
 
 bazel_dep(name = "grpc_lean_protobuf", version = "0.2.0")
@@ -108,8 +108,12 @@ archive_override(
 nix_repo = use_extension("@rules_nixpkgs_core//extensions:repository.bzl", "nix_repo")
 nix_repo.file(
     name = "nixpkgs",
-    file = "//:nixpkgs.nix",
-    file_deps = ["//:nixpkgs.json"],
+    file = "@rules_lean//nix:toolchain.nix",
+    file_deps = [
+        "@rules_lean//nix:default.nix",
+        "@rules_lean//nix:lean-overlay.nix",
+        "@rules_lean//nix:sources.json",
+    ],
 )
 use_repo(nix_repo, "nixpkgs")
 

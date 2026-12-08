@@ -4,7 +4,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TOOLCHAIN_NAME="${1:-rules-lean-grpc-nix-4.35}"
 NIX_ATTR="${LEAN_NIX_ATTR:-lean4_upstream_std}"
-NIX_FILE="${LEAN_NIX_FILE:-${ROOT}/nix/toolchain.nix}"
 
 if ! command -v nix >/dev/null 2>&1; then
   echo "nix is required to resolve ${NIX_ATTR}" >&2
@@ -15,6 +14,16 @@ if [[ "${TOOLCHAIN_NAME}" == *['/:']* ]]; then
   echo "${TOOLCHAIN_NAME} is not a local Nix toolchain name" >&2
   echo "Pass a plain local alias (no '/' or ':')." >&2
   exit 1
+fi
+
+NIX_FILE="${LEAN_NIX_FILE:-}"
+if [[ -z "${NIX_FILE}" ]]; then
+  # Bazel prints <path>:<line>:<column>: source file <label>.
+  nix_location="$(
+    cd "${ROOT}"
+    bazel query --lockfile_mode=error --output=location @rules_lean//nix:toolchain.nix
+  )"
+  NIX_FILE="${nix_location%:*:*: source file *}"
 fi
 
 toolchain_path="$(

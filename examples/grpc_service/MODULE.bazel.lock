@@ -1257,8 +1257,8 @@
     },
     "@@rules_lean+//lean:extensions.bzl%lean": {
       "general": {
-        "bzlTransitiveDigest": "yUE386sf/IF42kbW5L/PrxxyfmPnZ7dLeSJAzaE1+kw=",
-        "usagesDigest": "mfTtDtLZa0p4Cc+2RKqEBJBhncVgq0sjWefUyqA9fmI=",
+        "bzlTransitiveDigest": "wBGvgrtpyQNQj/b0vK6QfL6t2D8rHEpWAlVk7wgQ9h0=",
+        "usagesDigest": "9OV5nGxnP6GLc6w6CC1b+oqyZFwlBmqP6LuERO5Ji7A=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},
@@ -1266,11 +1266,11 @@
           "lean4_toolchain": {
             "repoRuleId": "@@rules_lean+//lean:repositories.bzl%lean_nix_toolchain_repository",
             "attributes": {
-              "nix_file": "@@rules_lean_grpc+//nix:toolchain.nix",
+              "nix_file": "@@rules_lean+//nix:toolchain.nix",
               "nix_file_deps": [
-                "@@rules_lean_grpc+//nix:default.nix",
-                "@@rules_lean_grpc+//nix:lean-overlay.nix",
-                "@@rules_lean_grpc+//nix:sources.json"
+                "@@rules_lean+//nix:default.nix",
+                "@@rules_lean+//nix:lean-overlay.nix",
+                "@@rules_lean+//nix:sources.json"
               ],
               "attr": "lean4_upstream_std"
             }
@@ -1279,8 +1279,8 @@
         "recordedRepoMappingEntries": [
           [
             "",
-            "rules_lean_grpc",
-            "rules_lean_grpc+"
+            "rules_lean",
+            "rules_lean+"
           ]
         ]
       }
@@ -1334,7 +1334,7 @@
     "@@rules_nixpkgs_core+//extensions:repository.bzl%nix_repo": {
       "general": {
         "bzlTransitiveDigest": "dTTtWNdwe7E4j77oKh1mHI1qtdxfaVSGSZa1oPf2QjU=",
-        "usagesDigest": "A1JvsVbFLlAji5wtk7zCuwjRZbfRJscKMmQjw0OXMGc=",
+        "usagesDigest": "HMRYKaD5/Z70qg1WOEzyDp65ErZbt0QJ2KjuPe0E8fE=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},
@@ -1343,9 +1343,11 @@
             "repoRuleId": "@@rules_nixpkgs_core+//:nixpkgs.bzl%_nixpkgs_local_repository",
             "attributes": {
               "unmangled_name": "nixpkgs",
-              "nix_file": "@@//:nixpkgs.nix",
+              "nix_file": "@@rules_lean+//nix:toolchain.nix",
               "nix_file_deps": [
-                "@@//:nixpkgs.json"
+                "@@rules_lean+//nix:default.nix",
+                "@@rules_lean+//nix:lean-overlay.nix",
+                "@@rules_lean+//nix:sources.json"
               ],
               "nix_file_content": ""
             }
@@ -1360,6 +1362,11 @@
           "reproducible": false
         },
         "recordedRepoMappingEntries": [
+          [
+            "",
+            "rules_lean",
+            "rules_lean+"
+          ],
           [
             "rules_nixpkgs_core+",
             "bazel_skylib",

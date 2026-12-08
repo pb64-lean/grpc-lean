@@ -425,8 +425,8 @@ cd grpc-lean
 bazel test //... --lockfile_mode=error
 ```
 
-Prerequisites: Bazel 8.5 (`.bazelversion`) and **Nix** — Bazel's Lean toolchain
-(4.35.0, pinned by `nix/sources.json`) is built by Nix.
+Bazel 8.5 (`.bazelversion`) and **Nix** are required. The pinned `rules_lean`
+archive supplies the Lean 4.35.0 toolchain through `@rules_lean//nix:toolchain.nix`.
 The `lean-toolchain` selector names the same release for Lake and editor
 portability. `lakefile.lean` is an IDE/LSP project model; Bazel remains the
 authoritative build. The optional `tools/link-lean-nix-toolchain.sh` helper
@@ -501,8 +501,8 @@ Bazel reads overrides from the consumer's root module. Copy the three public
 `archive_override` blocks for `rules_lean`, `http2-lean`, and `tls13-lean` into
 that module. [Release module definition](MODULE.bazel)
 
-Register a Lean 4.35 toolchain in the consumer. The service example shows how
-to register the pinned Nix compiler from `@rules_lean_grpc//nix:toolchain.nix`.
+Register a Lean 4.35.0 toolchain in the consumer. The service example shows how
+to register the pinned Nix compiler from `@rules_lean//nix:toolchain.nix`.
 [Example module definition](examples/grpc_service/MODULE.bazel)
 
 ## Assurance and trusted boundary
