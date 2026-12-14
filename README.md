@@ -150,13 +150,10 @@ with that task and its `ActiveConnection` still visible rather than orphaning
 it. A later wait can complete if the user work eventually returns.
 
 Every teardown then attempts to retire the local socket in `Async`, including after peer
-EOF (which is only a read-side half-close). The plaintext/TLS writer drain and
-write-side shutdown are each raced against a short timer: a peer that has
-stopped reading cannot stall teardown, and no worker thread is parked. When the
-shutdown timer wins, `Async.race` leaves that native promise running, holding no
-worker, and the file descriptor is released by finalization only when
-`uv_shutdown` eventually settles. A TLS server handshake send uses the same
-bounded ownership rule: its TLS continuation ends on shutdown, but the
+EOF (which is only a read-side half-close). Writer drain and write-side shutdown
+each have a short timeout so a stalled peer cannot block teardown. The server
+disarms the timeout when the operation finishes early. A TLS server handshake
+send also has bounded cleanup. Its TLS continuation ends on shutdown, but the
 uncancellable native send promise can remain. Lean 4.35's
 `Std.Internal.UV.TCP.Socket` offers `shutdown` but no `close`, so prompt FIN is
 best-effort. A timed-out `uv_shutdown` can retain descriptor ownership until it

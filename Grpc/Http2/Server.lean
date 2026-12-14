@@ -218,29 +218,28 @@ private def ofStatusExcept (result : Except Status α) : IO α :=
 abandons the attempt and lets the handle go. -/
 private def closeFlushTimeoutMs : Nat := 200
 
-/-- Connection teardown uses bounded, asynchronous write-side shutdown.
+/-- A failed write also ends the wait. Selecting on completion disarms the
+timeout before the connection owner exits, even when teardown finishes early. -/
+private def waitForFlush (task : AsyncTask Unit) : Async Bool := do
+  let finished : Selector Unit := {
+    tryFn := do
+      if ← IO.hasFinished task then return some ()
+      return none
+    registerFn := fun waiter => do
+      BaseIO.chainTask task fun _ =>
+        waiter.race (pure ()) fun promise => promise.resolve (.ok ())
+    unregisterFn := pure ()
+  }
+  let timer ← Selector.sleep (Std.Time.Millisecond.Offset.ofNat closeFlushTimeoutMs)
+  Selectable.one #[
+    Selectable.case finished fun _ => pure true,
+    Selectable.case timer fun _ => pure false
+  ]
 
-`Std.Async.TCP` in Lean 4.31 exposes `shutdown` but no full `close` operation.
-The internal socket API likewise has no `uv_close` binding, and its handle
-layout is not part of the published runtime ABI. Write-side shutdown is
-therefore the strongest transport-retirement operation available here.
-
-The shutdown stays in `Async`, so waiting suspends cooperatively without
-occupying a worker. Racing it against `closeFlushTimeoutMs` prevents a peer
-that has stopped reading from causing an unbounded teardown wait. In the
-ordinary case, the peer receives an attributable FIN behind the GOAWAY.
-
-`Async.race` does not cancel its losing branch. If the timer wins, one
-`client.shutdown` task per stalled peer can remain suspended until
-`uv_shutdown` completes or fails. The task holds the `Client`, so descriptor
-release occurs through finalization rather than at the teardown point. The
-contract therefore provides bounded cooperative teardown and best-effort FIN,
-but not deterministic descriptor release. -/
+/-- A timed-out native shutdown can still hold the socket until libuv settles. -/
 private def closeConnectionSocket (client : TCP.Socket.Client) : Std.Async.Async Unit := do
   try
-    Std.Async.Async.race
-      (client.shutdown)
-      (Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat closeFlushTimeoutMs))
+    discard <| waitForFlush (← Async.toIO client.shutdown)
   catch _ =>
     pure ()
 
@@ -297,14 +296,7 @@ private def sendBytes (writer : SocketWriter) (bytes : ByteArray) : IO Unit := d
 private def drainSocketWriter (writer : SocketWriter) : Std.Async.Async Unit := do
   writer.budget.close
   discard <| writer.outbound.close.toBaseIO
-  let drained ← Std.Async.Async.race
-    (do
-      try Std.Async.Async.ofAsyncTask writer.task catch _ => pure ()
-      pure true)
-    (do
-      Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat closeFlushTimeoutMs)
-      pure false)
-  unless drained do
+  unless ← waitForFlush writer.task do
     -- `Std.Async.TCP` exposes no full close/cancel-send operation. Cancelling
     -- the writer owner prevents its Lean continuation from outliving teardown;
     -- the bounded socket shutdown below then makes the best available attempt

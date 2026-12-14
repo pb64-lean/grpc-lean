@@ -151,10 +151,12 @@ def main : IO Unit := do
     | .v4 addr => addr.port
     | .v6 addr => addr.port
 
-  let clientTask ← IO.asTask (clientWork port certPem)
-  match ← IO.wait clientTask with
-  | .ok () => pure ()
-  | .error e => throw e
-
-  Grpc.Server.shutdown server
+  try
+    let clientTask ← IO.asTask (clientWork port certPem)
+    match ← IO.wait clientTask with
+    | .ok () => pure ()
+    | .error e => throw e
+  finally
+    Grpc.Server.shutdown server
+    Grpc.Server.wait server
   IO.println "all gRPC/TLS assertions passed"
