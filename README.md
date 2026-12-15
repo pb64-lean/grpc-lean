@@ -25,7 +25,7 @@ flowchart TB
         REG --> GH2["Grpc.Http2: RPC stream lifecycle,<br/>dispatch, deadlines, keepalive"]
         GH2 --> H2["http2-lean: frames, HPACK,<br/>headers and shared runtime"]
         GH2 --> TCP["Std.Async TCP (plaintext h2c)"]
-        GH2 --> TLS["http2-lean TLS sessions → tls13-lean → HACL*"]
+        GH2 --> TLS["http2-lean TLS sessions → tls13-lean → HACL*, BearSSL, Fiat Crypto, mlkem-native"]
         CL["Grpc.Client<br/>reader/writer tasks, per-call handles"] --> GH2
         SVC["Grpc.Services.Health<br/>Grpc.Services.Reflection"] --> REG
     end
@@ -352,32 +352,41 @@ Unsupported or intentionally ignored:
 
 ## TLS
 
-`Grpc.Server.serveTls` terminates TLS 1.3 with ALPN `"h2"` given a DER
-certificate chain and a raw Ed25519 signing key. `Client.connectTls` validates
-the peer chain and hostname against the `Http2.Client.TlsConfig` supplied by
-the caller. Missing trust anchors or a missing verification identity fail
-closed; disabling both checks requires the explicit
-`insecureSkipVerification` development option. `Grpc.Tls.Rest` additionally provides a minimal
-HTTP/1.1 JSON server over the same TLS stack (one request per connection; not
-a general HTTP server). Its accept/connection owners and waits are bounded and
-tracked like the gRPC server; it has the same unavoidable losing native
-send/shutdown promise when a peer stops reading because no hard close exists.
-`Grpc.Tls.Rest.connectionFailures` exposes the bounded last 64 non-fatal
-connection failures as connection ID, lifecycle stage, and message.
+`Grpc.Server.serveTls` serves gRPC over TLS 1.3 with ALPN `h2`.
+`Grpc.Tls.Rest.serve` serves one HTTP/1.1 JSON request per TLS connection.
+Both listeners accept a leaf-first DER `certificateChain` and a 32-byte
+Ed25519 `signingKey` seed. To use a validated Ed25519, ECDSA P-256 or P-384,
+or RSA-PSS identity, set `identity? := some identity`. This supplies both
+the chain and key, so the legacy fields can be omitted.
 
-The server negotiates a single suite — TLS_CHACHA20_POLY1305_SHA256, X25519
-(P-256 only when configured), Ed25519 — but selects it from the client's
-offered overlap per RFC 8446, so mainstream clients interoperate:
-`//examples/lean_proto:note_grpcurl_tls_interop_test` completes real
-handshakes with **grpcurl** (Go `crypto/tls`) and **OpenSSL `s_client`**,
-negotiating ALPN `h2` and running gRPC over the result (see
-[Interoperability status](#interoperability-status)).
+For mutual TLS, set `clientAuth?` to a `Tls.Server.ClientAuthPolicy` with
+the client trust store. The policy requires a client certificate by default.
+Both listeners start the handshake deadline before refreshing the policy's
+`now`. The `handshakeTimeoutMs` setting defaults to 10,000 ms and covers
+the wait for ClientHello through the client's Finished message.
 
-TLS limitations:
+By default, `Http2.Client.TlsConfig` requires `trustAnchorsPEM` and either
+`verificationName` or `serverName` to verify the server. For mutual TLS,
+also supply a client certificate and key through its `identity` field.
+`Grpc.Client.connectTls` requires `h2` before sending a client certificate.
+An empty ALPN list defaults to `h2`. A custom list must include `h2`, and
+the client offers only that protocol. Client identities require both chain
+and hostname verification. The `insecureSkipVerification` option is for
+development connections without a client identity.
 
-- One suite, one group, one signature algorithm: a client that offers none of
-  them (for example an FIPS-restricted or TLS 1.2-only client) gets a
-  handshake failure rather than a fallback.
+Both servers negotiate AES-256-GCM, AES-128-GCM or ChaCha20-Poly1305.
+They generate fresh key material for X25519MLKEM768, X25519, P-256 and P-384
+and support HelloRetryRequest when a key share is missing. The
+`//examples/lean_proto:note_grpcurl_tls_interop_test` target exercises
+TLS 1.3 and ALPN `h2` with **grpcurl** and **OpenSSL `s_client`**.
+
+TLS readers distinguish an authenticated `close_notify` from a bare TCP
+EOF, which signals truncation. A unary call waiting for trailers reports
+`UNAVAILABLE` on truncation. `Grpc.Tls.Rest.connectionFailures` retains
+the last 64 connection failures with the connection ID, stage and message,
+including responses the TLS writer could not finish before the drain deadline.
+Writer drain and socket shutdown are bounded. A blocked native write can
+outlive that bound because the socket API lacks a hard close.
 
 Server keepalive, cause-carrying teardown, connection registration, and the
 graceful-shutdown drain have the same ownership semantics over plaintext and
@@ -452,8 +461,13 @@ by `.bazelignore`.
 
 ### Consuming the Bazel modules
 
-All three gRPC modules come from the same public release archive. To pin
-`v0.2.0`, download the archive and compute its SHA-256 integrity value once.
+Use the same gRPC revision for all three modules, their dependency overrides
+and the Lean toolchain. For the TLS features in this checkout, follow the
+[service example](examples/grpc_service/MODULE.bazel) and adjust its three
+`local_path_override` paths relative to your root module.
+
+To use the published `v0.2.0` release, download its archive and compute its
+SHA-256 integrity value once.
 
 ```sh
 curl -fL https://github.com/pb64-lean/grpc-lean/archive/refs/tags/v0.2.0.tar.gz \
@@ -494,13 +508,12 @@ archive_override(
 )
 ```
 
-Bazel reads overrides from the consumer's root module. Copy the three public
-`archive_override` blocks for `rules_lean`, `http2-lean`, and `tls13-lean` into
-that module. [Release module definition](MODULE.bazel)
-
-Register a Lean 4.35.0 toolchain in the consumer. The service example shows how
-to register the pinned Nix compiler from `@rules_lean//nix:toolchain.nix`.
-[Example module definition](examples/grpc_service/MODULE.bazel)
+Bazel reads overrides only from the consumer's root module. Copy the
+`archive_override` blocks for `rules_lean`, `http2-lean` and `tls13-lean` from
+the [v0.2.0 module definition](https://github.com/pb64-lean/grpc-lean/blob/v0.2.0/MODULE.bazel)
+into that module. This release uses `tls13-lean` at `8cf6e56`. Register the
+Lean 4.35.0 toolchain from `@rules_lean_grpc//nix:toolchain.nix` as shown in
+the [v0.2.0 service example](https://github.com/pb64-lean/grpc-lean/blob/v0.2.0/examples/grpc_service/MODULE.bazel).
 
 ## Assurance and trusted boundary
 
@@ -575,8 +588,9 @@ Verified scope:
   shim (`Zlib/shim/zlib_shim.c`, with an explicit output-size bound), which is
   what `//:grpc_assurance` confirms by allowing `@[extern]` only in
   `Zlib.Gzip` under this repository's audited module prefixes. The generic
-  POSIX descriptor boundary is supplied and audited by `http2-lean`; TLS
-  reaches the HACL\* shim through `tls13-lean`. The HACL\* cryptographic
+  POSIX descriptor boundary is supplied and audited by `http2-lean`. TLS
+  reaches HACL\*, BearSSL, Fiat Crypto and mlkem-native through the
+  `tls13-lean` shim. The HACL\* cryptographic
   primitives themselves carry externally machine-verified correctness proofs;
   the shims and `@[extern]` bindings do not.
 - **External dependencies**: `http2-lean`, `tls13-lean`, zlib (Bazel module), the vendored

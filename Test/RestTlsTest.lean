@@ -57,40 +57,49 @@ def handler : Rest.Handler := fun request => do
   | _, _ =>
       pure { status := 404, reason := "Not Found", json := "{\"error\":\"not found\"}" }
 
-/-- Send one HTTP/1.1 request over a TLS client session and read the full
-response bytes (until the socket closes). -/
-partial def readResponse (session : ClientSession) (acc : ByteArray) : IO ByteArray := do
-  let raw? ← try (session.socket.recv? 16384).block catch _ => pure none
-  match raw? with
-  | none => pure acc
-  | some raw =>
-      match ← session.feedInbound raw with
-      | none => pure (acc)
-      | some plaintext => readResponse session (acc.append plaintext)
-
-def httpsRequest (port : UInt16) (requestLine : String) : IO String := do
-  let socket ← TCP.Socket.Client.mk
-  (socket.connect (.v4 { addr := IPv4Addr.ofParts 127 0 0 1, port := port })).block
-  let entropy ← IO.getRandomBytes 96
-  let clientConfig : Client.Config := {
-    clientRandom := entropy.extract 0 32
-    x25519Private := entropy.extract 32 64
-    legacySessionId := entropy.extract 64 96
+private def freshClientConfig : IO Client.Config := do
+  return {
+    clientRandom := ← HaclStar.Random.bytes 32
+    x25519Private := ← HaclStar.Random.sampleX25519Private
+    legacySessionId := ← HaclStar.Random.bytes 32
     serverName := some "localhost"
     alpnProtocols := #["http/1.1"]
+    requireAlpn := true
   }
+
+/-- Keep response bytes coalesced with close_notify and reject bare TCP EOF. -/
+partial def readResponse (session : ClientSession) (acc : ByteArray) : IO ByteArray := do
+  if ← session.peerClosed then return acc
+  let some raw ← (session.socket.recv? 16384).block
+    | session.receiveEOF
+      return acc
+  match ← session.feedInbound raw with
+  | none => pure acc
+  | some plaintext => readResponse session (acc.append plaintext)
+
+def httpsRequest (port : UInt16) (clientConfig : Client.Config) (requestLine : String) : IO String := do
+  let socket ← TCP.Socket.Client.mk
+  (socket.connect (.v4 { addr := IPv4Addr.ofParts 127 0 0 1, port := port })).block
   let (session, handshakeLeftover) ←
     Async.block (ClientSession.establishWithLeftover socket clientConfig)
-  session.send requestLine.toUTF8
-  -- Any 0.5-RTT bytes the server coalesced behind its Finished flight are the
-  -- head of the response stream.
-  let response ← readResponse session handshakeLeftover
-  Async.block session.close
-  pure (String.fromUTF8? response |>.getD "")
+  try
+    session.send requestLine.toUTF8
+    let response ← readResponse session handshakeLeftover
+    pure (String.fromUTF8? response |>.getD "")
+  finally
+    Async.block session.close
 
 def clientWork (port : UInt16) : IO Unit := do
-  -- GET /health
-  let health ← httpsRequest port "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+  -- Advertise only X25519MLKEM768 with no initial key share. A successful
+  -- REST response requires both a HelloRetryRequest and hybrid key exchange.
+  let hybrid := { (← freshClientConfig) with
+    offerX25519 := false
+    mlkemSeed := some (← HaclStar.Random.sampleMLKEMSeed)
+    initialKeyShareGroups := some #[]
+    cipherSuites := #[.aes128GcmSha256]
+  }
+  let health ← httpsRequest port hybrid
+    "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
   unless (health.splitOn "200").length > 1 do
     throw (IO.userError s!"REST /health: expected 200 status, got: {health}")
   unless (health.splitOn "\"status\":\"ok\"").length > 1 do
@@ -99,16 +108,26 @@ def clientWork (port : UInt16) : IO Unit := do
     throw (IO.userError "REST /health: expected application/json content type")
   IO.println "REST-over-TLS GET /health ok"
 
-  -- POST /echo
+  -- Offer each NIST group alone to rule out fallback to X25519.
+  let p384 := { (← freshClientConfig) with
+    offerX25519 := false
+    p384Private := some (← HaclStar.Random.sampleScalar .p384)
+    cipherSuites := #[.chacha20Poly1305Sha256]
+  }
   let bodyText := "hello-rest"
-  let echo ← httpsRequest port
+  let echo ← httpsRequest port p384
     s!"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {bodyText.utf8ByteSize}\r\nConnection: close\r\n\r\n{bodyText}"
   unless (echo.splitOn s!"\"echo\":\"{bodyText}\"").length > 1 do
     throw (IO.userError s!"REST /echo: expected echoed body, got: {echo}")
   IO.println "REST-over-TLS POST /echo ok"
 
-  -- 404
-  let missing ← httpsRequest port "GET /nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+  let p256 := { (← freshClientConfig) with
+    offerX25519 := false
+    p256Private := some (← HaclStar.Random.sampleScalar .p256)
+    cipherSuites := #[.aes256GcmSha384]
+  }
+  let missing ← httpsRequest port p256
+    "GET /nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
   unless (missing.splitOn "404").length > 1 do
     throw (IO.userError s!"REST /nope: expected 404, got: {missing}")
   IO.println "REST-over-TLS 404 ok"
@@ -139,15 +158,30 @@ def hasFailureStage (server : Rest.Server) (stage : Rest.ConnectionFailureStage)
   let failures ← Rest.connectionFailures server
   pure (failures.any fun failure => failure.stage == stage)
 
+/-- Idle handshakes expire without shutting down the listener. -/
+def testSilentHandshakeTimeout (config : Rest.Config) : IO Unit := do
+  let server ← Rest.serve handler { config with handshakeTimeoutMs := 100 } loopbackEphemeral
+  let client ← connectRaw server
+  try
+    expectPeerClosed client "REST handshake deadline did not retire a silent socket"
+    let failures ← Rest.connectionFailures server
+    unless failures.any (fun f => f.stage == .handshake && f.message.contains "TLS handshake timed out") do
+      throw (IO.userError s!"missing REST handshake timeout: {repr failures}")
+  finally
+    awaitServerWait server "REST server did not join the expired handshake"
+
 /-- An accepted peer that never sends ClientHello is still owned by the server;
 shutdown interrupts its handshake, `wait` joins it, and the peer sees our FIN. -/
 def testShutdownCancelsSilentHandshake (config : Rest.Config) : IO Unit := do
   let server ← Rest.serve handler config loopbackEphemeral
   let client ← connectRaw server
-  IO.sleep 20
+  waitUntil "REST handshake was not registered" observeTimeoutMs do
+    pure ((← Rest.activeConnectionCount server) == 1)
   Rest.shutdown server
   awaitServerWait server "REST shutdown did not join a silent TLS handshake"
   expectPeerClosed client "REST silent-handshake socket was not retired"
+  if ← hasFailureStage server .handshake then
+    throw (IO.userError "REST shutdown was recorded as a handshake failure")
   try (client.shutdown).block catch _ => pure ()
 
 /-- Shutdown also interrupts a completed TLS connection blocked partway through
@@ -159,14 +193,7 @@ def testShutdownCancelsIncompleteRequest (config : Rest.Config) : IO Unit := do
     handler request
   let server ← Rest.serve trackedHandler config loopbackEphemeral
   let socket ← connectRaw server
-  let entropy ← IO.getRandomBytes 96
-  let clientConfig : Client.Config := {
-    clientRandom := entropy.extract 0 32
-    x25519Private := entropy.extract 32 64
-    legacySessionId := entropy.extract 64 96
-    serverName := some "localhost"
-    alpnProtocols := #["http/1.1"]
-  }
+  let clientConfig ← freshClientConfig
   let (session, _handshakeLeftover) ←
     Async.block (ClientSession.establishWithLeftover socket clientConfig)
   session.send
@@ -179,37 +206,37 @@ def testShutdownCancelsIncompleteRequest (config : Rest.Config) : IO Unit := do
   expectPeerClosed session.socket "REST incomplete-request socket was not retired"
   try Async.block session.close catch _ => pure ()
 
-/-- An ordinary authenticated peer EOF before `Content-Length` is a malformed,
-truncated request.  Reject it without relying on server shutdown cancellation. -/
-def testRejectsTruncatedBodyAtPeerEof (config : Rest.Config) : IO Unit := do
+/-- A short HTTP body and a truncated TLS stream both prevent dispatch, but
+only the latter should produce an unauthenticated transport EOF error. -/
+def testRejectsTruncatedBodyAtPeerEof (config : Rest.Config) (authenticated : Bool) : IO Unit := do
   let invoked ← IO.mkRef false
   let trackedHandler : Rest.Handler := fun request => do
     invoked.set true
     handler request
   let server ← Rest.serve trackedHandler config loopbackEphemeral
   let socket ← connectRaw server
-  let entropy ← IO.getRandomBytes 96
-  let clientConfig : Client.Config := {
-    clientRandom := entropy.extract 0 32
-    x25519Private := entropy.extract 32 64
-    legacySessionId := entropy.extract 64 96
-    serverName := some "localhost"
-    alpnProtocols := #["http/1.1"]
-  }
+  let clientConfig ← freshClientConfig
   let (session, _handshakeLeftover) ←
     Async.block (ClientSession.establishWithLeftover socket clientConfig)
-  session.send
-    "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc".toUTF8
-  -- Send authenticated close_notify and half-close while the server is still
-  -- running normally.  Observing its EOF proves it processed the peer EOF
-  -- before `Rest.wait` below cancels the global shutdown token.
-  Async.block session.close
-  expectPeerClosed session.socket "REST truncated-request socket was not retired after peer EOF"
+  try
+    Async.block (session.sendAcknowledged
+      "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc".toUTF8)
+    if authenticated then
+      -- A close_notify must end the server's read even without a TCP FIN.
+      session.closeNotify
+    else
+      session.abort
+      Async.block socket.shutdown
+    expectPeerClosed session.socket "REST truncated-request socket was not retired after peer EOF"
+  finally
+    Async.block session.close
+    awaitServerWait server "REST server did not join the rejected truncated request"
   if ← invoked.get then
-    throw (IO.userError "REST dispatched a body truncated by ordinary peer EOF")
-  awaitServerWait server "REST server did not join the rejected truncated request"
-  unless ← hasFailureStage server .request do
-    throw (IO.userError "REST did not retain an observable truncated-request failure")
+    throw (IO.userError "REST dispatched a truncated body")
+  let expected := if authenticated then "3 of 100" else toString Tls.Server.Error.unexpectedEOF
+  let failures ← Rest.connectionFailures server
+  unless failures.any (fun f => f.stage == .request && f.message.contains expected) do
+    throw (IO.userError s!"expected REST request error containing {expected}, got {repr failures}")
 
 /-- `wait` owns accepted application work too: it cannot report completion while
 a handler is still producing the one response that precedes close_notify/FIN. -/
@@ -222,14 +249,7 @@ def testWaitJoinsRunningHandler (config : Rest.Config) : IO Unit := do
     pure { json := "{\"owned\":true}" }
   let server ← Rest.serve slowHandler config loopbackEphemeral
   let socket ← connectRaw server
-  let entropy ← IO.getRandomBytes 96
-  let clientConfig : Client.Config := {
-    clientRandom := entropy.extract 0 32
-    x25519Private := entropy.extract 32 64
-    legacySessionId := entropy.extract 64 96
-    serverName := some "localhost"
-    alpnProtocols := #["http/1.1"]
-  }
+  let clientConfig ← freshClientConfig
   let (session, _handshakeLeftover) ←
     Async.block (ClientSession.establishWithLeftover socket clientConfig)
   session.send "GET /owned HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".toUTF8
@@ -260,7 +280,7 @@ def testHandlerFailureObservable (config : Rest.Config) : IO Unit := do
   let failingHandler : Rest.Handler := fun _ =>
     throw (IO.userError "deliberate REST handler failure")
   let server ← Rest.serve failingHandler config loopbackEphemeral
-  let response ← httpsRequest (serverPort server)
+  let response ← httpsRequest (serverPort server) (← freshClientConfig)
     "GET /fails HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
   unless (response.splitOn "500 Internal Server Error").length > 1 do
     throw (IO.userError s!"REST handler failure did not produce a 500 response: {response}")
@@ -276,14 +296,7 @@ the final client-side socket reference before the handler is released, making
 the subsequent server write fail. -/
 def closeClientBeforeResponse (server : Rest.Server) (handlerStarted : IO.Ref Bool) : IO Unit := do
   let socket ← connectRaw server
-  let entropy ← IO.getRandomBytes 96
-  let clientConfig : Client.Config := {
-    clientRandom := entropy.extract 0 32
-    x25519Private := entropy.extract 32 64
-    legacySessionId := entropy.extract 64 96
-    serverName := some "localhost"
-    alpnProtocols := #["http/1.1"]
-  }
+  let clientConfig ← freshClientConfig
   let (session, _handshakeLeftover) ←
     Async.block (ClientSession.establishWithLeftover socket clientConfig)
   session.send "GET /late-write HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".toUTF8
@@ -292,9 +305,7 @@ def closeClientBeforeResponse (server : Rest.Server) (handlerStarted : IO.Ref Bo
   Async.block session.close
   waitUntil "REST late-writer test handler did not start" observeTimeoutMs handlerStarted.get
 
-/-- `ServerSession.send` is an enqueue, not delivery. If the sole record writer
-later fails, retirement must inspect its stored error and publish it rather than
-letting the connection look successful. -/
+/-- A socket error from the record writer remains observable at retirement. -/
 def testLateWriterFailureObservable (config : Rest.Config) : IO Unit := do
   let started ← IO.mkRef false
   let release ← IO.mkRef false
@@ -313,6 +324,24 @@ def testLateWriterFailureObservable (config : Rest.Config) : IO Unit := do
     observeTimeoutMs (hasFailureStage server .recordWriter)
   awaitServerWait server "REST server did not join the late-writer failure"
 
+/-- Leave the socket open without reading. The response fits the TLS queue but
+exceeds the TCP send buffer, so only its acknowledgement reveals a stalled drain. -/
+def testStalledResponseObservable (config : Rest.Config) : IO Unit := do
+  let body := String.fromUTF8! <| ByteArray.mk (Array.replicate (6 * 1024 * 1024) 120)
+  let server ← Rest.serve (fun _ => pure { json := body }) config loopbackEphemeral
+  let socket ← connectRaw server
+  let (session, _) ← Async.block (ClientSession.establishWithLeftover socket (← freshClientConfig))
+  try
+    Async.block (session.sendAcknowledged "GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n".toUTF8)
+    waitUntil "REST dropped a stalled response without reporting it" observeTimeoutMs
+      (hasFailureStage server .responseSend)
+    let failures ← Rest.connectionFailures server
+    unless failures.any (fun f => f.stage == .responseSend && f.message.contains "writer was stopped") do
+      throw (IO.userError s!"unexpected REST response failure: {repr failures}")
+  finally
+    Async.block session.close
+    awaitServerWait server "REST server did not retire the stalled response"
+
 /-- The forced timeout path transfers ownership out of the registry, cancels and
 boundedly joins exact owners, and returns with no retained accepted clients. -/
 def testForcedWaitClearsOwnership (config : Rest.Config) : IO Unit := do
@@ -327,14 +356,7 @@ def testForcedWaitClearsOwnership (config : Rest.Config) : IO Unit := do
     pure { json := "{\"released\":true}" }
   let server ← Rest.serve blockedHandler config loopbackEphemeral
   let socket ← connectRaw server
-  let entropy ← IO.getRandomBytes 96
-  let clientConfig : Client.Config := {
-    clientRandom := entropy.extract 0 32
-    x25519Private := entropy.extract 32 64
-    legacySessionId := entropy.extract 64 96
-    serverName := some "localhost"
-    alpnProtocols := #["http/1.1"]
-  }
+  let clientConfig ← freshClientConfig
   let (session, _handshakeLeftover) ←
     Async.block (ClientSession.establishWithLeftover socket clientConfig)
   session.send "GET /forced HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".toUTF8
@@ -368,11 +390,14 @@ def main : IO Unit := do
   }
 
   testRequests config
+  testSilentHandshakeTimeout config
   testShutdownCancelsSilentHandshake config
   testShutdownCancelsIncompleteRequest config
-  testRejectsTruncatedBodyAtPeerEof config
+  testRejectsTruncatedBodyAtPeerEof config true
+  testRejectsTruncatedBodyAtPeerEof config false
   testWaitJoinsRunningHandler config
   testHandlerFailureObservable config
   testLateWriterFailureObservable config
+  testStalledResponseObservable config
   testForcedWaitClearsOwnership config
   IO.println "all REST/TLS assertions passed"

@@ -9,6 +9,7 @@ public import Http2.CancellationToken
 public import Grpc.Http2.Connection
 public import Http2.Tls.Session
 public import Http2.WriterBudget
+import Grpc.Tls.ServerConfig
 
 public section
 
@@ -326,9 +327,7 @@ private def retireConnection (plainWriter? : Option SocketWriter)
   match plainWriter?, tls? with
   | some writer, _ => drainSocketWriter writer
   | none, none => pure ()
-  | none, some session =>
-      try session.closeNotify catch _ => pure ()
-      session.drainWriter
+  | none, some session => return ← session.close
   closeConnectionSocket client
 
 private def sendGoAway (writer : SocketWriter) (state : Connection.State)
@@ -1040,29 +1039,26 @@ def serve (registry : Registry) (config : Config := {}) : IO Server := do
 /-! ## TLS
 
 `serveTls` terminates TLS 1.3 and runs gRPC (ALPN "h2") over the encrypted
-connection. Static identity (certificate chain + Ed25519 signing key) is shared;
-the ephemeral ECDHE scalar and ServerHello random are freshly generated per
-connection for forward secrecy. -/
+connection. Only credentials and policy are shared between handshakes. -/
 
 /-- Static TLS server identity and policy. -/
 structure TlsConfig where
-  /-- DER certificates, leaf first. -/
-  certificateChain : Array ByteArray
-  /-- Ed25519 private scalar (32 bytes) matching the leaf certificate. -/
-  signingKey : ByteArray
-  /-- ALPN protocols to offer; gRPC advertises "h2". -/
+  /-- DER certificates, leaf first, for the legacy Ed25519 identity. -/
+  certificateChain : Array ByteArray := #[]
+  /-- Ed25519 seed (32 bytes) matching the leaf certificate. -/
+  signingKey : ByteArray := .empty
+  /-- Must include "h2". The gRPC listener negotiates only "h2". -/
   alpnProtocols : List String := ["h2"]
+  /-- A validated server identity overrides both legacy fields. -/
+  identity? : Option _root_.Tls.Identity := none
+  /-- Verify client certificates using the current time at each handshake. -/
+  clientAuth? : Option _root_.Tls.Server.ClientAuthPolicy := none
+  /-- Total time allowed for one TLS handshake, including the wait for ClientHello. -/
+  handshakeTimeoutMs : Nat := 10000
 
-/-- Build a fresh per-connection TLS server config with new ECDHE + random. -/
-private def freshTlsServerConfig (tlsConfig : TlsConfig) : IO Tls.Server.Config := do
-  let entropy ← IO.getRandomBytes 64
-  pure {
-    serverRandom := entropy.extract 0 32
-    x25519Private := entropy.extract 32 64
-    certificateChain := tlsConfig.certificateChain
-    signingKey := tlsConfig.signingKey
-    alpnProtocols := tlsConfig.alpnProtocols
-  }
+private def freshTlsServerConfig (tlsConfig : TlsConfig) : IO _root_.Tls.Server.Config :=
+  Grpc.Tls.ServerConfig.fresh "h2" tlsConfig.certificateChain tlsConfig.signingKey
+    tlsConfig.identity? tlsConfig.clientAuth?
 
 private def tlsServerSend (session : _root_.Http2.Tls.ServerSession) (bytes : ByteArray) : IO Unit :=
   session.send bytes
@@ -1076,6 +1072,12 @@ private inductive TlsConnectionEvent where
 private def nextTlsConnectionEvent (config : Config) (session : _root_.Http2.Tls.ServerSession)
     (stopToken : Std.CancellationToken) (deadline? : Option Nat := none) :
     Std.Async.Async TlsConnectionEvent := do
+  if ← stopToken.isCancelled then return .stop
+  -- A final read can include close_notify, but a local writer failure can
+  -- also terminate the session and set peerClosed.
+  if ← session.peerClosed then
+    if (← session.writerFailure?).isSome then return .writerFailed
+    return .received none
   let events := #[
     Std.Async.Selectable.case (session.socket.recvSelector config.readSize) fun chunk? =>
       pure (TlsConnectionEvent.received chunk?),
@@ -1109,10 +1111,10 @@ private def watchTlsWriterFailure (session : _root_.Http2.Tls.ServerSession)
     Std.Async.Selectable.case stopToken.selector fun _ => pure false
   ]
   if failed then
-    let message := match ← session.writerFailure? with
-      | some err => toString err
-      | none => "TLS record writer stopped"
-    reportCloseCause closeCause (CloseCause.transportError message)
+    -- A failed TLS read also aborts the writer. Let the reader report that
+    -- error unless the writer itself encountered a socket failure.
+    let some err ← session.writerFailure? | return
+    reportCloseCause closeCause (CloseCause.transportError (toString err))
     Connection.signalCancelActiveShared stateMutex
     discard <| _root_.Http2.CancellationToken.cancel stopToken
       (reason := Std.CancellationReason.shutdown)
@@ -1168,17 +1170,20 @@ private partial def serveTlsClientLoop (registry : Registry) (config : Config)
           reportCloseCause closeCause (CloseCause.protocolError (.application status))
           discard <| Connection.cancelActiveSharedOwned stateMutex
   | TlsConnectionEvent.received none =>
+      session.receiveEOF
       reportCloseCause closeCause CloseCause.peerClosed
       discard <| Connection.cancelActiveSharedOwned stateMutex
   | TlsConnectionEvent.received (some rawChunk) =>
       match ← session.feedInbound rawChunk with
       | none =>
-          -- An authenticated close_notify, or transport EOF: the peer is done.
+          -- feedInbound returns none only for authenticated close_notify.
           reportCloseCause closeCause CloseCause.peerClosed
           discard <| Connection.cancelActiveSharedOwned stateMutex
       | some plaintext =>
-          if ← serveTlsInboundPlaintext registry session stateMutex closeCause plaintext then
-            serveTlsClientLoop registry config session stateMutex stopToken closeCause
+          unless plaintext.isEmpty do
+            unless ← serveTlsInboundPlaintext registry session stateMutex closeCause plaintext do
+              return
+          serveTlsClientLoop registry config session stateMutex stopToken closeCause
 
 /-- Single teardown point for a managed TLS connection, mirroring
 `finishManagedClient`: record the cause, seal the GOAWAY that names it through the
@@ -1208,9 +1213,7 @@ private def finishManagedTlsClient (server : Server) (id : Nat)
   unregisterActiveConnection server connection?
   -- A peer EOF/close_notify is a read-side half-close, not proof the peer cannot
   -- read our close_notify and FIN. Retire the local side for every cause.
-  match session? with
-  | none => closeConnectionSocket client
-  | some session => retireConnection none (some session) client
+  retireConnection none session? client
 
 private def serveManagedTlsClient (server : Server) (registry : Registry) (config : Config)
     (tlsConfig : TlsConfig) (id : Nat) (client : TCP.Socket.Client)
@@ -1225,15 +1228,13 @@ private def serveManagedTlsClient (server : Server) (registry : Registry) (confi
       installDeadlineScheduler stateMutex
       if config.noDelay then
         client.noDelay
-      let serverConfig ← freshTlsServerConfig tlsConfig
-      let (session, handshakeLeftover) ←
-        _root_.Http2.Tls.ServerSession.establishWithLeftover client serverConfig
-        config.readSize (stopToken := some stopToken) (writerLimits := config.writerLimits)
+      let (session, handshakeLeftover) ← Grpc.Tls.ServerConfig.establish client
+        (freshTlsServerConfig tlsConfig) config.readSize tlsConfig.handshakeTimeoutMs
+        stopToken server.shutdownToken config.writerLimits
+      -- Even a rejected ALPN now owns a record writer that must be retired.
+      tlsSession.set (some session)
       unless (← session.alpnSelected) == some "h2" do
         throw (IO.userError "gRPC TLS peer did not negotiate the h2 ALPN protocol")
-      -- Publish the session before any byte of HTTP/2: from here on every
-      -- teardown byte must be sealed instead of written plaintext.
-      tlsSession.set (some session)
       writerWatchTask.set (some (← Std.Async.Async.toIO
         (watchTlsWriterFailure session stateMutex stopToken closeCause)))
       let preface ← initialConnectionWireBytes stateMutex
@@ -1252,9 +1253,11 @@ private def serveManagedTlsClient (server : Server) (registry : Registry) (confi
         serveTlsClientLoop registry config session stateMutex stopToken closeCause
       pure none
     catch err =>
-      -- A handshake that failed has no session and cannot carry HTTP/2 GOAWAY,
-      -- but it still has the same one local cause/cleanup owner.
-      reportCloseCause closeCause (CloseCause.transportError (toString err))
+      -- Shutdown may interrupt a handshake before the drain loop records its cause.
+      if (← tlsSession.get).isNone && (← (server.shutdownToken.getD stopToken).isCancelled) then
+        reportCloseCause closeCause .serverShutdown
+      else
+        reportCloseCause closeCause (.transportError (toString err))
       pure (some err)
   discard <| _root_.Http2.CancellationToken.cancel stopToken
     (reason := Std.CancellationReason.shutdown)
@@ -1325,6 +1328,8 @@ private partial def acceptTlsLoop (server : Server) (registry : Registry)
 def serveTls (registry : Registry) (tlsConfig : TlsConfig) (config : Config := {}) : IO Server := do
   unless tlsConfig.alpnProtocols.contains "h2" do
     throw (IO.userError "gRPC TLS server ALPN policy must include h2")
+  Grpc.Tls.ServerConfig.validateIdentity tlsConfig.certificateChain tlsConfig.signingKey
+    tlsConfig.identity?
   validateRegistryLimits registry
   let server ← bind config
   let token ← Std.CancellationToken.new

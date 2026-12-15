@@ -23,8 +23,8 @@ cert against the PEM trust anchor and the SNI hostname), then exercise several
 RPCs. Runs as its own task so the main thread does not block the co-located
 server during the client's handshake. -/
 def clientWork (port : UInt16) (certPem : String) : IO Unit := do
-  -- A completed handshake whose post-handshake identity check fails must
-  -- release its session and socket; the next connection should still work.
+  -- Hostname verification fails inside the handshake. The next connection
+  -- must still work.
   let hostnameRejected ← try
       let unexpected ← Client.connectTls
         { address := Http2.Server.loopback port }
@@ -83,6 +83,149 @@ def clientWork (port : UInt16) (certPem : String) : IO Unit := do
       if response != payload then throw (IO.userError "insecure TLS echo payload mismatch")
   Async.block (Client.close insecureClient)
   IO.println "explicit insecure TLS policy opt-in ok"
+
+/-- Request a client certificate while omitting ALPN. Inspect every record in
+the reply, since a fatal alert alone cannot rule out an earlier Certificate. -/
+private partial def inspectAlpnRejection (socket : TCP.Socket.Client)
+    (config : _root_.Tls.Server.Config) : Async Unit := do
+  let mut state := _root_.Tls.Server.start config
+  while state.phase != .waitingClientFinished do
+    let some bytes ← socket.recv? 4096 | throw (IO.userError "missing ClientHello")
+    let output ← IO.ofExcept (_root_.Tls.Server.feed state bytes)
+    unless output.wireBytes.isEmpty do socket.send output.wireBytes
+    state := output.state
+  let (hello, flight) ← IO.ofExcept (_root_.Tls.Handshake.decodeOne state.transcript)
+  let offer ← IO.ofExcept (_root_.Tls.Handshake.parseClientHello hello)
+  unless offer.alpnProtocols == #["h2"] do
+    throw (IO.userError "gRPC offered a fallback protocol during mTLS")
+  let mut remaining := flight
+  let mut requested := false
+  while !remaining.isEmpty do
+    let (message, rest) ← IO.ofExcept (_root_.Tls.Handshake.decodeOne remaining)
+    if message.msgType == _root_.Tls.Handshake.certificateRequestType then requested := true
+    remaining := rest
+  unless requested && state.alpnSelected.isNone do
+    throw (IO.userError "expected CertificateRequest without ALPN")
+  let some keys := state.readKeys? | throw (IO.userError "missing client handshake keys")
+  let mut wire := state.decoder.buffered
+  repeat
+    let some bytes ← socket.recv? 13 | break
+    wire := wire ++ bytes
+  let (rest, records) ← IO.ofExcept (_root_.Tls.Record.decodeBuffered wire #[])
+  let protectedRecords := records.filter fun record =>
+    !(record.contentType == .changeCipherSpec && record.fragment == ⟨#[1]⟩)
+  unless rest.isEmpty && protectedRecords.size == 1 do
+    throw (IO.userError "expected only one encrypted alert before ALPN negotiation")
+  let (_, alert) ← IO.ofExcept (_root_.Tls.Record.«open» keys protectedRecords[0]!)
+  unless alert.contentType == .alert && alert.fragment == ⟨#[2, 120]⟩ do
+    throw (IO.userError "expected fatal no_application_protocol before any client credentials")
+
+private def testMissingAlpn (identity : _root_.Tls.Identity)
+    (policy : _root_.Tls.Server.ClientAuthPolicy) (tls : _root_.Http2.Client.TlsConfig) : IO Unit := do
+  let config : _root_.Tls.Server.Config := {
+    serverRandom := ← HaclStar.Random.bytes 32
+    x25519Private := ← HaclStar.Random.sampleX25519Private
+    certificateChain := identity.certificateChain
+    signingKey := identity.signingKey
+    clientAuth := some policy
+    alpnProtocols := []
+  }
+  let listener ← TCP.Socket.Server.mk
+  listener.bind (Grpc.Server.loopback 0)
+  listener.listen 1
+  let task ← Async.toIO do
+    let socket ← listener.accept
+    try inspectAlpnRejection socket config
+    finally try socket.shutdown catch _ => pure ()
+  let rejection ← try
+      let unexpected ← Client.connectTls { address := ← listener.getSockName } tls
+      Async.block (Client.close unexpected)
+      pure "client accepted a peer without ALPN"
+    catch err => pure (toString err)
+  -- A local configuration error would leave the peer waiting on accept.
+  unless rejection.contains (toString _root_.Tls.Client.Error.noApplicationProtocol) do
+    throw (IO.userError s!"unexpected ALPN result: {rejection}")
+  Async.block (Async.ofAsyncTask task)
+
+private def testMutualTls : IO Unit := do
+  -- Public loopback fixtures from http2-lean's TlsHandshakeTest, valid 2020–2120.
+  -- The server uses P-256 scalar 1 and the client uses Ed25519 seed 07…07.
+  let serverPem ← IO.FS.readFile "Test/Fixtures/Tls/server_p256_cert.pem"
+  let clientPem ← IO.FS.readFile "Test/Fixtures/Tls/client_ed25519_cert.pem"
+  let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt
+  let serverChain ← IO.ofExcept (TLS13.X509.PEM.decodeCertificates serverPem)
+  let clientChain ← IO.ofExcept (TLS13.X509.PEM.decodeCertificates clientPem)
+  let identity ← IO.ofExcept (_root_.Tls.Identity.createWithKey serverChain
+    (.p256 ((repeatByte 31 0).push 1)) .serverAuth now)
+  let clientId ← IO.ofExcept (_root_.Tls.Identity.create clientChain (repeatByte 32 7) .clientAuth now)
+  let policy : _root_.Tls.Server.ClientAuthPolicy := {
+    trustStore := ← IO.ofExcept (TLS13.X509.Chain.TrustStore.decodePEM clientPem)
+    now
+  }
+  let tls : _root_.Http2.Client.TlsConfig := {
+    serverName := some "localhost"
+    trustAnchorsPEM := some serverPem
+    identity := some clientId
+    alpnProtocols := #["http/1.1", "h2"]
+    requireAlpn := false
+    cipherSuites := #[.aes256GcmSha384]
+  }
+  let wrongOffer ← try
+      let unexpected ← Client.connectTls { address := Grpc.Server.loopback 1 }
+        { tls with alpnProtocols := #["http/1.1"] }
+      Async.block (Client.close unexpected)
+      pure "accepted HTTP/1.1"
+    catch err => pure (toString err)
+  unless wrongOffer.contains "h2 ALPN" do
+    throw (IO.userError s!"expected local rejection of incompatible ALPN: {wrongOffer}")
+  testMissingAlpn identity policy tls
+  let server ← Grpc.Server.serveTls registry {
+    identity? := some identity
+    -- This time predates the client certificate. Each handshake must refresh it.
+    clientAuth? := some { policy with now := 0 }
+    alpnProtocols := ["http/1.1", "h2"]
+  } { address := Grpc.Server.loopback 0 }
+  try
+    let config : Client.Config := { address := server.localAddress }
+    -- A generic TLS client keeps its ALPN list, so the listener itself must
+    -- reject HTTP/1.1 before it can ask for a client certificate.
+    let wrongProtocol ← try
+        let unexpected ← _root_.Http2.Client.bootstrapTls { address := server.localAddress }
+          { tls with alpnProtocols := #["http/1.1"] }
+        Async.block unexpected.close
+        pure "negotiated HTTP/1.1"
+      catch err => pure (toString err)
+    unless wrongProtocol.contains (toString (_root_.Tls.Client.Error.peerAlert 2 120)) do
+      throw (IO.userError s!"expected no_application_protocol from gRPC server: {wrongProtocol}")
+    let client ← Client.connectTls config { tls with alpnProtocols := #[] }
+    try
+      let some session := client.tls | throw (IO.userError "missing TLS session")
+      unless (← session.verifiedPeerChain?).isSome && (← session.alpnSelected) == some "h2" do
+        throw (IO.userError "expected verified server chain and negotiated h2")
+      match ← Async.block (Client.call client "/grpc.tls.test.EchoService/Echo" "mTLS".toUTF8) with
+      | .error status => throw (IO.userError s!"mTLS echo failed: {status.messageD}")
+      | .ok (_, data) =>
+          unless data == "mTLS".toUTF8 do throw (IO.userError "mTLS echo mismatch")
+    finally
+      Async.block (Client.close client)
+    -- The local handshake can return before the server checks client Finished.
+    -- Wait for the RPC result and verify the rejection at the server too.
+    let accepted ← try
+        let anonymous ← Client.connectTls config { tls with identity := none }
+        try
+          let result ← Async.block (Client.call anonymous "/grpc.tls.test.EchoService/Echo" .empty)
+          pure result.isOk
+        finally
+          Async.block (Client.close anonymous)
+      catch _ => pure false
+    if accepted then throw (IO.userError "required mTLS accepted an anonymous gRPC call")
+  finally
+    Grpc.Server.shutdown server
+    Grpc.Server.wait server
+  let required := toString _root_.Tls.Server.Error.clientCertificateRequired
+  unless (← Grpc.Server.closedConnections server).any (·.cause.describe.contains required) do
+    throw (IO.userError "server did not require a client certificate")
+  IO.println "P-256 gRPC mTLS and pre-disclosure h2 negotiation ok"
 
 def main : IO Unit := do
   -- Local policy validation precedes socket creation/connection.
@@ -159,4 +302,5 @@ def main : IO Unit := do
   finally
     Grpc.Server.shutdown server
     Grpc.Server.wait server
+  testMutualTls
   IO.println "all gRPC/TLS assertions passed"

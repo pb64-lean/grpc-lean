@@ -424,15 +424,43 @@ def tlsIdentity : IO Grpc.Http2.Server.TlsConfig := do
   let signingKey ← IO.FS.readBinFile "Test/Fixtures/Tls/server_key.raw"
   pure { certificateChain := #[certificateDer], signingKey := signingKey }
 
-def rawTlsClientHello : IO ByteArray := do
-  let entropy ← IO.getRandomBytes 96
-  let config : _root_.Tls.Client.Config := {
-    clientRandom := entropy.extract 0 32,
-    x25519Private := entropy.extract 32 64,
-    legacySessionId := entropy.extract 64 96,
-    serverName := some "localhost",
-    alpnProtocols := #["h2"]
+/-- Legacy credentials must fail validation before the listener is published. -/
+private def testTlsInvalidLegacyIdentity : IO Unit := do
+  let identity ← tlsIdentity
+  for invalid in [
+      { identity with signingKey := identity.signingKey.extract 0 31 },
+      { identity with signingKey := identity.signingKey.push 0 },
+      { identity with certificateChain := identity.certificateChain.push .empty }] do
+    let rejection ← try
+        let server ← Grpc.Server.serveTls Registry.empty invalid { address := Grpc.Server.loopback 0 }
+        Grpc.Server.shutdown server
+        Grpc.Server.wait server
+        pure "listener accepted invalid legacy credentials"
+      catch err => pure (toString err)
+    expect (rejection.contains "32-byte Ed25519 seed") s!"unexpected TLS validation: {rejection}"
+
+private def rawTlsServerConfig : IO _root_.Tls.Server.Config := do
+  let identity ← tlsIdentity
+  pure {
+    serverRandom := ← HaclStar.Random.bytes 32
+    x25519Private := ← HaclStar.Random.sampleX25519Private
+    certificateChain := identity.certificateChain
+    signingKey := .ed25519 identity.signingKey
+    alpnProtocols := ["h2"]
   }
+
+private def rawTlsClientConfig : IO _root_.Tls.Client.Config := do
+  pure {
+    clientRandom := ← HaclStar.Random.bytes 32
+    x25519Private := ← HaclStar.Random.sampleX25519Private
+    legacySessionId := ← HaclStar.Random.bytes 32
+    serverName := some "localhost"
+    alpnProtocols := #["h2"]
+    requireAlpn := true
+  }
+
+def rawTlsClientHello : IO ByteArray := do
+  let config ← rawTlsClientConfig
   match _root_.Tls.Client.start config with
   | .ok output => pure output.wireBytes
   | .error err => throw (IO.userError s!"could not construct raw ClientHello: {repr err}")
@@ -443,14 +471,7 @@ def connectRawTls (server : Grpc.Server.Instance) : IO _root_.Http2.Tls.ClientSe
   let socket ← Std.Async.TCP.Socket.Client.mk
   (socket.connect server.localAddress).block
   socket.noDelay
-  let entropy ← IO.getRandomBytes 96
-  let config : _root_.Tls.Client.Config := {
-    clientRandom := entropy.extract 0 32,
-    x25519Private := entropy.extract 32 64,
-    legacySessionId := entropy.extract 64 96,
-    serverName := some "localhost",
-    alpnProtocols := #["h2"]
-  }
+  let config ← rawTlsClientConfig
   let (session, handshakeLeftover) ←
     Std.Async.Async.block
       (_root_.Http2.Tls.ClientSession.establishWithLeftover socket config 16384)
@@ -466,8 +487,11 @@ partial def readTlsFramesUntilFromSession (session : _root_.Http2.Tls.ClientSess
   if done state.frames then
     pure state
   else
+    if ← session.peerClosed then return state
     match ← (session.socket.recv? 8192).block with
-    | none => pure state
+    | none =>
+        session.receiveEOF
+        pure state
     | some raw =>
         match ← session.feedInbound raw with
         | none => pure state
@@ -542,14 +566,7 @@ def testTlsCoalescedPrefaceAfterFinished : IO Unit := do
   let socket ← Std.Async.TCP.Socket.Client.mk
   (socket.connect server.localAddress).block
   socket.noDelay
-  let entropy ← IO.getRandomBytes 96
-  let config : _root_.Tls.Client.Config := {
-    clientRandom := entropy.extract 0 32,
-    x25519Private := entropy.extract 32 64,
-    legacySessionId := entropy.extract 64 96,
-    serverName := some "localhost",
-    alpnProtocols := #["h2"]
-  }
+  let config ← rawTlsClientConfig
   let hello ← expectTlsClientOk (_root_.Tls.Client.start config) "coalescing-test ClientHello"
   (socket.send hello.wireBytes).block
   let (state, finishedFlight) ← completeTlsHandshakeKeepingFlight socket hello.state
@@ -610,25 +627,145 @@ def testTlsConnectionErrorIsAttributable : IO Unit := do
   Grpc.Server.shutdown server
   Grpc.Server.wait server
 
-/-- A TLS peer that closes is attributed as such, exactly as a plaintext one is. -/
-def testTlsPeerCloseIsAttributable : IO Unit := do
+/-- Only authenticated close_notify is a clean peer close. A bare TCP FIN
+truncates TLS even at a complete HTTP/2 frame boundary. -/
+def testTlsPeerCloseIsAttributable (sendNotify : Bool) : IO Unit := do
   let server ← Grpc.Server.serveTls Registry.empty (← tlsIdentity)
     { address := Grpc.Server.loopback 0 }
   let session ← connectRawTls server
-  session.send (_root_.Http2.connectionPreface.append (← clientSettingsWire false))
+  (session.sendAcknowledged (_root_.Http2.connectionPreface.append (← clientSettingsWire false))).block
   let _ ← readTlsFramesUntil session {} (fun frames => frames.size > 0)
     "TLS server did not send its preface"
-  Std.Async.Async.block session.close
+  if sendNotify then
+    -- Keep TCP writable until the server retires on the alert alone.
+    session.closeNotify
+  else
+    session.abort
+    session.socket.shutdown.block
 
   waitUntil "TLS peer close was not recorded on the server" observeTimeoutMs do
     pure (!(← Grpc.Server.closedConnections server).isEmpty)
   let causes ← closeCauses server
-  expect (causes.any fun cause => match cause with | .peerClosed => true | _ => false)
-    "a peer-initiated TLS close must be recorded as such"
+  match causes.toList with
+  | [.peerClosed] => expect sendNotify "TLS truncation was recorded as a clean peer close"
+  | [.transportError message] =>
+      expect (!sendNotify && message.contains (toString _root_.Tls.Server.Error.unexpectedEOF))
+        s!"unexpected TLS close error: {message}"
+  | _ => throw (IO.userError "unexpected TLS close cause")
   expectPeerClosed session.socket
     "TLS server did not answer close_notify/peer half-close with a local FIN"
+  if sendNotify then session.close.block
   Grpc.Server.shutdown server
   Grpc.Server.wait server
+
+/-- Seal the alert under the application write keys installed by server Finished.
+The normal server close API waits for client Finished, which would force a
+second transport read on the client. -/
+private partial def sendClosedServerFlight (socket : Std.Async.TCP.Socket.Client)
+    (state : _root_.Tls.Server.State) : Std.Async.Async Unit := do
+  let some chunk ← socket.recv? 8192 | throw (IO.userError "missing TLS ClientHello")
+  let output ← expectStatusOk (_root_.Tls.Server.feed state chunk)
+  if output.state.phase == .waitingClientFinished then
+    let some keys := output.state.writeKeys? | throw (IO.userError "missing TLS server write keys")
+    let (_, notify) ← expectStatusOk (_root_.Tls.Record.«seal» keys .alert ⟨#[1, 0]⟩)
+    socket.send (output.wireBytes ++ notify)
+  else
+    unless output.wireBytes.isEmpty do socket.send output.wireBytes
+    sendClosedServerFlight socket output.state
+
+private def testTlsRejectsClosedHandshake : IO Unit := do
+  let config ← rawTlsServerConfig
+  let listener ← Std.Async.TCP.Socket.Server.mk
+  listener.bind (Grpc.Server.loopback 0)
+  listener.listen 1
+  let peer ← Std.Async.Async.toIO do
+    let socket ← listener.accept
+    try
+      sendClosedServerFlight socket (_root_.Tls.Server.start config)
+      pure socket
+    catch err =>
+      try socket.shutdown catch _ => pure ()
+      throw err
+  let rejection ← try
+      let client ← Std.Async.Async.block (Client.connectTlsAsync { address := ← listener.getSockName } {
+        serverName := some "localhost"
+        trustAnchorsPEM := some (← IO.FS.readFile "Test/Fixtures/Tls/server_cert.pem")
+      })
+      Std.Async.Async.block (Client.close client)
+      pure "client adopted a closed TLS session"
+    catch err => pure (toString err)
+  expect (rejection.contains "TLS peer closed session during handshake")
+    s!"unexpected result for close_notify coalesced with server Finished: {rejection}"
+  let socket ← Std.Async.Async.block (Std.Async.Async.ofAsyncTask peer)
+  expectPeerClosed socket "rejected TLS session did not retire its socket"
+
+/-- A gRPC client must process the final SETTINGS before a coalesced close_notify
+and retire without waiting for FIN. Without the alert it must report truncation. -/
+def testTlsClientEndOfStream (sendNotify : Bool) : IO Unit := do
+  let config ← rawTlsServerConfig
+  let listener ← Std.Async.TCP.Socket.Server.mk
+  listener.bind (Grpc.Server.loopback 0)
+  listener.listen 1
+  let handshake ← Std.Async.Async.toIO do
+    let socket ← listener.accept
+    let (state, _) ← _root_.Http2.Tls.serverHandshake socket config
+    pure (socket, state)
+  let client ← Client.connectTls { address := ← listener.getSockName } {
+    serverName := some "localhost"
+    trustAnchorsPEM := some (← IO.FS.readFile "Test/Fixtures/Tls/server_cert.pem")
+  }
+  try
+    let (socket, state) ← Std.Async.Async.block (Std.Async.Async.ofAsyncTask handshake)
+    let unary ← Std.Async.Async.toIO (Client.call client "/grpc.tls.test.EchoService/Echo" .empty)
+    -- Reach the response wait before cutting the transport, so the assertion
+    -- exercises the public call's finish path rather than a rejected start.
+    waitUntil "unary request did not half-close" observeTimeoutMs do
+      let observed ← client.state.atomically get
+      pure (observed.protocol.streams.any fun stream => stream.phase == .halfClosedLocal)
+    let settings ← expectStatusOk (_root_.Tls.Server.sealApplication state (← clientSettingsWire false))
+    if sendNotify then
+      let notify ← expectStatusOk (_root_.Tls.Server.closeNotify settings.state)
+      (socket.send (settings.wireBytes ++ notify.wireBytes)).block
+    else
+      (socket.send settings.wireBytes).block
+      socket.shutdown.block
+    waitUntil "TLS client did not retire after peer close" observeTimeoutMs do
+      Client.backgroundTasksFinished client
+    let observed ← client.state.atomically get
+    expect observed.protocol.receivedSettings "TLS client lost the final SETTINGS"
+    let some status := observed.dead | throw (IO.userError "TLS client lost the close status")
+    expectEq status.code .unavailable "unexpected TLS client close status"
+    match ← awaitTaskWithin unary observeTimeoutMs with
+    | some (.error failure) =>
+        expectEq failure.code .unavailable s!"unexpected unary status: {repr failure.code}"
+        expectEq failure.messageD status.messageD "unary call lost the TLS connection failure"
+    | some (.ok _) => throw (IO.userError "unary call succeeded without trailers")
+    | none => throw (IO.userError "unary call did not finish after TLS close")
+    if sendNotify then
+      expectEq status.messageD "connection closed by peer" "client rejected authenticated EOF"
+    else
+      expect (status.messageD.contains (toString _root_.Tls.Client.Error.unexpectedEOF))
+        s!"TLS client lost truncation error: {status.messageD}"
+    expectPeerClosed socket "TLS client failed to retire its write side"
+  finally
+    Std.Async.Async.block (Client.close client)
+
+/-- The handshake deadline must retire a silent peer while the listener is
+still serving, independently of graceful shutdown. -/
+private def testTlsSilentHandshakeTimeout : IO Unit := do
+  let server ← Grpc.Server.serveTls Registry.empty
+    { (← tlsIdentity) with handshakeTimeoutMs := 100 } { address := Grpc.Server.loopback 0 }
+  let client ← connectRaw server
+  try
+    expectPeerClosed client "TLS handshake deadline did not retire a silent socket"
+    let causes ← closeCauses server
+    match causes.toList with
+    | [.transportError message] =>
+        expect (message.contains "TLS handshake timed out") s!"unexpected TLS failure: {message}"
+    | _ => throw (IO.userError "missing TLS handshake timeout")
+  finally
+    Grpc.Server.shutdown server
+    Grpc.Server.wait server
 
 /-- Shutdown must interrupt a peer that connected but never sent ClientHello;
 otherwise the retained handshake task makes `Server.wait` unbounded. -/
@@ -636,8 +773,8 @@ def testTlsShutdownCancelsSilentHandshake : IO Unit := do
   let server ← Grpc.Server.serveTls Registry.empty (← tlsIdentity)
     { address := Grpc.Server.loopback 0 }
   let client ← connectRaw server
-  -- Give the accept loop time to publish the pre-handshake connection.
-  IO.sleep 20
+  waitUntil "silent TLS handshake was not registered" observeTimeoutMs do
+    pure ((← activeConnectionCount server) == 1 && (← ownedConnectionCount server) == 1)
   Grpc.Server.shutdown server
   let waitTask ← IO.asTask (Grpc.Server.wait server)
   match ← awaitTaskWithin waitTask observeTimeoutMs with
@@ -646,6 +783,8 @@ def testTlsShutdownCancelsSilentHandshake : IO Unit := do
       IO.cancel waitTask
       throw (IO.userError "TLS shutdown did not cancel a silent ClientHello peer")
   expectPeerClosed client "silent TLS handshake socket was not retired on shutdown"
+  let [.serverShutdown] := (← closeCauses server).toList
+    | throw (IO.userError "silent TLS handshake did not record local shutdown")
 
 /-- A more adversarial handshake peer sends ClientHello but never reads.  A
 large (still uint24-valid) certificate flight fills the TCP send path.  The stop
@@ -719,10 +858,10 @@ def testTlsShutdownDrainsConnections : IO Unit := do
     { address := Grpc.Server.loopback 0 }
   let session ← connectRawTls server
   session.send (_root_.Http2.connectionPreface.append (← clientSettingsWire false))
-  -- Carry the decoder forward, so a frame split across TLS records is not
-  -- re-parsed from the middle by the second read.
-  let afterPreface ← readTlsFramesUntil session {} (fun frames => frames.size > 0)
-    "TLS server did not send its preface"
+  -- The server sends its own preface eagerly. Its ACK proves it has processed
+  -- the client's preface and initial SETTINGS before we ask it to drain.
+  let afterPreface ← readTlsFramesUntil session {} (·.any _root_.Http2.Settings.isAck)
+    "TLS server did not acknowledge the client's initial SETTINGS"
 
   Grpc.Server.shutdown server
   let state ← readTlsFramesUntil session afterPreface hasGoAway
@@ -750,12 +889,20 @@ def main : IO Unit := do
   testPlaintextClientWriterFailureWakesReader
   IO.println "  cooperative nested cancellation ownership"
   testShutdownOwnsCooperativeStreamCancellation
+  IO.println "  TLS legacy credential validation"
+  testTlsInvalidLegacyIdentity
+  IO.println "  TLS client rejects close_notify with server Finished"
+  testTlsRejectsClosedHandshake
   IO.println "  TLS protocol error"
   testTlsConnectionErrorIsAttributable
-  IO.println "  TLS peer close"
-  testTlsPeerCloseIsAttributable
+  IO.println "  TLS close_notify and truncation on both endpoints"
+  for sendNotify in [true, false] do
+    testTlsPeerCloseIsAttributable sendNotify
+    testTlsClientEndOfStream sendNotify
   IO.println "  TLS coalesced preface after Finished"
   testTlsCoalescedPrefaceAfterFinished
+  IO.println "  TLS silent handshake timeout"
+  testTlsSilentHandshakeTimeout
   IO.println "  TLS silent handshake shutdown"
   testTlsShutdownCancelsSilentHandshake
   IO.println "  TLS stalled-send handshake shutdown"

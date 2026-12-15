@@ -19,10 +19,10 @@ package «rules-lean-grpc» where
 
 require «tls13-lean» from git
   "https://github.com/pb64-lean/tls13-lean.git" @
-  "0afdbe38f53e5ad3c8906aaf59eb9ff47e1337c0"
+  "54dc3e80ea8b26ccafc7cfdb2f4f293f95299c55"
 require «http2-lean» from git
   "https://github.com/pb64-lean/http2-lean.git" @
-  "831cb714aaf404790294807831a8224f12087daf"
+  "40ece1a9ab9e2ec38e7f459b2d7e68788f6231d0"
 
 /- Keep the editor's Lake module graph aligned with MODULE.bazel. Bazel remains
    the authoritative build system. -/

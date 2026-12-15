@@ -41,7 +41,7 @@ def main : IO Unit := do
     serverRandom := fill 32 0x33
     x25519Private := fill 32 0x44
     certificateChain := #[certDer]
-    signingKey := signingKey
+    signingKey := .ed25519 signingKey
     alpnProtocols := ["h2"]
   }
 

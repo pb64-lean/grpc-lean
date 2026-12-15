@@ -628,9 +628,9 @@ end TestSupport
 private inductive ReaderEvent where
   | received (chunk? : Option ByteArray)
   | stop
-  | writerFailed (status : Status)
+  | failed (status : Status)
 
-private def nextReaderEvent (connection : Connection) : Async ReaderEvent :=
+private def nextReaderEvent (connection : Connection) : Async ReaderEvent := do
   let transportCases := #[
       Selectable.case (connection.socket.recvSelector connection.config.readSize) fun chunk? =>
         pure (ReaderEvent.received chunk?),
@@ -639,16 +639,35 @@ private def nextReaderEvent (connection : Connection) : Async ReaderEvent :=
       Selectable.case connection.writerFailureToken.selector fun _ => do
         let error? ← connection.writerFailure.get
         let error := error?.getD (IO.userError "connection writer failed")
-        pure (ReaderEvent.writerFailed (Status.ofIOError error))
+        pure (ReaderEvent.failed (Status.ofIOError error))
     ]
   match connection.tls with
   | none => Selectable.one transportCases
   | some session =>
-      Selectable.one <| transportCases.push <|
-        Selectable.case session.writerFailureSelector fun _ => do
-          let error? ← session.writerFailure?
-          let error := error?.getD (IO.userError "TLS record writer failed")
-          pure (ReaderEvent.writerFailed (Status.ofIOError error))
+      if ← connection.stopToken.isCancelled then return .stop
+      let closed ← session.peerClosed
+      -- Fatal local termination also sets peerClosed. Preserve the writer's cause.
+      if closed then
+        if let some error ← session.writerFailure? then return .failed (Status.ofIOError error)
+        if let some error ← connection.writerFailure.get then return .failed (Status.ofIOError error)
+      -- The last plaintext and close_notify can arrive in the same read.
+      -- Deliver those bytes first, then finish without waiting for a TCP FIN.
+      let event ← if closed then pure (ReaderEvent.received none) else
+        Selectable.one <| transportCases.push <|
+          Selectable.case session.writerFailureSelector fun _ => do
+            let error? ← session.writerFailure?
+            let error := error?.getD (IO.userError "TLS record writer failed")
+            pure (ReaderEvent.failed (Status.ofIOError error))
+      match event with
+      | .received (some raw) => pure (.received (← session.feedInbound raw))
+      | .received none =>
+          -- A bare TCP EOF truncates TLS and stops its record writer.
+          try
+            session.receiveEOF
+            pure event
+          catch err =>
+            pure (.failed (Status.error .unavailable (toString err)))
+      | _ => pure event
 
 /-- Feed one decrypted chunk through the shared HTTP/2 state machine, then
 translate its semantic events into gRPC call state. `true` means the reader
@@ -808,43 +827,19 @@ private partial def readerLoop (connection : Connection)
     else
       requestTransportRetirement connection
     return
-  let event ← try
-      Except.ok <$> nextReaderEvent connection
-    catch err =>
-      pure (Except.error (Status.ofIOError err))
-  -- `.stop` (this side closing the connection) and a peer EOF both end the
-  -- loop, but they are very different diagnoses, so they are not collapsed into
-  -- one status: a report of "connection closed" then always means the peer went
-  -- away, never that we shut ourselves down.
-  let localStop : Bool := match event with
-    | .ok .stop => true
-    | _ => false
-  let chunk? : Except Status (Option ByteArray) := match event with
-    | .error status => .error status
-    | .ok .stop => .ok none
-    | .ok (.writerFailed status) => .error status
-    | .ok (.received chunk?) => .ok chunk?
-  -- Over TLS, decrypt the raw chunk into application bytes first; `none` means the
-  -- peer closed (close_notify or EOF). A `some #[]` (control-only record) decodes to
-  -- no frames and loops, exactly like an empty plaintext read.
-  let chunk? : Except Status (Option ByteArray) ← do
-    match chunk?, connection.tls with
-    | .ok (some raw), some session =>
-        match ← (session.feedInbound raw).toBaseIO with
-        | .ok plaintext => pure (.ok plaintext)
-        | .error err => pure (.error (Status.ofIOError err))
-    | other, _ => pure other
-  match chunk? with
-  | .error status =>
+  let event ← try nextReaderEvent connection
+    catch err => pure (ReaderEvent.failed (Status.ofIOError err))
+  match event with
+  | .failed status =>
       failConnection connection status
       requestTransportRetirement connection
-  | .ok none =>
-      if localStop then
-        failConnection connection (Status.error .unavailable "connection shut down locally")
-      else
-        failConnection connection (Status.error .unavailable "connection closed by peer")
-        requestTransportRetirement connection
-  | .ok (some chunk) =>
+  | .stop =>
+      -- The local close owner already owns transport retirement.
+      failConnection connection (Status.error .unavailable "connection shut down locally")
+  | .received none =>
+      failConnection connection (Status.error .unavailable "connection closed by peer")
+      requestTransportRetirement connection
+  | .received (some chunk) =>
       if ← processInboundChunk connection chunk then
         readerLoop connection none
       else
@@ -914,7 +909,7 @@ private def initializeConnection
     startBackgroundTasks connection initialInbound
     pure connection
   catch error =>
-    Async.block (shutdownConnection connection)
+    Async.block (closeConnection connection)
     throw error
 
 private def openingCancelled (cancellation? : Option Std.CancellationToken) : BaseIO Bool :=
@@ -946,7 +941,7 @@ def connectAsync (config : Config := {})
     socket.noDelay
     let connection ← initializeConnection socket config protocol prefaceWire
     if ← openingCancelled cancellation? then
-      shutdownConnection connection
+      closeConnection connection
       throw (openingCancelledError "HTTP/2 connection opening")
     pure connection
   catch error =>
@@ -969,9 +964,9 @@ private def transportConfig (config : Config) : _root_.Http2.Client.Config := {
   initialWindowSize := clientInitialStreamWindow config
 }
 
-/-- Connect over TLS 1.3, then run the gRPC client exactly as `connect` does but
-with every byte sealed/opened through the TLS session. Fresh ECDHE and random
-values are generated internally. -/
+/-- Connect over TLS 1.3 with mandatory h2 ALPN. An empty ALPN list defaults to
+h2 and an explicit list must include h2. Only h2 is offered so the handshake
+can reject a mismatch before sending a client certificate. -/
 def connectTlsAsync (config : Config := {})
     (tlsConfig : _root_.Http2.Client.TlsConfig := {})
     (cancellation? : Option Std.CancellationToken := none) : Async Connection := do
@@ -979,27 +974,27 @@ def connectTlsAsync (config : Config := {})
   -- socket. The transport bootstrap performs the generic HTTP/2 and TLS policy
   -- validation, handshake, chain validation, and hostname verification.
   let (protocol, prefaceWire) ← clientOpening config
-  let bootstrap ← _root_.Http2.Client.bootstrapTlsAsync
-    (transportConfig config) tlsConfig cancellation?
-  let transferred ← IO.mkRef false
+  unless tlsConfig.alpnProtocols.isEmpty || tlsConfig.alpnProtocols.contains "h2" do
+    throw (IO.userError "gRPC TLS requires offering the h2 ALPN protocol")
+  let bootstrap ← _root_.Http2.Client.bootstrapTlsAsync (transportConfig config)
+    { tlsConfig with alpnProtocols := #["h2"], requireAlpn := true } cancellation?
   try
+    if ← bootstrap.session.peerClosed then
+      throw (IO.userError "TLS peer closed session during handshake")
     unless (← bootstrap.session.alpnSelected) == some "h2" do
       throw (IO.userError "TLS peer did not negotiate the h2 ALPN protocol")
     if ← openingCancelled cancellation? then
       throw (openingCancelledError "HTTP/2 TLS adoption")
-    -- `initializeConnection` owns and retires the session from this point,
-    -- including on an initialization error.
-    transferred.set true
-    let connection ← initializeConnection bootstrap.session.socket config protocol prefaceWire
-      (some bootstrap.session) bootstrap.initialInbound
-    if ← openingCancelled cancellation? then
-      shutdownConnection connection
-      throw (openingCancelledError "HTTP/2 TLS adoption")
-    pure connection
   catch error =>
-    unless ← transferred.get do
-      bootstrap.close
+    bootstrap.close
     throw error
+  -- From here on, cancellation and reader failure share one close owner.
+  let connection ← initializeConnection bootstrap.session.socket config protocol prefaceWire
+    (some bootstrap.session) bootstrap.initialInbound
+  if ← openingCancelled cancellation? then
+    closeConnection connection
+    throw (openingCancelledError "HTTP/2 TLS adoption")
+  pure connection
 
 /-- Synchronous compatibility wrapper for `connectTlsAsync`. -/
 def connectTls (config : Config := {})
@@ -1332,12 +1327,13 @@ private partial def collectResponses (call : Call) (out : Array ByteArray) :
   | .ok none => pure out
   | .error _ => pure out
 
-/-- Issue one RPC with a fixed request-message list and collect the full
-response. Works for unary, server-streaming, and batch client-streaming
-shapes; transport-level failures throw, server statuses land in the result. -/
-def callRaw (connection : Connection) (path : String) (requests : Array ByteArray)
-    (options : CallOptions := {}) : Async CallResult := do
-  let call ← ofStatus (← start connection path options)
+/-- Keep transport failures typed until the public wrapper chooses how to
+report them. Converting a status to an IO user error loses its gRPC code. -/
+private def callRawResult (connection : Connection) (path : String) (requests : Array ByteArray)
+    (options : CallOptions) : Async (Except Status CallResult) := do
+  let call ← match ← start connection path options with
+    | .ok call => pure call
+    | .error status => return .error status
   let mut sendFailure : Option Status := none
   for request in requests do
     if sendFailure.isNone then
@@ -1351,30 +1347,39 @@ def callRaw (connection : Connection) (path : String) (requests : Array ByteArra
       -- instead of waiting forever for a response that the peer cannot send.
       call.cancel
       discard <| call.finish
-      pure { status := status }
+      pure (.ok { status := status })
   | none =>
       match ← call.closeSend with
       | .error status =>
           call.cancel
           discard <| call.finish
-          pure { status := status }
+          pure (.ok { status := status })
       | .ok () =>
           let messages ← collectResponses call #[]
           match ← call.finish with
           | .ok (status, headers, trailers) =>
-              pure {
+              pure (.ok {
                 headers := headers
                 trailers := trailers
                 messages := messages
                 status := status
-              }
-          | .error status => throw (IO.userError status.messageD)
+              })
+          | .error status => pure (.error status)
+
+/-- Issue one RPC with a fixed request-message list and collect the full
+response. Works for unary, server-streaming, and batch client-streaming
+shapes; transport-level failures throw, server statuses land in the result. -/
+def callRaw (connection : Connection) (path : String) (requests : Array ByteArray)
+    (options : CallOptions := {}) : Async CallResult := do
+  ofStatus (← callRawResult connection path requests options)
 
 /-- Unary call: exactly one request and one response message. -/
 def call (connection : Connection) (path : String) (request : ByteArray)
     (options : CallOptions := {}) : Async (Except Status (_root_.Http2.Headers × ByteArray)) := do
   try
-    let result ← callRaw connection path #[request] options
+    let result ← match ← callRawResult connection path #[request] options with
+      | .ok result => pure result
+      | .error status => return .error status
     if result.status.code != Code.ok then
       pure (.error result.status)
     else if h : result.messages.size = 1 then

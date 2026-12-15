@@ -53,7 +53,7 @@ partial def serveForever (server : Instance) (registry : Registry) : Std.Async.A
 def serve (registry : Registry) (config : Config := {}) : IO Instance :=
   Http2.Server.serve registry config
 
-/-- Static TLS server identity/policy (certificate chain + Ed25519 signing key). -/
+/-- Server identity, ALPN policy and optional client certificate verification. -/
 abbrev TlsConfig := Http2.Server.TlsConfig
 
 /-- Serve gRPC over TLS 1.3 (ALPN "h2"). -/

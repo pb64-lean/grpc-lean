@@ -4,6 +4,7 @@ public import Std.Async.TCP
 public import Std.Async.Timer
 public import Std.Sync.CancellationToken
 public import Http2.Tls.Session
+import Grpc.Tls.ServerConfig
 
 public section
 
@@ -115,29 +116,32 @@ private def encodeResponse (response : Response) : ByteArray :=
     Connection: close\r\n\r\n"
   head.toUTF8.append bodyBytes
 
-/-- Read a full request (head + body) from the session, dispatch it, and write
-the JSON response. Reads on-demand (no eager pump). -/
+/-- Read one complete request and return the write acknowledgement for its
+response. Retirement owns the bounded wait for that acknowledgement. -/
 private partial def serveOneRequest (session : _root_.Http2.Tls.ServerSession) (handler : Handler)
+    (readSize : UInt64)
     (shutdownToken : Std.CancellationToken)
     (reportFailure : ConnectionFailureStage → String → IO Unit)
-    (buffered : ByteArray) : Async Unit := do
+    (buffered : ByteArray) : Async (Option (AsyncTask Unit)) := do
   match parseHead buffered with
   | .error message =>
       reportFailure .request message
+      return none
   | .ok none =>
       -- Head incomplete; read more.
-      match ← session.recvApp (stopToken := some shutdownToken) with
+      match ← session.recvApp readSize (stopToken := some shutdownToken) with
       | none =>
           unless ← shutdownToken.isCancelled do
             reportFailure .request "peer closed before completing the request head"
+          return none
       | some more =>
-          serveOneRequest session handler shutdownToken reportFailure (buffered.append more)
+          serveOneRequest session handler readSize shutdownToken reportFailure (buffered.append more)
   | .ok (some (request, contentLength, bodyStart)) =>
       let mut body := buffered.extract bodyStart buffered.size
       -- Read until the declared body is complete.
       let mut open? := true
       while body.size < contentLength && open? do
-        match ← session.recvApp (stopToken := some shutdownToken) with
+        match ← session.recvApp readSize (stopToken := some shutdownToken) with
         | none => open? := false
         | some more => body := body.append more
       -- EOF before the declared body length is a truncated request, not a
@@ -146,27 +150,31 @@ private partial def serveOneRequest (session : _root_.Http2.Tls.ServerSession) (
         unless ← shutdownToken.isCancelled do
           reportFailure .request
             s!"peer closed after {body.size} of {contentLength} request-body bytes"
-      else
-        -- Do not start new application work once shutdown has won a request read.
-        -- A handler already running is allowed to complete its one response; its
-        -- owning connection task remains visible to `wait` and is bounded there.
-        unless ← shutdownToken.isCancelled do
-          let request := { request with body := body.extract 0 contentLength }
-          let response ← try handler request
-            catch err =>
-              reportFailure .handler (toString err)
-              pure { status := 500, reason := "Internal Server Error", json := "{\"error\":\"handler failed\"}" }
-          try
-            session.send (encodeResponse response)
-          catch err =>
-            reportFailure .responseSend (toString err)
+        return none
+      -- A handler already running at shutdown may complete its one response.
+      if ← shutdownToken.isCancelled then return none
+      let request := { request with body := body.extract 0 contentLength }
+      let response ← try handler request
+        catch err =>
+          reportFailure .handler (toString err)
+          pure { status := 500, reason := "Internal Server Error", json := "{\"error\":\"handler failed\"}" }
+      -- Enqueue before close_notify. The first suspension waits for the writer.
+      some <$> Async.toIO (session.sendAcknowledged (encodeResponse response))
 
-/-- Static TLS identity for the REST server. -/
+/-- Static TLS identity and client authentication policy for the REST server. -/
 structure Config where
-  certificateChain : Array ByteArray
-  signingKey : ByteArray
+  /-- DER certificates, leaf first, for the legacy Ed25519 identity. -/
+  certificateChain : Array ByteArray := #[]
+  /-- Ed25519 seed (32 bytes) matching the leaf certificate. -/
+  signingKey : ByteArray := .empty
   readSize : UInt64 := 16384
   noDelay : Bool := true
+  /-- A validated server identity overrides both legacy fields. -/
+  identity? : Option _root_.Tls.Identity := none
+  /-- Verify client certificates using the current time at each handshake. -/
+  clientAuth? : Option _root_.Tls.Server.ClientAuthPolicy := none
+  /-- Total time allowed for one TLS handshake, including the wait for ClientHello. -/
+  handshakeTimeoutMs : Nat := 10000
 
 private structure ConnectionTask where
   id : Nat
@@ -224,19 +232,21 @@ TLS `close_notify`, bounded writer drain, then transport half-close. The normal
 path delivers the coalesced response/alert before EOF; a non-reading peer cannot
 hold teardown open indefinitely. -/
 private def retireSession (session : _root_.Http2.Tls.ServerSession)
+    (responseAck? : Option (AsyncTask Unit))
     (reportFailure : ConnectionFailureStage → String → IO Unit) : Async Unit := do
-  try session.closeNotify catch _ => pure ()
   try
-    session.drainWriter
+    session.close
   catch err =>
+    session.abort
     reportFailure .recordWriter (toString err)
-  -- `ServerSession.send` only enqueues sealed bytes.  A later socket error is
-  -- stored by the exact record-writer task, so inspect it after the drain before
-  -- declaring this connection complete.
-  match ← session.writerFailure? with
-  | none => pure ()
-  | some err => reportFailure .recordWriter (toString err)
-  shutdownSocket session.socket
+  -- The bounded drain resolves pending acknowledgements even on timeout,
+  -- which can stop the writer without setting a socket error.
+  let writerFailure? ← session.writerFailure?
+  if let some ack := responseAck? then
+    try Async.ofAsyncTask ack
+    catch err =>
+      if writerFailure?.isNone then reportFailure .responseSend (toString err)
+  if let some err := writerFailure? then reportFailure .recordWriter (toString err)
 
 private def serveRestConnection (connectionId : Nat) (handler : Handler) (config : Config)
     (shutdownToken : Std.CancellationToken)
@@ -247,17 +257,10 @@ private def serveRestConnection (connectionId : Nat) (handler : Handler) (config
   let established : Except IO.Error (_root_.Http2.Tls.ServerSession × ByteArray) ← try
       if config.noDelay then
         client.noDelay
-      let entropy ← IO.getRandomBytes 64
-      let serverConfig : Server.Config := {
-        serverRandom := entropy.extract 0 32
-        x25519Private := entropy.extract 32 64
-        certificateChain := config.certificateChain
-        signingKey := config.signingKey
-        alpnProtocols := ["http/1.1"]
-      }
-      Except.ok <$> _root_.Http2.Tls.ServerSession.establishWithLeftover
-        client serverConfig config.readSize
-        (stopToken := some shutdownToken)
+      let makeConfig := ServerConfig.fresh "http/1.1" config.certificateChain config.signingKey
+        config.identity? config.clientAuth?
+      Except.ok <$> ServerConfig.establish client makeConfig config.readSize
+        config.handshakeTimeoutMs shutdownToken
     catch err =>
       pure (Except.error err)
   match established with
@@ -272,12 +275,13 @@ private def serveRestConnection (connectionId : Nat) (handler : Handler) (config
       -- a successful handshake closes the record queue and retires the socket.
       -- A fast client's request head can ride in the same transport chunk as its
       -- TLS Finished; those decrypted bytes seed the request buffer.
-      try
-        serveOneRequest session handler shutdownToken reportFailure handshakeLeftover
-      catch err =>
-        unless ← shutdownToken.isCancelled do
-          reportFailure .request (toString err)
-      retireSession session reportFailure
+      let responseAck? ← try
+          serveOneRequest session handler config.readSize shutdownToken reportFailure handshakeLeftover
+        catch err =>
+          unless ← shutdownToken.isCancelled do
+            reportFailure .request (toString err)
+          pure none
+      retireSession session responseAck? reportFailure
 
 private inductive AcceptEvent where
   | accepted (client : TCP.Socket.Client)
@@ -343,6 +347,7 @@ private partial def acceptLoop (socket : TCP.Socket.Server) (handler : Handler)
 def serve (handler : Handler) (config : Config)
     (address : SocketAddress := .v4 { addr := IPv4Addr.ofParts 127 0 0 1, port := 8443 }) :
     IO Server := do
+  ServerConfig.validateIdentity config.certificateChain config.signingKey config.identity?
   let socket ← TCP.Socket.Server.mk
   socket.bind address
   socket.listen 1024
@@ -364,8 +369,8 @@ def serve (handler : Handler) (config : Config)
     failureLog := failureLog
   }
 
-def shutdown (server : Server) : IO Unit :=
-  server.shutdownToken.cancel (reason := Std.CancellationReason.shutdown)
+def shutdown (server : Server) : IO Unit := do
+  discard <| _root_.Http2.CancellationToken.cancel server.shutdownToken .shutdown
 
 private def ownedTasksFinished (server : Server) : IO Bool := do
   if !(← IO.hasFinished server.acceptTask) then
