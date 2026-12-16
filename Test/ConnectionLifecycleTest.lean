@@ -1,6 +1,12 @@
+module
+
 import Std.Async.TCP
+import all Http2.WriterBudget
 
 import Grpc
+import all Grpc.Client
+import all Grpc.Http2.Server
+import Grpc.Tls.ServerConfig
 
 open Grpc
 
@@ -263,7 +269,16 @@ def testPlaintextClientWriterFailureWakesReader : IO Unit := do
   let dead ← connection.state.atomically do pure (← get).dead
   match dead with
   | none => throw (IO.userError "finished reader did not mark the failed writer connection dead")
-  | some _ => pure ()
+  | some status =>
+      let some first ← connection.writerFailure.get
+        | throw (IO.userError "failed socket writer did not publish its cause")
+      expectEq status.messageD (toString first) "reader lost the original socket error"
+      -- A later admission now fails against a closed budget. Its generic
+      -- queue error must not replace the socket error.
+      let .error _ ← Client.TestSupport.enqueueAcknowledged connection ⟨#[1]⟩
+        | throw (IO.userError "closed writer accepted a write")
+      expectEq ((← connection.writerFailure.get).map toString) (some (toString first))
+        "second writer failure replaced the first one"
   match ← Std.Async.Async.block
       (Client.start connection "/lean.example.proto.NoteService/Echo") with
   | .ok _ => throw (IO.userError "writer-failed connection accepted a new call")
@@ -427,17 +442,28 @@ def tlsIdentity : IO Grpc.Http2.Server.TlsConfig := do
 /-- Legacy credentials must fail validation before the listener is published. -/
 private def testTlsInvalidLegacyIdentity : IO Unit := do
   let identity ← tlsIdentity
-  for invalid in [
-      { identity with signingKey := identity.signingKey.extract 0 31 },
-      { identity with signingKey := identity.signingKey.push 0 },
-      { identity with certificateChain := identity.certificateChain.push .empty }] do
+  let seed := identity.signingKey
+  let wrongSeed := seed.set! 0 (seed[0]! ^^^ 1)
+  -- Occupy the address so a premature bind would report a socket error.
+  let listener ← Std.Async.TCP.Socket.Server.mk
+  listener.bind (Grpc.Server.loopback 0)
+  listener.listen 1
+  let address ← listener.getSockName
+  for (invalid, expected) in [
+      ({ identity with signingKey := seed.extract 0 31 }, "32-byte Ed25519 seed"),
+      ({ identity with signingKey := seed.push 0 }, "32-byte Ed25519 seed"),
+      ({ identity with certificateChain := identity.certificateChain.push .empty }, "32-byte Ed25519 seed"),
+      ({ identity with signingKey := wrongSeed }, "identity key does not match"),
+      ({ identity with certificateChain := #[⟨#[0x30, 0]⟩] }, "invalid TLS server identity"),
+      ({ identity with certificateChain := Array.replicate 11 identity.certificateChain[0]! },
+        "between 1 and 10 certificates")] do
     let rejection ← try
-        let server ← Grpc.Server.serveTls Registry.empty invalid { address := Grpc.Server.loopback 0 }
+        let server ← Grpc.Server.serveTls Registry.empty invalid { address }
         Grpc.Server.shutdown server
         Grpc.Server.wait server
         pure "listener accepted invalid legacy credentials"
       catch err => pure (toString err)
-    expect (rejection.contains "32-byte Ed25519 seed") s!"unexpected TLS validation: {rejection}"
+    expect (rejection.contains expected) s!"unexpected TLS validation: {rejection}"
 
 private def rawTlsServerConfig : IO _root_.Tls.Server.Config := do
   let identity ← tlsIdentity
@@ -627,6 +653,106 @@ def testTlsConnectionErrorIsAttributable : IO Unit := do
   Grpc.Server.shutdown server
   Grpc.Server.wait server
 
+/-- The unary reply fits the HTTP/2 window, but TLS rejects the committed batch.
+All open calls must see EOF while the connection still owns a blocked user callback,
+even if a reset blocked the reader and forced stop already fired. -/
+private def testOversizedTlsResponse (stopDuringReset : Bool) : IO Unit := do
+  let method : MethodName := { service := "grpc.tls.test.EchoService", method := "Oversized" }
+  let replyStarted ← IO.mkRef false
+  let releaseReply ← IO.mkRef (!stopDuringReset)
+  let registry := (Registry.empty.withResponseCompression false).registerUnary method fun _ => do
+    replyStarted.set true
+    neverReturningStreamCancel releaseReply
+    pure { status := Status.ok, data := ByteArray.mk (Array.replicate 8192 7) }
+  let stream := { method with method := "UncooperativeStream" }
+  let recvStarted ← IO.mkRef false
+  let cancelCount ← IO.mkRef 0
+  let release ← IO.mkRef false
+  let registry := registry.registerServerStreamingStream stream fun _ => do
+    pure {
+      messages := {
+        recv? := uncooperativeResponseWait recvStarted release
+        cancel := do
+          cancelCount.modify (· + 1)
+          neverReturningStreamCancel release
+      }
+      status := Status.ok
+    }
+  let server ← Grpc.Server.serveTls registry (← tlsIdentity) {
+    address := Grpc.Server.loopback 0
+    writerLimits := { maxBytes := 2048 }
+  }
+  let client ← Client.connectTls { address := server.localAddress } {
+    serverName := some "localhost"
+    trustAnchorsPEM := some (← IO.FS.readFile "Test/Fixtures/Tls/server_cert.pem")
+  }
+  try
+    let blocked ← expectStatusOk (← Std.Async.Async.block (Client.start client stream.path))
+    discard <| expectStatusOk (← Std.Async.Async.block (blocked.send .empty))
+    discard <| expectStatusOk (← Std.Async.Async.block blocked.closeSend)
+    let waiting ← Std.Async.Async.toIO blocked.finish
+    waitUntil "TLS response stream did not enter recv" observeTimeoutMs recvStarted.get
+    let other ← expectStatusOk (← Std.Async.Async.block (Client.start client method.path))
+    let pending ← Std.Async.Async.toIO other.finish
+    let unary ← Std.Async.Async.toIO (Client.call client method.path .empty)
+    if stopDuringReset then
+      waitUntil "unary dispatch did not start" observeTimeoutMs replyStarted.get
+      Std.Async.Async.block blocked.cancel
+      waitUntil "RST_STREAM did not enter the cancel callback" observeTimeoutMs do
+        pure ((← cancelCount.get) > 0)
+      let [connection] := (← Grpc.Http2.Server.activeConnectionSnapshot server).toList
+        | throw (IO.userError "missing TLS connection during reset")
+      let some session ← connection.tlsSession.get
+        | throw (IO.userError "missing TLS session during reset")
+      -- Hold the response between the HTTP/2 commit and TLS admission.
+      session.state.atomically do
+        releaseReply.set true
+        waitUntil "oversized response did not commit" observeTimeoutMs do
+          connection.stateMutex.atomically do
+            pure ((← get).protocol.streams.any (·.sentTrailers))
+        Grpc.Http2.Server.forceStopActiveConnections server
+        expect (← connection.stopToken.isCancelled) "forced stop did not fire"
+        -- Let stop continuations run before the in-flight send resumes.
+        expect (← awaitTaskWithin unary 20).isNone "RPC settled before TLS admission"
+        expect (← session.writerFailure?).isNone "TLS failure preceded forced stop"
+      waitUntil "committed response did not fail TLS admission" observeTimeoutMs do
+        pure ((← session.writerFailure?).map toString ==
+          some "TLS application write exceeds writer byte bound")
+    else
+      waitUntil "TLS failure did not start response cancellation" observeTimeoutMs do
+        pure ((← cancelCount.get) > 0)
+    let some (.error status) ← awaitTaskWithin unary observeTimeoutMs
+      | throw (IO.userError "oversized TLS reply stranded or completed the RPC")
+    expectEq status.code .unavailable "oversized reply must fail the transport"
+    for (task, reset) in #[(pending, false), (waiting, stopDuringReset)] do
+      let some (.error failure) ← awaitTaskWithin task observeTimeoutMs
+        | throw (IO.userError "TLS write failure stranded a concurrent stream")
+      if reset then
+        expectEq failure.code .cancelled "local reset lost its cancellation status"
+      else
+        expectEq failure.messageD status.messageD "open streams saw different transport failures"
+    expectEq (← activeConnectionCount server) 1 "lost the blocked TLS connection"
+    let [owner] := (← Grpc.Http2.Server.connectionTaskSnapshot server).toList
+      | throw (IO.userError "lost the owner of the blocked TLS cancellation callback")
+    expect (!(← IO.hasFinished owner.task)) "TLS owner detached its cancellation callback"
+    release.set true
+    waitUntil "TLS write failure did not retire the server connection" observeTimeoutMs do
+      pure ((← activeConnectionCount server) == 0)
+    match stopDuringReset, (← closeCauses server).toList with
+    | true, [.serverShutdown] => pure ()
+    | false, [.transportError reason] =>
+        expect (reason.contains "TLS application write exceeds writer byte bound")
+          s!"TLS write failure lost its cause: {reason}"
+    | _, causes => throw (IO.userError s!"unexpected TLS close causes: {repr causes}")
+  finally
+    releaseReply.set true
+    release.set true
+    Std.Async.Async.block (Client.close client)
+    Grpc.Server.shutdown server
+    Grpc.Server.wait server
+  expectEq (← cancelCount.get) 1 "TLS cancellation callback must run exactly once"
+  expectEq (← ownedConnectionCount server) 0 "released TLS callback left a retained owner"
+
 /-- Only authenticated close_notify is a clean peer close. A bare TCP FIN
 truncates TLS even at a complete HTTP/2 frame boundary. -/
 def testTlsPeerCloseIsAttributable (sendNotify : Bool) : IO Unit := do
@@ -699,9 +825,8 @@ private def testTlsRejectsClosedHandshake : IO Unit := do
   let socket ← Std.Async.Async.block (Std.Async.Async.ofAsyncTask peer)
   expectPeerClosed socket "rejected TLS session did not retire its socket"
 
-/-- A gRPC client must process the final SETTINGS before a coalesced close_notify
-and retire without waiting for FIN. Without the alert it must report truncation. -/
-def testTlsClientEndOfStream (sendNotify : Bool) : IO Unit := do
+private def withRawTlsPeer (test : Client.Connection → Std.Async.TCP.Socket.Client →
+    _root_.Tls.Server.State → IO Unit) (maxBytes : Nat := 128 * 1024) : IO Unit := do
   let config ← rawTlsServerConfig
   let listener ← Std.Async.TCP.Socket.Server.mk
   listener.bind (Grpc.Server.loopback 0)
@@ -710,18 +835,257 @@ def testTlsClientEndOfStream (sendNotify : Bool) : IO Unit := do
     let socket ← listener.accept
     let (state, _) ← _root_.Http2.Tls.serverHandshake socket config
     pure (socket, state)
-  let client ← Client.connectTls { address := ← listener.getSockName } {
+  let client ← Client.connectTls {
+    address := ← listener.getSockName
+    writerLimits := { maxBytes }
+  } {
     serverName := some "localhost"
     trustAnchorsPEM := some (← IO.FS.readFile "Test/Fixtures/Tls/server_cert.pem")
   }
   try
     let (socket, state) ← Std.Async.Async.block (Std.Async.Async.ofAsyncTask handshake)
-    let unary ← Std.Async.Async.toIO (Client.call client "/grpc.tls.test.EchoService/Echo" .empty)
-    -- Reach the response wait before cutting the transport, so the assertion
-    -- exercises the public call's finish path rather than a rejected start.
-    waitUntil "unary request did not half-close" observeTimeoutMs do
+    test client socket state
+  finally
+    Std.Async.Async.block (Client.close client)
+
+/-- Force the socket read to win selection. Hold the connection lock until
+the session has consumed close_notify and published a synchronous send error,
+so the reader has to check again before committing the close cause. -/
+private def testTlsWriterFailureBeforePeerClose : IO Unit :=
+  withRawTlsPeer fun client socket state => do
+    let some session := client.tls | throw (IO.userError "missing client TLS session")
+    let notify ← expectStatusOk (_root_.Tls.Server.closeNotify state)
+    waitUntil "preface did not drain" observeTimeoutMs do
+      pure ((← client.writerBudget.snapshot).items == 0)
+    let error ← client.state.atomically do
+      (socket.send notify.wireBytes).block
+      waitUntil "client did not consume close_notify" observeTimeoutMs session.peerClosed
+      try session.send ⟨Array.replicate (client.config.writerLimits.maxBytes + 1) 0⟩
+      catch _ => pure ()
+      let some error ← session.writerFailure?
+        | throw (IO.userError "TLS writer did not publish its synchronous failure")
+      pure error
+    waitUntil "TLS client did not retire" observeTimeoutMs (Client.backgroundTasksFinished client)
+    let some status := (← client.state.atomically get).dead
+      | throw (IO.userError "missing TLS terminal status")
+    expectEq ((← client.writerFailure.get).map toString) (some (toString error))
+      "reader did not publish the TLS failure to the shared writer slot"
+    expectEq status.messageD (toString error) "close_notify masked the TLS writer failure"
+    expectPeerClosed socket "writer-failed TLS client did not close its socket"
+
+private def earlyResponse (streamId : Nat) (code : Code) (withMessage := false) : IO ByteArray := do
+  let frame := fun (frameType : _root_.Http2.FrameType) (flags : UInt8) (payload : ByteArray) =>
+    ({ header := { length := payload.size, streamId, frameType, flags }, payload } : _root_.Http2.Frame)
+  let endHeaders := _root_.Http2.FrameFlag.endHeaders
+  let endStream := endHeaders ||| _root_.Http2.FrameFlag.endStream
+  unless withMessage do
+    let (payload, _) ← expectStatusOk <| _root_.Http2.Hpack.encodeHeaderBlock {}
+      (Headers.responseHeaders.insert "grpc-status" code.toHeaderValue)
+    return ← expectStatusOk <| _root_.Http2.Frame.encode (frame .headers endStream payload)
+  -- A complete unary response would succeed if the writer were allowed to run.
+  let (headers, hpack) ← expectStatusOk <| _root_.Http2.Hpack.encodeHeaderBlock {} Headers.responseHeaders
+  let data ← expectStatusOk <| Message.encode { data := "reply".toUTF8 }
+  let (trailers, _) ← expectStatusOk <| _root_.Http2.Hpack.encodeHeaderBlock hpack
+    (Headers.trailers { code })
+  expectStatusOk <| _root_.Http2.Frame.encodeBatch #[
+    frame .headers endHeaders headers, frame .data 0 data, frame .headers endStream trailers]
+
+/-- Keep TLS stalled through the managed owner's join, including the check
+that its ACK registrations have gone away while its bytes are still queued. -/
+private def testStalledUnary (expected : UnaryCall.Error) : IO Unit :=
+  withRawTlsPeer fun client _ _ => do
+    let some session := client.tls | throw (IO.userError "missing client TLS session")
+    let endpoint ← expectStatusOk (Endpoint.parse "https://localhost")
+    let method : MethodName := { service := "grpc.tls.test.EchoService", method := "Echo" }
+    let codec := fun bytes => (Except.ok bytes : Except Unit ByteArray)
+    let token ← Cancellation.create
+    let timeout := if expected == .localDeadlineExceeded then 100 else 10000
+    let code := match expected with | .rpc status _ => status.code | _ => Code.ok
+    let response ← earlyResponse 1 code (withMessage := code == .ok)
+    expect (← (Client.processInboundChunk client (← clientSettingsWire false)).block)
+      "could not process peer SETTINGS"
+    waitUntil "preface did not drain" observeTimeoutMs do
+      pure ((← client.writerBudget.snapshot).items == 0)
+    session.state.atomically do
+      let pending ← Std.Async.Async.toIO <| UnaryCall.unaryCancellableWithPermit client
+        { endpoint } token (pure (some timeout)) method codec codec "request".toUTF8
+      waitUntil "unary request did not half-close" observeTimeoutMs do
+        let state ← client.state.atomically get
+        pure (state.protocol.streams.any (·.phase == .halfClosedLocal))
+      expect (← (Client.processInboundChunk client response).block) "early response failed"
+      if code == .ok then
+        -- Finish may already have taken the record. Exercise cancellation
+        -- even in that case, so premature removal fails at the owner join.
+        waitUntil "owner did not consume the early response" observeTimeoutMs do
+          let state ← client.state.atomically get
+          pure (state.calls.all fun c => c.trailers.isSome && c.inbound.isEmpty)
+        expect (!(← IO.hasFinished pending)) "early OK bypassed the stalled writer"
+        expect ((← Client.TestSupport.pendingAcknowledgements client) > 0) "no pending request ACK"
+      if expected == .ownerCancelled then token.cancel
+      let some (.error actual) ← awaitTaskWithin pending 500
+        | throw (IO.userError s!"stalled writer blocked or masked {repr expected}")
+      expectEq actual expected s!"expected {repr expected}, got {repr actual}"
+      expect (← client.state.atomically do pure (← get).calls.isEmpty) "owner retained the call"
+      expectEq (← Client.TestSupport.pendingAcknowledgements client) 0 "owner leaked request ACKs"
+      expectEq (← Cancellation.TestSupport.registeredWaiters token) 0 "owner leaked a token waiter"
+      expect ((← client.writerBudget.snapshot).items ≥ 3) "request writes did not stay stalled"
+      expect (← session.writerFailure?).isNone "writer failure completed the RPC"
+
+/-- The 2,034-byte DATA and 9-byte END_STREAM fit together. The first
+TLS record alone needs 2,056 bytes. Hold the session lock until the reader
+has processed early trailers so no write can fail before finish runs. -/
+private def testEarlyTrailersBeforeTlsWrite (code : Code) : IO Unit :=
+  withRawTlsPeer (maxBytes := 2048) fun client _ _ => do
+    let some session := client.tls | throw (IO.userError "missing client TLS session")
+    let inbound := fun wire => (Client.processInboundChunk client wire).block
+    expect (← inbound (← clientSettingsWire false)) "could not process peer SETTINGS"
+    let call ← expectStatusOk (← (Client.start client "/grpc.tls.test.EchoService/Echo").block)
+    waitUntil "request headers did not drain" observeTimeoutMs do
+      pure ((← client.writerBudget.snapshot).items == 0)
+    let trailers ← earlyResponse call.streamId code
+    let pending ← session.state.atomically do
+      discard <| expectStatusOk (← (call.send ⟨Array.replicate 2020 0⟩).block)
+      discard <| expectStatusOk (← call.closeSend.block)
+      expectEq (← client.writerBudget.snapshot).bytes 2043 "request did not fit the outer queue"
+      expect (← inbound trailers) "could not process early trailers"
+      let pending ← Std.Async.Async.toIO call.finish
+      if code == .ok then
+        expect (!(← IO.hasFinished pending)) "early OK bypassed the writer"
+      else
+        waitUntil "peer rejection waited for the writer" observeTimeoutMs (IO.hasFinished pending)
+      pure pending
+    let expected := "TLS application write exceeds writer byte bound"
+    waitUntil "request DATA did not fail TLS admission" observeTimeoutMs do
+      pure ((← session.writerFailure?).map toString == some expected)
+    match ← awaitTaskWithin pending observeTimeoutMs with
+    | some (.error failure) =>
+        expectEq code .ok "TLS failure masked early peer rejection"
+        expectEq failure.messageD expected "early OK lost the TLS failure"
+    | some (.ok (status, _, _)) =>
+        expect (!status.isOk && status.code == code) "wrong early peer status"
+    | none => throw (IO.userError "early trailers stranded finish")
+    expect (← client.state.atomically do pure (← get).calls.isEmpty) "finish retained the call"
+    waitUntil "request acknowledgements leaked" observeTimeoutMs do
+      pure ((← Client.TestSupport.pendingAcknowledgements client) == 0)
+
+/-- Hold the reader at the terminal transition until both writers have
+failed. The second error must never replace the first, in either order. -/
+private def testFirstWriterFailure (outerFirst : Bool) : IO Unit :=
+  withRawTlsPeer (maxBytes := 2048) fun client _ _ => do
+    let some session := client.tls | throw (IO.userError "missing client TLS session")
+    let .ok call ← (Client.start client "/grpc.tls.test.EchoService/Echo").block
+      | throw (IO.userError "could not open pending call")
+    waitUntil "request headers did not drain" observeTimeoutMs do
+      pure ((← client.writerBudget.snapshot).items == 0)
+    let bytes := ByteArray.mk (Array.replicate (client.config.writerLimits.maxBytes + 1) 0)
+    let outer := "gRPC writer queue capacity exceeded"
+    let inner := "TLS application write exceeds writer byte bound"
+    let failOuter : IO Unit := do
+      let .error _ ← Client.TestSupport.enqueueAcknowledged client bytes
+        | throw (IO.userError "oversized queue item was accepted")
+    let failInner : IO Unit := do
+      try session.send bytes catch _ => pure ()
+      expectEq ((← session.writerFailure?).map toString) (some inner)
+        "TLS writer did not report its byte bound"
+    client.state.atomically do
+      if outerFirst then
+        failOuter
+        failInner
+      else
+        failInner
+        failOuter
+    let expected := if outerFirst then outer else inner
+    let pending ← Std.Async.Async.toIO call.finish
+    let some (.error status) ← awaitTaskWithin pending observeTimeoutMs
+      | throw (IO.userError "writer failures did not fail pending call")
+    expectEq status.messageD expected s!"RPC reported the wrong writer failure: {status.messageD}"
+    expectEq ((← client.writerFailure.get).map toString) (some expected)
+      "client did not retain the first writer failure"
+
+/-- Pause the second enqueue after budget rejection, before it can poison
+the writer. Let TLS fail the first queued write and drive retirement. -/
+private def testOverlappingWriterFailures : IO Unit :=
+  withRawTlsPeer (maxBytes := 2048) fun client _ _ => do
+    let some session := client.tls | throw (IO.userError "missing client TLS session")
+    let .ok call ← (Client.start client "/grpc.tls.test.EchoService/Echo").block
+      | throw (IO.userError "could not open pending call")
+    waitUntil "request headers did not drain" observeTimeoutMs do
+      pure ((← client.writerBudget.snapshot).items == 0)
+    let (ticket, rejected) ← session.state.atomically do
+      let .ok ticket ← Client.enqueueBytesAcknowledged client ⟨Array.replicate 2034 0⟩
+        | throw (IO.userError "first write did not fit the outer queue")
+      let .error rejected ← Client.reserveWriterBytes client 15
+        | throw (IO.userError "second write exceeded the outer budget but was accepted")
+      expectEq (← client.writerBudget.snapshot).rejected 1 "missing outer rejection"
+      expect (← session.writerFailure?).isNone "TLS writer ran before outer rejection"
+      pure (ticket, rejected)
+    let expected := "gRPC writer queue capacity exceeded"
+    expectEq (toString rejected) expected "unexpected first failure"
+    waitUntil "queued write did not fail TLS admission" observeTimeoutMs do
+      pure ((← session.writerFailure?).map toString ==
+        some "TLS application write exceeds writer byte bound")
+    let pending ← Std.Async.Async.toIO call.finish
+    let some (.error status) ← awaitTaskWithin pending observeTimeoutMs
+      | throw (IO.userError "overlapping writer failures did not fail pending call")
+    expectEq status.messageD expected "later TLS failure masked the earlier outer rejection"
+    let ack ← Std.Async.Async.toIO (Client.awaitOutboundTicket ticket)
+    let some (.error failure) ← awaitTaskWithin ack observeTimeoutMs
+      | throw (IO.userError "overlapping writer failures stranded the first ACK")
+    expectEq failure.messageD expected "ACK lost the first writer failure"
+    discard <| Client.poisonWriter client rejected
+
+/-- Delay the second DATA reservation after preflight. The first DATA then
+fails TLS admission before the outer budget can reject the second one. -/
+private def testTlsFailureDuringReservation : IO Unit :=
+  withRawTlsPeer (maxBytes := 2048) fun client _ _ => do
+    let some session := client.tls | throw (IO.userError "missing client TLS session")
+    let call ← expectStatusOk (← (Client.start client "/grpc.tls.test.EchoService/Echo").block)
+    waitUntil "request headers did not drain" observeTimeoutMs do
+      pure ((← client.writerBudget.snapshot).items == 0)
+    let expected := "TLS application write exceeds writer byte bound"
+    let blocked ← session.state.atomically do
+      discard <| expectStatusOk (← (call.send ⟨Array.replicate 2020 0⟩).block)
+      let blocked ← IO.asTask (prio := .dedicated) do
+        client.writerBudget.state.atomically do
+          expectEq (← get).bytes 2034 "first DATA was not charged"
+          -- Reject even if the first write releases its charge first.
+          let second ← IO.asTask (prio := .dedicated) (call.send ⟨Array.replicate 2048 0⟩).block
+          waitUntil "TLS did not fail during the second reservation" observeTimeoutMs do
+            pure ((← session.writerFailure?).map toString == some expected)
+          expectEq (← get).rejected 0 "outer rejection preceded TLS failure"
+          pure second
+      waitUntil "second send did not enter admission" observeTimeoutMs do
+        pure (← client.writerAdmission.tryAtomically (pure ())).isNone
+      pure blocked
+    let some second ← awaitTaskWithin blocked observeTimeoutMs
+      | throw (IO.userError "TLS failure did not release the budget lock")
+    let some (.error failure) ← awaitTaskWithin second observeTimeoutMs
+      | throw (IO.userError "second send hung or succeeded after TLS failure")
+    expectEq (← client.writerBudget.snapshot).rejected 1 "second send bypassed budget rejection"
+    let some (.error status) ← awaitTaskWithin (← Std.Async.Async.toIO call.finish) observeTimeoutMs
+      | throw (IO.userError "overlapping TLS failure did not fail finish")
+    expectEq status.messageD expected "outer rejection masked TLS failure in finish"
+    expectEq failure.messageD expected "outer rejection masked TLS failure in send"
+    expectEq ((← client.writerFailure.get).map toString) (some expected) "lost first TLS failure"
+
+/-- A gRPC client must process the final SETTINGS before a coalesced close_notify
+and retire without waiting for FIN. Without the alert it must report truncation. -/
+def testTlsClientEndOfStream (sendNotify : Bool) : IO Unit :=
+  withRawTlsPeer fun client socket state => do
+    let path := "/grpc.tls.test.EchoService/Echo"
+    let unary ← Std.Async.Async.toIO (Client.call client path .empty)
+    let finishing ← Std.Async.Async.toIO (Client.serverStreaming client path .empty)
+    waitUntil "requests did not half-close" observeTimeoutMs do
       let observed ← client.state.atomically get
-      pure (observed.protocol.streams.any fun stream => stream.phase == .halfClosedLocal)
+      pure ((observed.protocol.streams.filter (·.phase == .halfClosedLocal)).size == 2)
+    -- The peer never grants more flow-control credit. This call must still
+    -- be inside send when the other two calls are waiting for responses.
+    let sending ← Std.Async.Async.toIO
+      (Client.callRaw client path #[⟨Array.replicate 65536 0⟩])
+    waitUntil "request did not exhaust the connection window" observeTimeoutMs do
+      let observed ← client.state.atomically get
+      pure (observed.protocol.outboundConnectionWindow == 0 &&
+        (← client.writerBudget.snapshot).items == 0)
     let settings ← expectStatusOk (_root_.Tls.Server.sealApplication state (← clientSettingsWire false))
     if sendNotify then
       let notify ← expectStatusOk (_root_.Tls.Server.closeNotify settings.state)
@@ -741,14 +1105,19 @@ def testTlsClientEndOfStream (sendNotify : Bool) : IO Unit := do
         expectEq failure.messageD status.messageD "unary call lost the TLS connection failure"
     | some (.ok _) => throw (IO.userError "unary call succeeded without trailers")
     | none => throw (IO.userError "unary call did not finish after TLS close")
+    for task in #[finishing, sending] do
+      waitUntil "streaming call hung on TLS close" observeTimeoutMs (IO.hasFinished task)
+      match task.get with
+      | .ok _ => throw (IO.userError "streaming call returned an ordinary result on TLS close")
+      | .error err => expectEq (toString err) status.messageD "streaming lost the transport cause"
+    expect (← client.state.atomically do pure (← get).calls.isEmpty)
+      "transport failure left calls behind"
     if sendNotify then
       expectEq status.messageD "connection closed by peer" "client rejected authenticated EOF"
     else
       expect (status.messageD.contains (toString _root_.Tls.Client.Error.unexpectedEOF))
         s!"TLS client lost truncation error: {status.messageD}"
     expectPeerClosed socket "TLS client failed to retire its write side"
-  finally
-    Std.Async.Async.block (Client.close client)
 
 /-- The handshake deadline must retire a silent peer while the listener is
 still serving, independently of graceful shutdown. -/
@@ -786,69 +1155,79 @@ def testTlsShutdownCancelsSilentHandshake : IO Unit := do
   let [.serverShutdown] := (← closeCauses server).toList
     | throw (IO.userError "silent TLS handshake did not record local shutdown")
 
-/-- A more adversarial handshake peer sends ClientHello but never reads.  A
-large (still uint24-valid) certificate flight fills the TCP send path.  The stop
-token must win against that exact handshake-send task so `Server.wait` reaches
-the one owner cleanup path rather than blocking forever or launching a detached
-second retirement. -/
-def testTlsShutdownCancelsStalledHandshakeSend : IO Unit := do
-  let identity ← tlsIdentity
-  let some leaf := identity.certificateChain[0]?
-    | throw (IO.userError "TLS fixture identity has no leaf certificate")
-  -- 16k * (349-byte cert + framing) is about 5.7 MiB: below TLS's uint24
-  -- Certificate limit, but beyond Linux's maximum autotuned send buffer.
-  let stalledIdentity := {
-    identity with certificateChain := Array.replicate 16000 leaf
-  }
-  let server ← Grpc.Server.serveTls Registry.empty stalledIdentity
-    { address := Grpc.Server.loopback 0 }
-  let client ← connectRaw server
+/-- Observe the send before cancellation, leaving the rest of the multi-megabyte
+certificate flight unread and the socket backpressured. -/
+private def beginStalledHandshake (client : Std.Async.TCP.Socket.Client) : IO Unit := do
   (client.send (← rawTlsClientHello)).block
-  waitUntil "TLS handshake connection owner was not published" observeTimeoutMs do
-    pure ((← activeConnectionCount server) == 1 && (← ownedConnectionCount server) == 1)
-  let owner ← match server.connectionTasks with
-    | none => throw (IO.userError "TLS server did not expose its owner registry")
-    | some ownersMutex => do
-        let owners ← ownersMutex.atomically get
-        let some owner := owners[0]?
-          | throw (IO.userError "TLS handshake owner disappeared before shutdown")
-        pure owner
-  -- Observe the send itself rather than guessing how long constructing the
-  -- oversized certificate flight takes on a loaded runner. Reading one byte
-  -- leaves the multi-megabyte flight backpressured while proving that the owner
-  -- has entered its handshake-send task before we cancel it.
-  let firstByteTask ← IO.asTask ((client.recv? 1).block)
-  match ← awaitTaskWithin firstByteTask 30000 with
-  | some (some bytes) =>
-      expect (!bytes.isEmpty) "TLS server flight started with an empty read"
-  | some none =>
-      throw (IO.userError "TLS peer closed before sending its server flight")
-  | none =>
-      IO.cancel firstByteTask
-      try (client.shutdown).block catch _ => pure ()
-      throw (IO.userError "TLS server did not begin its oversized handshake flight")
+  let firstByteTask ← Std.Async.Async.toIO (client.recv? 1)
+  let some (some bytes) ← awaitTaskWithin firstByteTask 30000
+    | throw (IO.userError "TLS server did not begin its oversized handshake flight")
+  expect (!bytes.isEmpty) "TLS server flight started with an empty read"
 
-  Grpc.Server.shutdown server
-  let waitTask ← IO.asTask (Grpc.Server.wait server (drainTimeoutMs := some 10))
-  match ← awaitTaskWithin waitTask 10000 with
-  | none =>
-      IO.cancel waitTask
-      throw (IO.userError "Server.wait hung on an unread TLS handshake flight")
-  | some () => pure ()
+/-- Exercise the same cancellable handshake as the managed listener, directly:
+the synthetic multi-megabyte certificate flight needed to fill the TCP send
+buffer would (correctly) fail the listener's pre-bind identity validation. -/
+def testTlsShutdownCancelsStalledHandshakeSend : IO Unit := do
+  let config ← rawTlsServerConfig
+  let flight := { config with certificateChain := Array.replicate 16000 config.certificateChain[0]! }
+  let server ← Grpc.Server.bind { address := Grpc.Server.loopback 0 }
+  let stop ← Std.CancellationToken.new
+  let shutdown ← Std.CancellationToken.new
+  let owner ← Std.Async.Async.toIO do
+    let socket ← server.socket.accept
+    try
+      let (session, _) ← Grpc.Tls.ServerConfig.establish socket (pure flight)
+        server.config.readSize 30000 stop (some shutdown)
+      session.close
+      pure "stalled handshake unexpectedly succeeded"
+    catch err => pure (toString err)
+  let client ← connectRaw server
+  try
+    beginStalledHandshake client
+    discard <| _root_.Http2.CancellationToken.cancel shutdown .shutdown
+    let some reason ← awaitTaskWithin owner observeTimeoutMs
+      | throw (IO.userError "shutdown hung on an unread TLS handshake flight")
+    expect (reason.contains "TLS server handshake cancelled")
+      s!"shutdown did not cancel the stalled handshake: {reason}"
+  finally
+    discard <| _root_.Http2.CancellationToken.cancel shutdown .shutdown
+    try (client.shutdown).block catch _ => pure ()
 
-  expectEq (← activeConnectionCount server) 0
-    "bounded TLS shutdown returned with an active handshake connection"
-  expectEq (← ownedConnectionCount server) 0
-    "bounded TLS shutdown returned with a retained handshake owner"
-  let records ← Grpc.Server.closedConnections server
-  expectEq records.size 1
-    "the single handshake owner must produce exactly one close record"
-  match owner.task.get with
-  | .ok () => throw (IO.userError "stalled TLS handshake owner unexpectedly succeeded")
-  | .error err =>
-      expect (((toString err).splitOn "handshake send cancelled").length > 1)
-        s!"shutdown cancelled a later receive, not the stalled handshake send: {err}"
-  try (client.shutdown).block catch _ => pure ()
+/-- Enter the production accept loop after bind so the synthetic chain can
+exercise managed shutdown without relaxing public credential validation. -/
+private def testManagedStalledHandshake : IO Unit := do
+  let identity ← tlsIdentity
+  let listener ← Grpc.Server.bind { address := Grpc.Server.loopback 0 }
+  let server ← Grpc.Http2.Server.startTlsListener listener Registry.empty {
+    identity with
+    certificateChain := Array.replicate 16000 identity.certificateChain[0]!
+    handshakeTimeoutMs := 30000
+  }
+  let client ← connectRaw server
+  try
+    beginStalledHandshake client
+    expectEq (← activeConnectionCount server) 1 "stalled TLS handshake was not registered"
+    let [owner] := (← Grpc.Http2.Server.connectionTaskSnapshot server).toList
+      | throw (IO.userError "stalled TLS handshake must have exactly one owner")
+    Grpc.Server.shutdown server
+    let waiting ← IO.asTask (Grpc.Server.wait server (drainTimeoutMs := some 10))
+    let some () ← awaitTaskWithin waiting observeTimeoutMs
+      | throw (IO.userError "Server.wait hung on an unread TLS handshake flight")
+    expectEq (← activeConnectionCount server) 0 "stalled handshake remained active"
+    expectEq (← ownedConnectionCount server) 0 "stalled handshake retained its owner"
+    let [closed] := (← Grpc.Server.closedConnections server).toList
+      | throw (IO.userError "expected exactly one close record for the stalled handshake")
+    expectEq closed.id owner.id "stalled handshake close record attributed to another owner"
+    let .serverShutdown := closed.cause
+      | throw (IO.userError "stalled TLS handshake did not record local shutdown")
+    expect (← IO.hasFinished owner.task) "Server.wait lost the stalled handshake owner"
+    let .error err := owner.task.get
+      | throw (IO.userError "stalled TLS handshake unexpectedly succeeded")
+    expect ((toString err).contains "TLS server handshake cancelled")
+      s!"managed shutdown did not cancel the stalled handshake: {err}"
+  finally
+    Grpc.Server.shutdown server
+    try (client.shutdown).block catch _ => pure ()
 
 /-- A live TLS connection takes part in graceful shutdown: it is registered, so
 `shutdown` reaches it with a GOAWAY(NO_ERROR), `wait` drains it rather than
@@ -875,7 +1254,7 @@ def testTlsShutdownDrainsConnections : IO Unit := do
   expect (causes.any fun cause => match cause with | .serverShutdown => true | _ => false)
     "a TLS connection drained by shutdown must be recorded as serverShutdown"
 
-def main : IO Unit := do
+public def main : IO Unit := do
   IO.println "connection-lifecycle test: cause-carrying teardown"
   IO.println "  keepalive timeout"
   testKeepaliveTimeoutIsAttributable
@@ -895,7 +1274,23 @@ def main : IO Unit := do
   testTlsRejectsClosedHandshake
   IO.println "  TLS protocol error"
   testTlsConnectionErrorIsAttributable
+  IO.println "  oversized TLS response and concurrent stream"
+  testOversizedTlsResponse false
+  IO.println "  TLS failure after forced stop during blocked stream reset"
+  testOversizedTlsResponse true
   IO.println "  TLS close_notify and truncation on both endpoints"
+  testTlsWriterFailureBeforePeerClose
+  IO.println "  early trailers before TLS request DATA admission"
+  for code in [Code.ok, .unauthenticated, .permissionDenied] do
+    testEarlyTrailersBeforeTlsWrite code
+  IO.println "  stalled unary writer with cancellation, 100 ms deadline and peer status 7"
+  testStalledUnary .ownerCancelled
+  testStalledUnary .localDeadlineExceeded
+  testStalledUnary (.rpc { code := .permissionDenied })
+  IO.println "  first writer failure across queue and TLS layers"
+  for outerFirst in [true, false] do testFirstWriterFailure outerFirst
+  testOverlappingWriterFailures
+  testTlsFailureDuringReservation
   for sendNotify in [true, false] do
     testTlsPeerCloseIsAttributable sendNotify
     testTlsClientEndOfStream sendNotify
@@ -907,6 +1302,8 @@ def main : IO Unit := do
   testTlsShutdownCancelsSilentHandshake
   IO.println "  TLS stalled-send handshake shutdown"
   testTlsShutdownCancelsStalledHandshakeSend
+  IO.println "  managed TLS stalled-send handshake shutdown"
+  testManagedStalledHandshake
   IO.println "  TLS graceful drain"
   testTlsShutdownDrainsConnections
   IO.println "  bounded wait retains uncooperative nested cancellation"

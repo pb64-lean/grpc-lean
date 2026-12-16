@@ -1,4 +1,5 @@
 import Std.Async.TCP
+import Std.Sync.Barrier
 
 import Grpc
 
@@ -117,9 +118,240 @@ def connectRawPeer : IO (Client.Connection × Std.Async.TCP.Socket.Client) := do
   expect (!preface.isEmpty) "client emitted an empty HTTP/2 preface"
   pure (connection, peer)
 
+private def hasConnectionWaiter (connection : Client.Connection) : IO Bool :=
+  connection.wakeup.state.atomically do
+    pure (!(← get).consumers.toArray.isEmpty)
+
+private def setPeerLimit (peer : TCP.Socket.Client) (connection : Client.Connection)
+    (limit : Nat) : IO Unit := do
+  let .ok settings := _root_.Http2.Settings.frame #[{ id := .maxConcurrentStreams, value := limit }]
+    | throw (IO.userError "invalid stream limit")
+  let .ok bytes := _root_.Http2.Frame.encode settings
+    | throw (IO.userError "could not encode stream limit")
+  (peer.send bytes).block
+  waitUntil "client did not apply peer stream limit" 2000 do
+    connection.state.atomically do
+      pure ((← get).protocol.peerSettings.maxConcurrentStreams == some limit)
+
+private def readHeaderStreams (peer : TCP.Socket.Client) : IO (Array Nat) := do
+  let mut wire := ByteArray.empty
+  while true do
+    let some chunk ← (peer.recv? 4096).block | break
+    wire := wire.append chunk
+  let preface := _root_.Http2.connectionPreface
+  expectEq (wire.extract 0 preface.size) preface "missing HTTP/2 connection preface"
+  let .ok frames := _root_.Http2.Frame.decodeAll (wire.extract preface.size wire.size)
+    | throw (IO.userError "invalid HTTP/2 request frames")
+  pure <| frames.filterMap fun frame =>
+    if frame.header.frameType == .headers then some frame.header.streamId else none
+
+/-- Hold the sole slot open until both managed invocations have returned.
+Releasing it must admit only the live waiter, with no deferred HEADERS from
+the expired or cancelled calls. Check the bytes actually seen by the peer. -/
+private def testManagedStreamAdmission : IO Unit := do
+  let listener ← TCP.Socket.Server.mk
+  listener.bind (Grpc.Server.loopback 0)
+  listener.listen 1
+  let .v4 address ← listener.getSockName | throw (IO.userError "expected IPv4")
+  let .ok endpoint := Endpoint.parse s!"http://127.0.0.1:{address.port}"
+    | throw (IO.userError "invalid loopback endpoint")
+  let accepted ← Async.toIO listener.accept
+  let shared ← ManagedChannel.create { endpoint }
+  let .ok connection ← shared.unaryWith fun connection _ => pure (.ok connection)
+    | throw (IO.userError "could not initialize managed channel")
+  let peer ← Async.block (Async.ofAsyncTask accepted)
+  setPeerLimit peer connection 1
+  let .ok holder ← (Client.start connection echoMethod.path).block
+    | throw (IO.userError "could not occupy the only stream")
+  let codec := fun bytes : ByteArray => (Except.ok bytes : Except Unit ByteArray)
+  let token ← Cancellation.create
+  let cancelled ← IO.asTask (shared.unaryWithCancellation token echoMethod
+    codec codec ByteArray.empty) .dedicated
+  waitUntil "call did not wait for stream capacity" 2000 (hasConnectionWaiter connection)
+  token.cancel
+  waitUntil "cancelled call remained blocked by peer limit" 2000 (IO.hasFinished cancelled)
+  let .ok (.error .ownerCancelled) ← IO.wait cancelled
+    | throw (IO.userError "wrong cancellation provenance during admission")
+  expect (!(← hasConnectionWaiter connection)) "cancelled capacity waiter leaked"
+  expectEq (← Cancellation.TestSupport.registeredWaiters token) 0
+    "cancelled admission retained its owner token waiter"
+
+  let some short := RpcDeadline.ofSeconds? 1 | throw (IO.userError "invalid deadline")
+  let active ← Cancellation.create
+  let expired ← IO.asTask (shared.unaryWithDeadlineAndCancellation short active
+    echoMethod codec codec ByteArray.empty) .dedicated
+  waitUntil "deadline call did not wait for capacity" 2000 (hasConnectionWaiter connection)
+  waitUntil "expired call remained blocked by peer limit" 2500 (IO.hasFinished expired)
+  let .ok (.error .localDeadlineExceeded) ← IO.wait expired
+    | throw (IO.userError "wrong deadline provenance during admission")
+  expect (!(← hasConnectionWaiter connection)) "expired capacity waiter leaked"
+  expectEq (← Cancellation.TestSupport.registeredWaiters active) 0
+    "expired admission retained a live owner token waiter"
+
+  let next ← Async.toIO (Client.start connection echoMethod.path)
+  waitUntil "live call did not wait for stream capacity" 2000 (hasConnectionWaiter connection)
+  holder.cancel.block
+  discard <| holder.finish.block
+  waitUntil "stream release lost its notification" 2000 (IO.hasFinished next)
+  let .ok live ← Async.block (Async.ofAsyncTask next)
+    | throw (IO.userError "live stream admission failed")
+  live.cancel.block
+  discard <| live.finish.block
+  let .ok () ← shared.close | throw (IO.userError "managed channel close failed")
+  let read ← IO.asTask (readHeaderStreams peer)
+  waitUntil "peer never received connection EOF" 2000 (IO.hasFinished read)
+  let streams ← IO.ofExcept (← IO.wait read)
+  expectEq streams #[1, 3] s!"unexpected request HEADERS on streams {streams}"
+
+/-- Run admissions on separate connection locks so the two calls actually
+contend on their shared tokens. Also race cancellation while both are parked. -/
+private def testReversedAdmissionTokens : IO Unit := do
+  let (left, peerL) ← connectRawPeer
+  let (right, peerR) ← connectRawPeer
+  let a ← Cancellation.create
+  let b ← Cancellation.create
+  let start (conn : Client.Connection) (first second : Cancellation) :
+      IO (Except Client.StartError Client.Call) := do
+    let deadline := (← IO.monoMsNow) + 5000
+    (Client.startBefore conn echoMethod.path deadline (some first) (fun _ => {}) (some second)).block
+  let barrier ← Std.Barrier.new 2
+  let exercise := fun conn first second => do
+    for _ in [:128] do
+      discard <| barrier.wait
+      let .ok call ← start conn first second
+        | throw (IO.userError "reversed token pair failed admission")
+      call.cancel.block
+      discard <| call.finish.block
+  let one ← IO.asTask (exercise left a b) .dedicated
+  let two ← IO.asTask (exercise right b a) .dedicated
+  for task in [one, two] do
+    waitUntil "reversed token pair deadlocked" 5000 (IO.hasFinished task)
+    IO.ofExcept (← IO.wait task)
+
+  setPeerLimit peerL left 0
+  setPeerLimit peerR right 0
+  let one ← IO.asTask (start left a b) .dedicated
+  let two ← IO.asTask (start right b a) .dedicated
+  waitUntil "reversed token pairs did not register both waiters" 2000 do
+    return (← Cancellation.TestSupport.registeredWaiters a) == 2 &&
+      (← Cancellation.TestSupport.registeredWaiters b) == 2
+  a.cancel
+  for task in [one, two] do
+    waitUntil "cancelling reversed token pair deadlocked" 2000 (IO.hasFinished task)
+    match ← IO.wait task with
+    | .ok (.error .cancelled) => pure ()
+    | _ => throw (IO.userError "wrong cancellation result for reversed token pair")
+  for token in [a, b] do
+    expectEq (← Cancellation.TestSupport.registeredWaiters token) 0 "token retained a waiter"
+  for (conn, peer) in [(left, peerL), (right, peerR)] do
+    expect (!(← hasConnectionWaiter conn)) "connection retained a capacity waiter"
+    (Client.close conn).block
+    try peer.shutdown.block catch _ => pure ()
+
+private def sendEarlyTrailers (peer : TCP.Socket.Client) (streamId : Nat) (code : Code) : IO Unit := do
+  let .ok (payload, _) := _root_.Http2.Hpack.encodeHeaderBlock {}
+      (Headers.responseHeaders.insert "grpc-status" code.toHeaderValue)
+    | throw (IO.userError "could not encode early trailers")
+  let .ok bytes := _root_.Http2.Frame.encode {
+    header := {
+      length := payload.size
+      streamId
+      frameType := .headers
+      flags := _root_.Http2.FrameFlag.endHeaders ||| _root_.Http2.FrameFlag.endStream
+    }
+    payload
+  } | throw (IO.userError "could not encode early HEADERS")
+  (peer.send bytes).block
+
+/-- With no stream credit the peer can finish the call before the client
+sends even the gRPC length prefix. Only a peer rejection can settle it. -/
+private def testEarlyTrailersDuringSend : IO Unit := do
+  for code in [Code.ok, .unauthenticated, .permissionDenied, .invalidArgument] do
+    let (connection, peer) ← connectRawPeer
+    try
+      let .ok settings := _root_.Http2.Settings.frame #[{ id := .initialWindowSize, value := 0 }]
+        | throw (IO.userError "invalid stream window")
+      let .ok wire := _root_.Http2.Frame.encode settings
+        | throw (IO.userError "could not encode stream window")
+      (peer.send wire).block
+      waitUntil "client did not apply zero stream window" 2000 do
+        connection.state.atomically do
+          pure ((← get).protocol.peerSettings.initialWindowSize == 0)
+      let pending ← Async.toIO (Client.serverStreaming connection echoMethod.path "request".toUTF8)
+      waitUntil "request did not block on stream credit" 2000 (hasConnectionWaiter connection)
+      sendEarlyTrailers peer 1 code
+      waitUntil "early trailers stranded request" 2000 (IO.hasFinished pending)
+      let result ← Async.block (Async.ofAsyncTask pending)
+      expectEq (result.trailers.get? "grpc-status") (some code.toHeaderValue)
+        "early trailers were lost"
+      if code == .ok then
+        expectEq result.status (.internal "server already completed the call")
+          "early OK masked failed request transmission"
+      else
+        expectEq result.status.code code "early peer rejection was masked"
+      let state ← connection.state.atomically get
+      expect state.calls.isEmpty "early trailers left the call registered"
+      expectEq state.protocol.outboundConnectionWindow 65535 "request DATA escaped the zero window"
+    finally
+      (Client.close connection).block
+      try peer.shutdown.block catch _ => pure ()
+
+/-- A synchronous rejection of DATA (including the empty half-close) must
+already be visible to the sender, even before the reader runs. -/
+private def testRejectedRequestData : IO Unit := do
+  for halfClose in [false, true] do
+    let (connection, peer) ← connectRawPeer
+    try
+      let .ok call ← (Client.start connection echoMethod.path).block
+        | throw (IO.userError "could not start request before writer rejection")
+      connection.writerBudget.close
+      let .error failure ← (if halfClose then call.closeSend else call.send .empty).block
+        | throw (IO.userError "client reported rejected DATA as sent")
+      expectEq failure.messageD "gRPC writer queue capacity exceeded" "lost queue failure"
+      let .error terminal ← call.finish.block
+        | throw (IO.userError "rejected DATA did not fail pending call")
+      expectEq terminal failure "send and finish disagreed about queue failure"
+    finally
+      (Client.close connection).block
+      try peer.shutdown.block catch _ => pure ()
+
+/-- The peer finishes before the request does and then stays silent. Either
+local path that closes this stream must wake the next caller. -/
+private def testEarlyTrailersReleaseCapacity : IO Unit := do
+  for halfClose in [true, false] do
+    let (connection, peer) ← connectRawPeer
+    try
+      setPeerLimit peer connection 1
+      let .ok holder ← (Client.start connection echoMethod.path).block
+        | throw (IO.userError "could not occupy the only stream")
+      sendEarlyTrailers peer holder.streamId .ok
+      waitUntil "missing early trailers" 2000 do
+        connection.state.atomically do
+          pure ((← get).calls.any (·.trailers.isSome))
+      let next ← Async.toIO (Client.start connection echoMethod.path)
+      waitUntil "early trailers freed the slot prematurely" 2000 (hasConnectionWaiter connection)
+      if halfClose then discard <| holder.closeSend.block
+      else discard <| holder.finish.block
+      waitUntil "local close stranded admission" 2000 (IO.hasFinished next)
+      let .ok live ← Async.block (Async.ofAsyncTask next)
+        | throw (IO.userError "early trailers prevented stream admission")
+      if halfClose then discard <| holder.finish.block
+      live.cancel.block
+      discard <| live.finish.block
+    finally
+      (Client.close connection).block
+      try peer.shutdown.block catch _ => pure ()
+
 def testPeerEofRetiresClient : IO Unit := do
   let (connection, peer) ← connectRawPeer
+  setPeerLimit peer connection 0
+  let pending ← Async.toIO (Client.start connection echoMethod.path)
+  waitUntil "call did not wait for capacity before EOF" 2000 (hasConnectionWaiter connection)
   (peer.shutdown).block
+  waitUntil "peer EOF stranded admission" 2000 (IO.hasFinished pending)
+  expectStatusCode (← Async.block (Async.ofAsyncTask pending)) .unavailable
+    "peer EOF while waiting for capacity"
+  expect (!(← hasConnectionWaiter connection)) "peer EOF retained a capacity waiter"
   waitUntil "peer EOF did not retire client background owners" 5000 do
     Client.backgroundTasksFinished connection
   Async.block (Client.close connection)
@@ -173,6 +405,14 @@ def main : IO Unit := do
     "oversized receive window unexpectedly opened a client connection"
   IO.println "client pre-ownership configuration validation ok"
 
+  testManagedStreamAdmission
+  testReversedAdmissionTokens
+  IO.println "concurrent reversed admission tokens ok"
+  testEarlyTrailersDuringSend
+  testRejectedRequestData
+  IO.println "early trailers during flow-controlled request send ok"
+  testEarlyTrailersReleaseCapacity
+  IO.println "managed stream admission cancellation and deadline ok"
   testPeerEofRetiresClient
   IO.println "client peer-EOF retirement ok"
   testProtocolErrorRetiresClient

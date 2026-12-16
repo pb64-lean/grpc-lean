@@ -1,7 +1,9 @@
+module
+
 import Std.Async.TCP
 
-import Grpc.Tls.Rest
-import Http2.Tls.Session
+import all Grpc.Tls.Rest
+import all Http2.Tls.Session
 import Tls.Client
 
 open Grpc.Tls
@@ -67,27 +69,48 @@ private def freshClientConfig : IO Client.Config := do
     requireAlpn := true
   }
 
+/-- A REST connection must have a clean HTTP/1.1 record boundary before
+any request is sent. The handoff shares the handshake's absolute deadline. -/
+private def adoptHttp1 (session : ClientSession) (leftover : ByteArray)
+    (deadline : Nat) : IO ClientSession := do
+  try
+    (session.ensureNoUnsolicitedApplicationData leftover deadline).block
+    return session
+  catch err =>
+    session.close.block
+    throw err
+
+private def establishHttp1 (socket : TCP.Socket.Client) (config : Client.Config) : IO ClientSession := do
+  let deadline := (← IO.monoMsNow) + observeTimeoutMs
+  let (session, leftover) ←
+    (ClientSession.establishWithLeftover socket config (deadlineMs := some deadline)).block
+  adoptHttp1 session leftover deadline
+
 /-- Keep response bytes coalesced with close_notify and reject bare TCP EOF. -/
-partial def readResponse (session : ClientSession) (acc : ByteArray) : IO ByteArray := do
-  if ← session.peerClosed then return acc
-  let some raw ← (session.socket.recv? 16384).block
-    | session.receiveEOF
-      return acc
-  match ← session.feedInbound raw with
-  | none => pure acc
-  | some plaintext => readResponse session (acc.append plaintext)
+private def readResponse (session : ClientSession) : IO String := do
+  let deadline := (← IO.monoMsNow) + observeTimeoutMs
+  let mut response := ByteArray.empty
+  repeat
+    let some plaintext ← (session.recvApp (deadlineMs := some deadline)).block | break
+    response := response.append plaintext
+  let some text := String.fromUTF8? response | throw (IO.userError "invalid UTF-8 in REST response")
+  return text
 
 def httpsRequest (port : UInt16) (clientConfig : Client.Config) (requestLine : String) : IO String := do
   let socket ← TCP.Socket.Client.mk
   (socket.connect (.v4 { addr := IPv4Addr.ofParts 127 0 0 1, port := port })).block
-  let (session, handshakeLeftover) ←
-    Async.block (ClientSession.establishWithLeftover socket clientConfig)
+  let session ← establishHttp1 socket clientConfig
   try
     session.send requestLine.toUTF8
-    let response ← readResponse session handshakeLeftover
-    pure (String.fromUTF8? response |>.getD "")
+    readResponse session
   finally
-    Async.block session.close
+    session.close.block
+
+private def expectResponse (actual status body : String) : IO Unit := do
+  let expected := s!"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+    Content-Length: {body.utf8ByteSize}\r\nConnection: close\r\n\r\n{body}"
+  unless actual == expected do
+    throw (IO.userError s!"REST expected {repr expected}, got {repr actual}")
 
 def clientWork (port : UInt16) : IO Unit := do
   -- Advertise only X25519MLKEM768 with no initial key share. A successful
@@ -100,12 +123,7 @@ def clientWork (port : UInt16) : IO Unit := do
   }
   let health ← httpsRequest port hybrid
     "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-  unless (health.splitOn "200").length > 1 do
-    throw (IO.userError s!"REST /health: expected 200 status, got: {health}")
-  unless (health.splitOn "\"status\":\"ok\"").length > 1 do
-    throw (IO.userError s!"REST /health: expected ok JSON, got: {health}")
-  unless (health.splitOn "application/json").length > 1 do
-    throw (IO.userError "REST /health: expected application/json content type")
+  expectResponse health "200 OK" "{\"status\":\"ok\",\"tls\":true}"
   IO.println "REST-over-TLS GET /health ok"
 
   -- Offer each NIST group alone to rule out fallback to X25519.
@@ -117,8 +135,7 @@ def clientWork (port : UInt16) : IO Unit := do
   let bodyText := "hello-rest"
   let echo ← httpsRequest port p384
     s!"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {bodyText.utf8ByteSize}\r\nConnection: close\r\n\r\n{bodyText}"
-  unless (echo.splitOn s!"\"echo\":\"{bodyText}\"").length > 1 do
-    throw (IO.userError s!"REST /echo: expected echoed body, got: {echo}")
+  expectResponse echo "200 OK" "{\"echo\":\"hello-rest\"}"
   IO.println "REST-over-TLS POST /echo ok"
 
   let p256 := { (← freshClientConfig) with
@@ -128,8 +145,7 @@ def clientWork (port : UInt16) : IO Unit := do
   }
   let missing ← httpsRequest port p256
     "GET /nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-  unless (missing.splitOn "404").length > 1 do
-    throw (IO.userError s!"REST /nope: expected 404, got: {missing}")
+  expectResponse missing "404 Not Found" "{\"error\":\"not found\"}"
   IO.println "REST-over-TLS 404 ok"
 
 def loopbackEphemeral : SocketAddress :=
@@ -157,6 +173,139 @@ def awaitServerWait (server : Rest.Server) (message : String) : IO Unit := do
 def hasFailureStage (server : Rest.Server) (stage : Rest.ConnectionFailureStage) : IO Bool := do
   let failures ← Rest.connectionFailures server
   pure (failures.any fun failure => failure.stage == stage)
+
+private def echoRequest (headers : String) (body : String := "abc") : String :=
+  s!"POST /echo HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n\r\n{body}"
+
+private def testRequestHead : IO Unit := do
+  let head := echoRequest "Content-Length:100\r\nX-Data:\ta:b:c \t"
+  let .ok (some (request, 100, offset)) := Rest.parseHead head.toUTF8
+    | throw (IO.userError "REST failed to parse Content-Length without a space")
+  unless offset + 3 == head.utf8ByteSize && request.headers.contains ("X-Data", "a:b:c") do
+    throw (IO.userError "REST misplaced the body or split a colon in a header value")
+  let maxHead := echoRequest s!"Content-Length:000{Rest.maxRequestBodyBytes}" ""
+  let .ok (some (_, length, _)) := Rest.parseHead maxHead.toUTF8
+    | throw (IO.userError "REST rejected the maximum Content-Length")
+  unless length == Rest.maxRequestBodyBytes do throw (IO.userError "REST misparsed maximum length")
+  for value in ["", "\t", "-1", "+3", "3.0", "0x3", "3e0", "0_3", "3 0", "3x", "３", "3,", ",3",
+      "3,,3", "3, 4", "3\r", "3\nContent-Length: 0"] do
+    let .error (.badRequest _) := Rest.parseHead (echoRequest s!"Content-Length:{value}").toUTF8
+      | throw (IO.userError s!"REST accepted malformed Content-Length {repr value}")
+
+/-- Each framing rejection must reach the wire without reaching the handler,
+even when all the bytes of a shorter, conflicting length are already present. -/
+private def testRequestFraming (config : Rest.Config) : IO Unit := do
+  let calls ← IO.mkRef 0
+  let server ← Rest.serve (fun request => do
+    calls.modify (· + 1)
+    handler request) config loopbackEphemeral
+  let send := fun headers => do
+    httpsRequest (serverPort server) (← freshClientConfig) (echoRequest headers)
+  try
+    for headers in ["Content-Length:", "Content-Length: XYZ", "Content-Length: -1",
+        "Content-Length:0_3", "Content-Length : 3", "Content-Length 3",
+        "Content-Length:3\r\ncOnTeNt-LeNgTh: 100", "Content-Length: 100, 3",
+        "Transfer-Encoding:gzip", "Transfer-Encoding:chunked\r\nContent-Length:3",
+        "Content-Length:3\r\ntransfer-encoding:\tchunked"] do
+      expectResponse (← send headers) "400 Bad Request" "{\"error\":\"bad request\"}"
+    for headers in ["Transfer-Encoding:chunked", "TRANSFER-ENCODING:\tgzip, Chunked "] do
+      expectResponse (← send headers) "501 Not Implemented" "{\"error\":\"unsupported transfer encoding\"}"
+    -- Send only the head and keep the connection open while waiting for the rejection.
+    for value in [toString (Rest.maxRequestBodyBytes + 1), "18446744073709551616"] do
+      let head := echoRequest s!"Content-Length:{value}" ""
+      let .error .payloadTooLarge := Rest.parseHead head.toUTF8
+        | throw (IO.userError s!"REST accepted oversized Content-Length {value}")
+      let response ← httpsRequest (serverPort server) (← freshClientConfig) head
+      expectResponse response "413 Payload Too Large" "{\"error\":\"payload too large\"}"
+    unless (← calls.get) == 0 do throw (IO.userError "REST dispatched invalid framing")
+    for headers in ["Content-Length:3", "content-length:\t 03 \t",
+        "Content-Length:03, 3\r\ncontent-length: 3"] do
+      expectResponse (← send headers) "200 OK" "{\"echo\":\"abc\"}"
+  finally
+    awaitServerWait server "REST did not retire framing test connections"
+
+/-- Stop at the end of a real TLS handshake so tests can control the first
+record and the server's record writer independently of TCP packet timing. -/
+private def withHandshake (config : Rest.Config)
+    (run : ClientSession → TCP.Socket.Client → Server.State → IO Unit) : IO Unit := do
+  let listener ← TCP.Socket.Server.mk
+  listener.bind loopbackEphemeral
+  listener.listen 1
+  let socket ← TCP.Socket.Client.mk
+  (socket.connect (← listener.getSockName)).block
+  let peer ← listener.accept.block
+  let cfg ← ServerConfig.fresh "http/1.1" config.certificateChain config.signingKey
+    config.identity? config.clientAuth?
+  let deadline := some ((← IO.monoMsNow) + observeTimeoutMs)
+  let handshake ← Async.toIO (serverHandshake peer cfg (deadlineMs := deadline))
+  let (client, initial) ←
+    (ClientSession.establishWithLeftover socket (← freshClientConfig) (deadlineMs := deadline)).block
+  try
+    let (state, leftover) ← handshake.block
+    unless initial.isEmpty && leftover.isEmpty do throw (IO.userError "unexpected handshake data")
+    run client peer state
+  finally
+    client.close.block
+    try peer.shutdown.block catch _ => pure ()
+
+private def testHttp1Handoff (config : Rest.Config) : IO Unit := do
+  let check (record : Server.State → IO ByteArray) (expected : String) (timeoutMs : Nat) :=
+    withHandshake config fun client _ state => do
+      let initial := (← client.feedInbound (← record state)).getD .empty
+      let deadline := (← IO.monoMsNow) + timeoutMs
+      let result ← try
+          discard <| adoptHttp1 client initial deadline
+          pure "accepted"
+        catch err => pure (toString err)
+      unless result.contains expected do
+        throw (IO.userError s!"REST pre-request handoff expected {expected}, got {result}")
+  let response (state : Server.State) : IO ByteArray := do
+    return (← IO.ofExcept (Server.sealApplication state "HTTP/1.1 200 OK\r\n\r\n".toUTF8)).wireBytes
+  check response "unsolicited TLS application data" observeTimeoutMs
+  check (fun s => do return (← IO.ofExcept (Server.closeNotify s)).wireBytes) "peer closed" observeTimeoutMs
+  check (fun s => do return (← response s).extract 0 2) "timed out" 100
+
+/-- A peer requests a reciprocal KeyUpdate and then stays silent. Fail the
+write only once the REST reader has subscribed to the next record wait. -/
+private def testControlWriteFailure (config : Rest.Config) : IO Unit := do
+  for initial in [ByteArray.empty, (echoRequest "Content-Length:100").toUTF8] do
+    withHandshake config fun client socket state => do
+      let client ← adoptHttp1 client .empty ((← IO.monoMsNow) + observeTimeoutMs)
+      let started ← IO.Promise.new
+      let release ← IO.Promise.new
+      let outbound ← Std.CloseableChannel.new
+      let error := "deliberate REST KeyUpdate write failure"
+      let writer ← startWriterWith (fun _ => do
+        started.resolve ()
+        discard <| Async.ofTask release.result?
+        throw (IO.userError error)) outbound {}
+      let server : ServerSession := { socket, state := ← Std.Mutex.new state, outbound, writer }
+      let stop ← Std.CancellationToken.new
+      let invoked ← IO.mkRef false
+      let serve := Rest.serveOneRequest server (fun request => do
+        invoked.set true
+        handler request) config.readSize stop (fun _ _ => pure ())
+      try
+        let read ← Async.toIO (serve initial)
+        let update ← IO.ofExcept (Client.requestKeyUpdate (← client.state.atomically get) true)
+        client.state.atomically (set update.state)
+        (client.socket.send update.wireBytes).block
+        waitUntil "REST did not schedule KeyUpdate" observeTimeoutMs started.isResolved
+        waitUntil "REST did not subscribe to writer failure" observeTimeoutMs do
+          writer.failureToken.state.atomically do pure (!(← get).consumers.isEmpty)
+        release.resolve ()
+        waitUntil "REST remained blocked after KeyUpdate failure" observeTimeoutMs (IO.hasFinished read)
+        let .error err := read.get | throw (IO.userError "REST read ignored KeyUpdate failure")
+        unless toString err == error do throw err
+        -- A fully buffered request bypasses recvApp and needs its own check.
+        let buffered ← Async.toIO (serve (echoRequest "Content-Length:3").toUTF8)
+        let .error err ← IO.wait buffered | throw (IO.userError "REST ignored a failed writer")
+        unless toString err == error && !(← invoked.get) do
+          throw (IO.userError "REST dispatched after KeyUpdate failure")
+      finally
+        release.resolve ()
+        discard <| Http2.CancellationToken.cancel stop
+        server.close.block
 
 /-- Idle handshakes expire without shutting down the listener. -/
 def testSilentHandshakeTimeout (config : Rest.Config) : IO Unit := do
@@ -194,10 +343,9 @@ def testShutdownCancelsIncompleteRequest (config : Rest.Config) : IO Unit := do
   let server ← Rest.serve trackedHandler config loopbackEphemeral
   let socket ← connectRaw server
   let clientConfig ← freshClientConfig
-  let (session, _handshakeLeftover) ←
-    Async.block (ClientSession.establishWithLeftover socket clientConfig)
+  let session ← establishHttp1 socket clientConfig
   session.send
-    "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc".toUTF8
+    "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length:100\r\nConnection: close\r\n\r\nabc".toUTF8
   IO.sleep 20
   Rest.shutdown server
   awaitServerWait server "REST shutdown did not join an incomplete request read"
@@ -216,11 +364,10 @@ def testRejectsTruncatedBodyAtPeerEof (config : Rest.Config) (authenticated : Bo
   let server ← Rest.serve trackedHandler config loopbackEphemeral
   let socket ← connectRaw server
   let clientConfig ← freshClientConfig
-  let (session, _handshakeLeftover) ←
-    Async.block (ClientSession.establishWithLeftover socket clientConfig)
+  let session ← establishHttp1 socket clientConfig
   try
     Async.block (session.sendAcknowledged
-      "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc".toUTF8)
+      "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length:100\r\nConnection: close\r\n\r\nabc".toUTF8)
     if authenticated then
       -- A close_notify must end the server's read even without a TCP FIN.
       session.closeNotify
@@ -250,8 +397,7 @@ def testWaitJoinsRunningHandler (config : Rest.Config) : IO Unit := do
   let server ← Rest.serve slowHandler config loopbackEphemeral
   let socket ← connectRaw server
   let clientConfig ← freshClientConfig
-  let (session, _handshakeLeftover) ←
-    Async.block (ClientSession.establishWithLeftover socket clientConfig)
+  let session ← establishHttp1 socket clientConfig
   session.send "GET /owned HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".toUTF8
   waitUntil "REST ownership test handler did not start" observeTimeoutMs started.get
 
@@ -267,10 +413,7 @@ def testWaitJoinsRunningHandler (config : Rest.Config) : IO Unit := do
       throw (IO.userError "REST wait did not join its released handler task")
   | some () => pure ()
 
-  let response ← readResponse session ByteArray.empty
-  let responseText := String.fromUTF8? response |>.getD ""
-  unless (responseText.splitOn "\"owned\":true").length > 1 do
-    throw (IO.userError s!"REST shutdown lost the owned handler response: {responseText}")
+  expectResponse (← readResponse session) "200 OK" "{\"owned\":true}"
   try Async.block session.close catch _ => pure ()
 
 /-- A handler exception is visible twice at the intended boundary: the peer gets
@@ -282,8 +425,7 @@ def testHandlerFailureObservable (config : Rest.Config) : IO Unit := do
   let server ← Rest.serve failingHandler config loopbackEphemeral
   let response ← httpsRequest (serverPort server) (← freshClientConfig)
     "GET /fails HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-  unless (response.splitOn "500 Internal Server Error").length > 1 do
-    throw (IO.userError s!"REST handler failure did not produce a 500 response: {response}")
+  expectResponse response "500 Internal Server Error" "{\"error\":\"handler failed\"}"
   awaitServerWait server "REST server did not join the failed-handler connection"
   unless ← hasFailureStage server .handler do
     throw (IO.userError "REST handler failure was absent from the connection-failure log")
@@ -297,8 +439,7 @@ the subsequent server write fail. -/
 def closeClientBeforeResponse (server : Rest.Server) (handlerStarted : IO.Ref Bool) : IO Unit := do
   let socket ← connectRaw server
   let clientConfig ← freshClientConfig
-  let (session, _handshakeLeftover) ←
-    Async.block (ClientSession.establishWithLeftover socket clientConfig)
+  let session ← establishHttp1 socket clientConfig
   session.send "GET /late-write HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".toUTF8
   -- `close` drains records in FIFO order before its bounded write-side
   -- shutdown, so the complete request precedes close_notify on the wire.
@@ -330,7 +471,7 @@ def testStalledResponseObservable (config : Rest.Config) : IO Unit := do
   let body := String.fromUTF8! <| ByteArray.mk (Array.replicate (6 * 1024 * 1024) 120)
   let server ← Rest.serve (fun _ => pure { json := body }) config loopbackEphemeral
   let socket ← connectRaw server
-  let (session, _) ← Async.block (ClientSession.establishWithLeftover socket (← freshClientConfig))
+  let session ← establishHttp1 socket (← freshClientConfig)
   try
     Async.block (session.sendAcknowledged "GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n".toUTF8)
     waitUntil "REST dropped a stalled response without reporting it" observeTimeoutMs
@@ -357,8 +498,7 @@ def testForcedWaitClearsOwnership (config : Rest.Config) : IO Unit := do
   let server ← Rest.serve blockedHandler config loopbackEphemeral
   let socket ← connectRaw server
   let clientConfig ← freshClientConfig
-  let (session, _handshakeLeftover) ←
-    Async.block (ClientSession.establishWithLeftover socket clientConfig)
+  let session ← establishHttp1 socket clientConfig
   session.send "GET /forced HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".toUTF8
   waitUntil "REST forced-ownership test handler did not start" observeTimeoutMs started.get
   let waitTask ← IO.asTask (Rest.wait server (drainTimeoutMs := some 0))
@@ -381,7 +521,7 @@ def testRequests (config : Rest.Config) : IO Unit := do
   Rest.shutdown server
   awaitServerWait server "REST server did not join completed request tasks"
 
-def main : IO Unit := do
+public def main : IO Unit := do
   let certDer ← IO.FS.readBinFile "Test/Fixtures/Tls/server_cert.der"
   let signingKey ← IO.FS.readBinFile "Test/Fixtures/Tls/server_key.raw"
   let config : Rest.Config := {
@@ -390,6 +530,10 @@ def main : IO Unit := do
   }
 
   testRequests config
+  testRequestHead
+  testRequestFraming config
+  testHttp1Handoff config
+  testControlWriteFailure config
   testSilentHandshakeTimeout config
   testShutdownCancelsSilentHandshake config
   testShutdownCancelsIncompleteRequest config

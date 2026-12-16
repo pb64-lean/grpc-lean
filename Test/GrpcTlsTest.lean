@@ -147,6 +147,32 @@ private def testMissingAlpn (identity : _root_.Tls.Identity)
     throw (IO.userError s!"unexpected ALPN result: {rejection}")
   Async.block (Async.ofAsyncTask task)
 
+/-- Omit the ALPN extension entirely. The only server record must be a
+plaintext fatal alert, with no ServerHello or encrypted CertificateRequest. -/
+private def testMissingClientAlpn (server : Grpc.Server.Instance) : Async Unit := do
+  let hello ← IO.ofExcept (_root_.Tls.Client.start {
+    clientRandom := ← HaclStar.Random.bytes 32
+    x25519Private := ← HaclStar.Random.sampleX25519Private
+    legacySessionId := ← HaclStar.Random.bytes 32
+    serverName := some "localhost"
+    alpnProtocols := #[]
+  })
+  let socket ← TCP.Socket.Client.mk
+  socket.connect server.localAddress
+  try
+    socket.send hello.wireBytes
+    let mut wire := ByteArray.empty
+    repeat
+      let some bytes ← socket.recv? 4096 | break
+      wire := wire ++ bytes
+      if wire.size > 7 then throw (IO.userError "server sent a handshake flight without ALPN")
+    let (rest, records) ← IO.ofExcept (_root_.Tls.Record.decodeBuffered wire #[])
+    unless rest.isEmpty && records.size == 1 && records[0]!.contentType == .alert &&
+        records[0]!.fragment == ⟨#[2, 120]⟩ do
+      throw (IO.userError "missing fatal no_application_protocol before CertificateRequest")
+  finally
+    try socket.shutdown catch _ => pure ()
+
 private def testMutualTls : IO Unit := do
   -- Public loopback fixtures from http2-lean's TlsHandshakeTest, valid 2020–2120.
   -- The server uses P-256 scalar 1 and the client uses Ed25519 seed 07…07.
@@ -186,6 +212,7 @@ private def testMutualTls : IO Unit := do
     alpnProtocols := ["http/1.1", "h2"]
   } { address := Grpc.Server.loopback 0 }
   try
+    Async.block (testMissingClientAlpn server)
     let config : Client.Config := { address := server.localAddress }
     -- A generic TLS client keeps its ALPN list, so the listener itself must
     -- reject HTTP/1.1 before it can ask for a client certificate.

@@ -10,7 +10,8 @@ public import Http2.CancellationToken
 public import Http2.Client
 public import Http2.Connection
 public import Http2.Tls.Session
-public import Http2.WriterBudget
+import all Http2.WriterBudget
+public import Grpc.Cancellation
 public import Grpc.Protocol
 
 public section
@@ -119,6 +120,10 @@ structure CallResult where
   messages : Array ByteArray := #[]
   status : Status := Status.ok
 
+private structure OutboundTicket where
+  completion : IO.Promise (Except IO.Error Unit)
+  id : Option Nat := none
+
 /-- Per-stream client-side state, mutated by the connection reader task and
 polled by call handles under the connection mutex. -/
 structure CallRecord where
@@ -140,6 +145,10 @@ structure CallRecord where
   responseGzip : Bool := false
   trailers : Option _root_.Http2.Headers := none
   failure : Option Status := none
+  /-- The single FIFO writer stops at its first error, so the last request
+  ticket covers all earlier HEADERS and DATA, including across chunks. -/
+  private requestWrite : Except Status OutboundTicket :=
+    .error (Status.internal "missing request write acknowledgement")
 
 private def retainedDecodedResponseLimit (maxReceiveMessageSize : Nat) : Nat :=
   maxReceiveMessageSize + Message.prefixLength + 65536
@@ -184,10 +193,11 @@ structure Connection where
   wakeup : Std.Notify
   /-- Cancelled by `close` to stop the background reader task's blocked `recv?`. -/
   stopToken : Std.CancellationToken
-  /-- First failure of the sole outbound writer.  The writer publishes here and
-  cancels `writerFailureToken`; the reader remains the single owner that marks
-  calls dead and retires the transport. -/
+  /-- First failure across queue admission, socket writes and TLS records.
+  The reader owns the terminal transition and transport retirement. -/
   writerFailure : IO.Ref (Option IO.Error)
+  /-- Serializes outer budget admission with all first-error publishers. -/
+  private writerAdmission : Std.Mutex Unit
   /-- Sticky wakeup for a plaintext or outer TLS writer failure.  Keeping this
   distinct from `stopToken` preserves the transport error as the close cause. -/
   writerFailureToken : Std.CancellationToken
@@ -230,39 +240,78 @@ private def ofStatus (result : Except Status α) : IO α :=
   | .ok value => pure value
   | .error status => throw (IO.userError status.messageD)
 
-private def poisonWriter (connection : Connection) (error : IO.Error) : BaseIO Unit := do
+/-- Under writerAdmission, import a TLS failure even if its selector and
+the waiting writer have not yet resumed. -/
+private def writerFailureLocked? (connection : Connection) : IO (Option IO.Error) := do
+  if let some first ← connection.writerFailure.get then return some first
+  if let some session := connection.tls then
+    if let some error ← session.writerFailure? then
+      connection.writerFailure.set (some error)
+      return some error
+  return none
+
+private def writerFailure? (connection : Connection) : IO (Option IO.Error) :=
+  connection.writerAdmission.atomically do writerFailureLocked? connection
+
+/-- Inline WriterBudget.reserve so the rejection count cannot become visible
+before its cause is decided. TLS can fail while we wait for the budget. Its
+writerFailure? reads under the TLS publication mutex, giving us one ordering
+point while both outer locks are held. -/
+private def reserveWriterBytes (connection : Connection) (size : Nat) : IO (Except IO.Error Unit) :=
+  connection.writerAdmission.atomically do
+    if let some first ← writerFailureLocked? connection then return .error first
+    let budget := connection.writerBudget
+    budget.state.atomically do
+      let stats ← get
+      let bytes := stats.bytes + size
+      let items := stats.items + 1
+      if stats.closed || items > budget.limits.maxItems || bytes > budget.limits.maxBytes then
+        let first ← writerFailureLocked? connection
+        let error := first.getD (IO.userError "gRPC writer queue capacity exceeded")
+        connection.writerFailure.set (some error)
+        set { stats with rejected := stats.rejected + 1 }
+        return .error error
+      set { stats with
+        bytes, items
+        peakBytes := max stats.peakBytes bytes
+        peakItems := max stats.peakItems items }
+      return .ok ()
+
+private def poisonWriter (connection : Connection) (error : IO.Error) : IO IO.Error := do
+  let error ← connection.writerAdmission.atomically do
+    if let some first ← writerFailureLocked? connection then return first
+    connection.writerFailure.set (some error)
+    pure error
+  -- Release writerAdmission before waking any waiters.
   connection.writerBudget.close
   connection.completions.fail error
-  connection.writerFailure.set (some error)
   discard <| connection.outbound.close.toBaseIO
   for _ in [:connection.config.writerLimits.maxItems] do
     let some request ← connection.outbound.tryRecv | break
     connection.writerBudget.release request.bytes.size
   discard <| _root_.Http2.CancellationToken.cancel connection.writerFailureToken
     (reason := .shutdown)
+  return error
 
 /-- Bounded non-blocking enqueue. Capacity exhaustion is connection-fatal:
 protocol/HPACK state may already have advanced, so silently dropping is unsafe. -/
-private def enqueueBytes (connection : Connection) (bytes : ByteArray) : BaseIO Unit := do
+private def enqueueBytes (connection : Connection) (bytes : ByteArray) : IO Unit := do
   unless bytes.isEmpty do
-    if ← connection.writerBudget.reserve bytes.size then
+    match ← reserveWriterBytes connection bytes.size with
+    | .error error => discard <| poisonWriter connection error
+    | .ok () =>
       match ← (Std.CloseableChannel.Sync.send connection.outbound { bytes }).toBaseIO with
       | .ok () => pure ()
       | .error _ =>
         connection.writerBudget.release bytes.size
-        poisonWriter connection (IO.userError "gRPC connection writer is closed")
-    else
-      poisonWriter connection (IO.userError "gRPC writer queue capacity exceeded")
+        discard <| poisonWriter connection (IO.userError "gRPC connection writer is closed")
 
 private def enqueueFrames (connection : Connection)
-    (frames : Array _root_.Http2.Frame) : BaseIO Unit := do
+    (frames : Array _root_.Http2.Frame) : IO Unit := do
   unless frames.isEmpty do
     match ofHttp2 <| _root_.Http2.Frame.encodeBatch frames with
     | .ok bytes => enqueueBytes connection bytes
     | .error _ => pure ()
-
-private structure OutboundTicket where
-  completion : IO.Promise (Except IO.Error Unit)
 
 /-- Enqueue bytes in FIFO order and return the exact writer completion ticket.
 The synchronous channel operation performs bounded queue admission; the
@@ -274,9 +323,9 @@ private def enqueueBytesAcknowledged (connection : Connection) (bytes : ByteArra
     completion.resolve (.ok ())
     pure (.ok { completion := completion })
   else
-    unless ← connection.writerBudget.reserve bytes.size do
-      poisonWriter connection (IO.userError "gRPC writer queue capacity exceeded")
-      return .error (Status.resourceExhausted "gRPC writer queue capacity exceeded")
+    if let .error error ← reserveWriterBytes connection bytes.size then
+      discard <| poisonWriter connection error
+      return .error (Status.ofIOError error)
     let id ← match ← connection.completions.register completion with
       | .ok id => pure id
       | .error error =>
@@ -287,12 +336,10 @@ private def enqueueBytesAcknowledged (connection : Connection) (bytes : ByteArra
       completion := some id
     }).toBaseIO
     match admitted with
-    | .ok () => pure (.ok { completion := completion })
+    | .ok () => pure (.ok { completion, id := some id })
     | .error _ =>
         connection.writerBudget.release bytes.size
-        let error := (← connection.writerFailure.get).getD
-          (IO.userError "connection writer is closed")
-        poisonWriter connection error
+        let error ← poisonWriter connection (IO.userError "connection writer is closed")
         pure (.error (Status.ofIOError error))
 
 private def awaitOutboundTicket (ticket : OutboundTicket) : Async (Except Status Unit) := do
@@ -302,9 +349,24 @@ private def awaitOutboundTicket (ticket : OutboundTicket) : Async (Except Status
   | none => pure (.error (Status.error .unavailable
       "connection writer dropped a send acknowledgement"))
 
-/-- Wake all waiters after a state change so they re-check their predicate. -/
-private def wake (connection : Connection) : BaseIO Unit :=
-  connection.wakeup.notify
+/-- A later FIFO ticket covers earlier writes. Retire an obsolete or cancelled
+ACK without releasing the bytes, which still belong to the writer. A racing
+writer settlement of the same ID is harmless. -/
+private def retireRequestWrite (connection : Connection) (record : CallRecord) : BaseIO Unit := do
+  let .ok ticket := record.requestWrite | return
+  let some id := ticket.id | return
+  unless ← ticket.completion.isResolved do
+    connection.completions.settle id (.error (IO.userError "request acknowledgement retired"))
+
+/-- Detach the queue before resolving it. The winning admission selector can
+synchronously unregister itself, which takes the same non-recursive lock. -/
+private def wake (connection : Connection) : BaseIO Unit := do
+  let consumers ← connection.wakeup.state.atomically do
+    let state ← get
+    set { state with consumers := ∅ }
+    pure state.consumers
+  for consumer in consumers.toArray do
+    discard <| consumer.resolve ()
 
 /-- Suspend (cooperatively, freeing the worker) until the next `wake`, tolerating a
 dropped notification. Unlike `AsyncTask.block`, awaiting the task inside `Async` yields
@@ -457,11 +519,9 @@ private def resetProtocolStream (state : ConnState) (streamId : Nat)
     | none => #[]
   pure ({ state with protocol }, frames)
 
-/-- Drop application ownership of a terminal call and close any request side
-the peer completed before the application half-closed it. -/
-private def retireCallLocked (connection : Connection) (state : ConnState)
-    (streamId : Nat) : BaseIO ConnState := do
-  let state := { state with calls := removeCall state.calls streamId }
+/-- Release the peer's stream slot even when an early OK still needs an ACK. -/
+private def closeRequestLocked (connection : Connection) (state : ConnState)
+    (streamId : Nat) : IO ConnState := do
   if state.dead.isSome then
     pure state
   else
@@ -470,6 +530,12 @@ private def retireCallLocked (connection : Connection) (state : ConnState)
     | .ok (protocol, reset?) =>
         if let some reset := reset? then enqueueFrames connection #[reset]
         pure { state with protocol }
+
+private def retireCallLocked (connection : Connection) (state : ConnState)
+    (record : CallRecord) : IO ConnState := do
+  retireRequestWrite connection record
+  closeRequestLocked connection { state with calls := removeCall state.calls record.streamId }
+    record.streamId
 
 private def handleHeadersEvent (state : ConnState) (streamId : Nat)
     (headers : _root_.Http2.Headers) (endStream trailers : Bool) : ConnState :=
@@ -645,23 +711,20 @@ private def nextReaderEvent (connection : Connection) : Async ReaderEvent := do
   | none => Selectable.one transportCases
   | some session =>
       if ← connection.stopToken.isCancelled then return .stop
-      let closed ← session.peerClosed
-      -- Fatal local termination also sets peerClosed. Preserve the writer's cause.
-      if closed then
-        if let some error ← session.writerFailure? then return .failed (Status.ofIOError error)
-        if let some error ← connection.writerFailure.get then return .failed (Status.ofIOError error)
       -- The last plaintext and close_notify can arrive in the same read.
       -- Deliver those bytes first, then finish without waiting for a TCP FIN.
-      let event ← if closed then pure (ReaderEvent.received none) else
-        Selectable.one <| transportCases.push <|
+      if ← session.peerClosed then return .received none
+      let event ← Selectable.one <| transportCases.push <|
           Selectable.case session.writerFailureSelector fun _ => do
-            let error? ← session.writerFailure?
+            let error? ← writerFailure? connection
             let error := error?.getD (IO.userError "TLS record writer failed")
             pure (ReaderEvent.failed (Status.ofIOError error))
       match event with
       | .received (some raw) => pure (.received (← session.feedInbound raw))
       | .received none =>
           -- A bare TCP EOF truncates TLS and stops its record writer.
+          if let some error ← writerFailure? connection then
+            return .failed (Status.ofIOError error)
           try
             session.receiveEOF
             pure event
@@ -745,13 +808,15 @@ private partial def writerLoop (connection : Connection) : Async Unit := do
           connection.completions.settle completion (.ok ())
         writerLoop connection
       | .error err =>
-        if let some completion := request.completion then
-          connection.completions.settle completion (.error err)
+        -- A TLS read error stops pending ACKs without publishing a writer
+        -- failure. Leave that teardown to the reader so the stopped ACK
+        -- cannot replace the original truncation or alert.
+        if connection.tls.isSome && (← writerFailure? connection).isNone then return
         -- Do not mutate connection state here.  Publishing through a sticky
         -- selector wakes the exact reader even while the peer keeps its write
         -- side open; that reader remains the sole failure/retirement owner.
-        poisonWriter connection err
-        failQueuedOutboundWrites connection err
+        let first ← poisonWriter connection err
+        failQueuedOutboundWrites connection first
 
 private def awaitBackgroundTask (task : AsyncTask Unit) : Async Unit := do
   retireTaskWithin task closeFlushTimeoutMs
@@ -769,9 +834,13 @@ private def joinBackgroundTasks (connection : Connection) : Async Unit := do
   | none => pure ()
 
 private def shutdownConnection (connection : Connection) : Async Unit := do
+  -- The reader can own shutdown before the writer resumes from a failed
+  -- TLS acknowledgement. Settle its tickets with the same first cause.
+  let failure? ← writerFailure? connection
   connection.writerBudget.close
-  connection.completions.fail (IO.userError "gRPC connection closed")
-  failConnection connection (Status.cancelled "connection closed locally")
+  connection.completions.fail (failure?.getD (IO.userError "gRPC connection closed"))
+  failConnection connection ((failure?.map Status.ofIOError).getD
+    (Status.cancelled "connection closed locally"))
   discard <| _root_.Http2.CancellationToken.cancel connection.stopToken
     (reason := Std.CancellationReason.shutdown)
   discard <| connection.outbound.close.toBaseIO
@@ -814,6 +883,17 @@ retirement, and resolves the shared completion promise for every close caller. -
 private def requestTransportRetirement (connection : Connection) : IO Unit := do
   discard <| Async.toIO (closeConnection connection)
 
+/-- A socket read may win selection just as a send fails. Recheck the
+first writer failure at the terminal transition, including after
+feedInbound consumes close_notify. -/
+private def finishReader (connection : Connection) (readError? : Option Status) : IO Unit := do
+  connection.state.atomically do
+    let cause := (← writerFailure? connection).map Status.ofIOError <|> readError?
+    let status := cause.getD (Status.error .unavailable "connection closed by peer")
+    modify fun state => failStateLocked state status
+  wake connection
+  requestTransportRetirement connection
+
 /-- Connection reader. Runs in `Async`: while idle (no inbound bytes) it suspends
 cooperatively instead of parking a worker thread, so open-but-idle connections are
 free. Frame handling in the body is ordinary `IO`.  `pending?` carries decrypted
@@ -830,15 +910,11 @@ private partial def readerLoop (connection : Connection)
   let event ← try nextReaderEvent connection
     catch err => pure (ReaderEvent.failed (Status.ofIOError err))
   match event with
-  | .failed status =>
-      failConnection connection status
-      requestTransportRetirement connection
+  | .failed status => finishReader connection (some status)
   | .stop =>
       -- The local close owner already owns transport retirement.
       failConnection connection (Status.error .unavailable "connection shut down locally")
-  | .received none =>
-      failConnection connection (Status.error .unavailable "connection closed by peer")
-      requestTransportRetirement connection
+  | .received none => finishReader connection none
   | .received (some chunk) =>
       if ← processInboundChunk connection chunk then
         readerLoop connection none
@@ -885,6 +961,7 @@ private def initializeConnection
     wakeup := ← Std.Notify.new,
     stopToken := ← Std.CancellationToken.new,
     writerFailure := ← IO.mkRef (none : Option IO.Error),
+    writerAdmission := ← Std.Mutex.new (),
     writerFailureToken := ← Std.CancellationToken.new,
     background := ← IO.mkRef {},
     closeClaimed := ← Std.Mutex.new false,
@@ -1013,51 +1090,145 @@ native handle after remaining `Connection`/promise references are gone.
 def close (connection : Connection) : Async Unit :=
   closeConnection connection
 
-private inductive StartStep where
-  | opened (call : Call)
-  | wait (waiter : AsyncTask Unit)
+/-- A local admission failure has no stream and no peer status. -/
+inductive StartError where
+  | cancelled
+  | deadlineExceeded
   | failed (status : Status)
 
+private inductive StartStep where
+  | opened (call : Call)
+  | wait
+  | failed (error : StartError)
+
+/-- The state may have changed between finding the peer full and registering
+the selector. Check again under the same lock that protects stream creation,
+so a notification in that interval cannot be lost. -/
+private def capacitySelector (connection : Connection) : Selector Unit := {
+  connection.wakeup.selector with
+  registerFn := fun waiter => do
+    let ready ← connection.state.atomically do
+      let state ← get
+      if state.dead.isSome || state.protocol.peerGoAwayLastStream?.isSome ||
+          peerStreamCapacityAvailable state then
+        pure true
+      else
+        connection.wakeup.state.atomically do
+          modify fun st => { st with consumers := st.consumers.enqueue (.select waiter) }
+        pure false
+    if ready then
+      discard <| (Std.Notify.Consumer.select waiter).resolve ()
+}
+
+/-- Register a timer against an absolute monotonic deadline. Compute the
+remaining duration at registration, even if earlier selectors had to wait for
+a lock. Unregistering or disarming the timer is idempotent. -/
+def deadlineSelector (deadlineMs : Nat) : IO (Selector Unit) := do
+  let timer ← IO.mkRef (none : Option Sleep)
+  pure {
+    tryFn := do
+      if deadlineMs ≤ (← IO.monoMsNow) then pure (some ()) else pure none
+    registerFn := fun waiter => do
+      let remaining := deadlineMs - (← IO.monoMsNow)
+      let sleeper ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat remaining)
+      timer.set (some sleeper)
+      sleeper.selector.registerFn waiter
+    unregisterFn := do
+      if let some sleeper ← timer.swap none then sleeper.stop
+  }
+
+private structure Admission where
+  deadlineMs : Option Nat := none
+  cancellation : Option Grpc.Cancellation := none
+  owner : Option Grpc.Cancellation := none
+
+private def Admission.isCancelled (admission : Admission) : IO Bool := do
+  for token in [admission.cancellation, admission.owner] do
+    if let some token := token then
+      if ← token.isCancelled then return true
+  return false
+
+/-- Selector cleanup removes the losing waiters even when the peer never
+changes its stream limit. The monitor and original owner can wake us
+independently. -/
+private def waitForCapacity (connection : Connection) (admission : Admission) : Async Unit := do
+  let mut choices := #[Selectable.case (capacitySelector connection) fun _ => pure ()]
+  if let some token := admission.cancellation then
+    choices := choices.push (Selectable.case token.selector fun _ => pure ())
+  if let some owner := admission.owner then
+    choices := choices.push (Selectable.case owner.selector fun _ => pure ())
+  if let some deadline := admission.deadlineMs then
+    choices := choices.push (Selectable.case (← deadlineSelector deadline) fun _ => pure ())
+  Selectable.one choices
+
+private def tryStart (connection : Connection) (path : String)
+    (options : Nat → CallOptions) (admission : Admission) : IO StartStep :=
+  connection.state.atomically fun ref => do
+    let state ← ref.get
+    if ← admission.isCancelled then return .failed .cancelled
+    let remaining ← match admission.deadlineMs with
+      | none => pure 0
+      | some deadline =>
+          let now ← IO.monoMsNow
+          if deadline ≤ now then return .failed .deadlineExceeded
+          pure (deadline - now)
+    if let some status := state.dead then return .failed (.failed status)
+    if state.protocol.peerGoAwayLastStream?.isSome then
+      return .failed (.failed
+        (Status.error .unavailable "connection is shutting down (GOAWAY)"))
+    unless peerStreamCapacityAvailable state do return .wait
+    let metadata := requestMetadata connection path (options remaining)
+    match ofHttp2 <| _root_.Http2.Connection.openStream state.protocol metadata with
+    | .error status => pure (.failed (.failed status))
+    | .ok (protocol, streamId, frames) =>
+      -- Opening and encoding above are pure. Only commit the candidate
+      -- protocol state and enqueue HEADERS while the owner is still active.
+      let wire ← match ofHttp2 <| _root_.Http2.Frame.encodeBatch frames with
+        | .error status => return .failed (.failed status)
+        | .ok wire => pure wire
+      -- Cancellation is sticky. If these sequential checks all pass, both
+      -- tokens and the deadline were live at the first check, the admission
+      -- point under the connection lock. Never nest the two token locks.
+      if ← admission.isCancelled then return .failed .cancelled
+      if let some deadline := admission.deadlineMs then
+        if deadline ≤ (← IO.monoMsNow) then return .failed .deadlineExceeded
+      let requestWrite ← enqueueBytesAcknowledged connection wire
+      if let .error status := requestWrite then
+        ref.set (failStateLocked state status)
+        return .failed (.failed status)
+      ref.set { state with protocol, calls := state.calls.push { streamId, requestWrite } }
+      pure (.opened { connection, streamId })
+
 private partial def startLoop (connection : Connection) (path : String)
-    (options : CallOptions) : Async (Except Status Call) := do
-  let step ← connection.state.atomically do
-    let state ← get
-    match state.dead with
-    | some status => pure (StartStep.failed status)
-    | none =>
-      match state.protocol.peerGoAwayLastStream? with
-      | some _ => pure (StartStep.failed
-          (Status.error .unavailable "connection is shutting down (GOAWAY)"))
-      | none =>
-          if !peerStreamCapacityAvailable state then
-            let waiter ← connection.wakeup.wait
-            pure (StartStep.wait waiter)
-          else
-            let metadata := requestMetadata connection path options
-            match ofHttp2 <| _root_.Http2.Connection.openStream state.protocol metadata with
-            | .error status => pure (StartStep.failed status)
-            | .ok (protocol, streamId, frames) =>
-                let record : CallRecord := { streamId }
-                set {
-                  state with
-                  protocol
-                  calls := state.calls.push record
-                }
-                enqueueFrames connection frames
-                pure (StartStep.opened { connection := connection, streamId := streamId })
-  match step with
+    (options : Nat → CallOptions) (admission : Admission) : Async (Except StartError Call) := do
+  match ← tryStart connection path options admission with
   | .opened call => pure (.ok call)
-  | .failed status => pure (.error status)
-  | .wait waiter =>
-      awaitWaiter waiter
-      startLoop connection path options
+  | .failed error => pure (.error error)
+  | .wait =>
+      waitForCapacity connection admission
+      startLoop connection path options admission
+
+/-- Start a unary call within one absolute `IO.monoMsNow` budget. The options
+builder receives only the remaining milliseconds at stream admission. The
+two optional cancellation signals may be supplied in either order. -/
+def startBefore (connection : Connection) (path : String) (deadlineMs : Nat)
+    (cancellation : Option Grpc.Cancellation) (options : Nat → CallOptions)
+    (owner : Option Grpc.Cancellation := none) : Async (Except StartError Call) := do
+  let owner ← match owner, cancellation with
+    | some token, some signal => do
+        if ← token.same signal then pure none else pure owner
+    | _, _ => pure owner
+  startLoop connection path options { deadlineMs := some deadlineMs, cancellation, owner }
 
 /-- Open a stream: send request HEADERS and register the call. The request
 body is streamed afterwards with `Call.send` / `Call.closeSend`. When the peer
 advertises a concurrent-stream limit, opening waits for capacity. -/
 def start (connection : Connection) (path : String) (options : CallOptions := {}) :
-    Async (Except Status Call) :=
-  startLoop connection path options
+    Async (Except Status Call) := do
+  pure <| (← startLoop connection path (fun _ => options) {}).mapError fun
+    | .failed status => status
+    | .cancelled => Status.cancelled "stream admission cancelled"
+    | .deadlineExceeded => Deadline.exceededStatus
 
 namespace Call
 
@@ -1083,12 +1254,34 @@ private def earlyTerminalStatus (record : CallRecord) : Status :=
               else
                 status
 
+/-- Commit request DATA and its queue admission under the same connection
+lock. A synchronous rejection must fail the call before the reader can
+install early OK trailers, including for the empty END_STREAM frame. -/
+private def sendDataLocked (call : Call) (state : ConnState) (record : CallRecord) (bytes : ByteArray)
+    (endStream : Bool := false) : Std.AtomicT ConnState IO (Except Status Unit) := do
+  let (protocol, frames) ← match ofHttp2 <|
+      _root_.Http2.Connection.sendData state.protocol call.streamId bytes endStream with
+    | .error status => return .error status
+    | .ok result => pure result
+  let wire ← match ofHttp2 <| _root_.Http2.Frame.encodeBatch frames with
+    | .error status => return .error status
+    | .ok wire => pure wire
+  let requestWrite ← enqueueBytesAcknowledged call.connection wire
+  -- No finish can be awaiting the old ticket while the request is open.
+  retireRequestWrite call.connection record
+  let state := { state with calls := replaceCall state.calls { record with requestWrite } }
+  if let .error status := requestWrite then
+    set (failStateLocked state status)
+    return .error status
+  set { state with protocol }
+  return .ok ()
+
 private partial def sendChunks (call : Call) (payload : ByteArray) (offset : Nat) :
     Async (Except Status Unit) := do
   if offset >= payload.size then
     pure (.ok ())
   else
-    let step ← call.connection.state.atomically do
+    let step ← call.connection.state.atomically (m := IO) do
       let state ← get
       match state.dead with
       | some status => pure (SendStep.failed status)
@@ -1114,13 +1307,9 @@ private partial def sendChunks (call : Call) (payload : ByteArray) (offset : Nat
                     else
                       let sendSize := Nat.min available (payload.size - offset)
                       let chunk := payload.extract offset (offset + sendSize)
-                      match ofHttp2 <| _root_.Http2.Connection.sendData
-                          state.protocol call.streamId chunk with
+                      match ← sendDataLocked call state record chunk with
                       | .error status => pure (SendStep.failed status)
-                      | .ok (protocol, frames) =>
-                          set { state with protocol }
-                          enqueueFrames call.connection frames
-                          pure (SendStep.sent sendSize)
+                      | .ok () => pure (SendStep.sent sendSize)
     match step with
     | .wait waiter => do
         awaitWaiter waiter
@@ -1139,9 +1328,22 @@ def send (call : Call) (message : ByteArray) : Async (Except Status Unit) := do
     | .error status => pure (.error status)
     | .ok encoded => sendChunks call encoded 0
 
+/-- Early trailers can leave a stream open locally. In that case the final
+DATA or a reset during finish frees the peer's slot without another read. -/
+private def withStreamRelease (call : Call) (action : Std.AtomicT ConnState IO α) : IO α := do
+  let active := fun (state : ConnState) =>
+    state.protocol.peerSettings.maxConcurrentStreams.isSome &&
+      (_root_.Http2.Connection.stream? state.protocol call.streamId).any (·.phase != .closed)
+  let (result, released) ← call.connection.state.atomically do
+    let wasActive := active (← get)
+    let result ← action
+    pure (result, wasActive && !active (← get))
+  if released then wake call.connection
+  pure result
+
 /-- Half-close the request side (empty DATA frame with END_STREAM). -/
 def closeSend (call : Call) : Async (Except Status Unit) := do
-  call.connection.state.atomically do
+  withStreamRelease call do
     let state ← get
     match state.dead with
     | some status => pure (.error status)
@@ -1159,13 +1361,7 @@ def closeSend (call : Call) : Async (Except Status Unit) := do
                   if !stream.phase.localOpen then
                     pure (.ok ())
                   else
-                    match ofHttp2 <| _root_.Http2.Connection.sendData
-                        state.protocol call.streamId ByteArray.empty true with
-                    | .error status => pure (.error status)
-                    | .ok (protocol, frames) =>
-                        set { state with protocol }
-                        enqueueFrames call.connection frames
-                        pure (.ok ())
+                    sendDataLocked call state record ByteArray.empty true
 
 private inductive RecvStep where
   | message (data : ByteArray)
@@ -1229,16 +1425,27 @@ Buffered messages are delivered before any failure is reported. -/
 def recv? (call : Call) : Async (Except Status (Option ByteArray)) :=
   recvLoop call
 
+/-- Only a valid OK is provisional, and only until the last request write
+settles. Check this under the call lock, including before finish starts. -/
+private def pendingOkWrite? (record : CallRecord) : BaseIO (Option OutboundTicket) := do
+  let some trailers := record.trailers | return none
+  let .ok ticket := record.requestWrite | return none
+  if ← ticket.completion.isResolved then return none
+  let .ok status := Headers.statusFromTrailers trailers | return none
+  return if status.isOk then some ticket else none
+
 private inductive FinishStep where
   | finished (headers : _root_.Http2.Headers) (trailers : _root_.Http2.Headers)
+      (requestWrite : Except Status OutboundTicket)
   | failed (status : Status)
   | wait (waiter : AsyncTask Unit)
+  | waitWrite (ticket : OutboundTicket)
 
 /-- Wait for the call's terminal state and remove it from the connection.
 Returns the server's gRPC status plus initial headers and trailers; transport
 failures (RST_STREAM, GOAWAY, connection loss) surface as the error case. -/
 partial def finish (call : Call) : Async (Except Status (Status × _root_.Http2.Headers × _root_.Http2.Headers)) := do
-  let step ← call.connection.state.atomically do
+  let step ← withStreamRelease call do
     let state ← get
     match findCall? state.calls call.streamId with
     | none =>
@@ -1246,29 +1453,48 @@ partial def finish (call : Call) : Async (Except Status (Status × _root_.Http2.
     | some record =>
         match record.failure with
         | some status =>
-            set (← retireCallLocked call.connection state call.streamId)
+            set (← retireCallLocked call.connection state record)
             pure (FinishStep.failed status)
         | none =>
             match record.trailers with
             | some trailers =>
-                set (← retireCallLocked call.connection state call.streamId)
-                pure (FinishStep.finished record.headers trailers)
+                if let some ticket ← pendingOkWrite? record then
+                  set (← closeRequestLocked call.connection state call.streamId)
+                  return FinishStep.waitWrite ticket
+                set (← retireCallLocked call.connection state record)
+                pure (FinishStep.finished record.headers trailers record.requestWrite)
             | none =>
                 match state.dead with
                 | some status =>
-                    set (← retireCallLocked call.connection state call.streamId)
+                    set (← retireCallLocked call.connection state record)
                     pure (FinishStep.failed status)
                 | none =>
                     let waiter ← call.connection.wakeup.wait
                     pure (FinishStep.wait waiter)
   match step with
-  | .finished headers trailers =>
-      match Headers.statusFromTrailers trailers with
-      | .ok status => pure (.ok (status, headers, trailers))
-      | .error status => pure (.error status)
+  | .finished headers trailers requestWrite =>
+      let status ← match Headers.statusFromTrailers trailers with
+        | .error failure => return .error failure
+        | .ok status => pure status
+      -- Peer rejection is authoritative. Only success depends on the writer,
+      -- and waiting must never hold the connection lock.
+      if status.isOk then
+        let ticket ← match requestWrite with
+          | .error failure => return .error failure
+          | .ok ticket => pure ticket
+        if let .error failure ← awaitOutboundTicket ticket then
+          -- Reader teardown can settle pending tickets with a generic close.
+          let dead ← call.connection.state.atomically do pure (← get).dead
+          return .error (dead.getD failure)
+      return .ok (status, headers, trailers)
   | .failed status => pure (.error status)
   | .wait waiter => do
       awaitWaiter waiter
+      finish call
+  | .waitWrite ticket => do
+      -- Either the writer or cancellation settles this exact ticket. Recheck
+      -- the call under the lock so a committed cancellation wins an ACK race.
+      discard <| Async.ofTask ticket.completion.result?
       finish call
 
 /-- The local-cancellation transition is available only before either a
@@ -1291,28 +1517,30 @@ theorem cancelRecord?_committed {record next : CallRecord}
     cases Option.some.inj committed
     exact ⟨active.1, active.2, rfl, rfl⟩
 
-/-- Cancel the exact still-active call and report whether this invocation
-committed local cancellation. Peer-terminal and retired calls return `false`;
-status text is not cancellation-origin evidence. -/
-def cancelIfActive (call : Call) : Async Bool := do
-  let committed ← call.connection.state.atomically do
+private def cancelActive (call : Call) (includePendingOk : Bool) : Async Bool := do
+  let cancelled ← call.connection.state.atomically do
     let state ← get
     match findCall? state.calls call.streamId with
-    | none => pure false
+    | none => pure none
     | some record =>
+        let record := if includePendingOk && (← pendingOkWrite? record).isSome then
+            { record with trailers := none }
+          else record
         match cancelRecord? record with
-        | none => pure false
+        | none => pure none
         | some record => do
-          match _root_.Http2.Connection.resetStream
-              state.protocol call.streamId .cancel with
-          | .error _ =>
-              set { state with calls := replaceCall state.calls record }
-          | .ok (protocol, reset?) =>
-              set { state with protocol, calls := replaceCall state.calls record }
-              if let some reset := reset? then enqueueFrames call.connection #[reset]
-          pure true
+          let state := { state with calls := replaceCall state.calls record }
+          set (← closeRequestLocked call.connection state call.streamId)
+          pure (some record)
+  -- Resolving the ACK can resume finish, which takes the same mutex.
+  if let some record := cancelled then retireRequestWrite call.connection record
   wake call.connection
-  pure committed
+  pure cancelled.isSome
+
+/-- Cancel an active call, including a provisional OK awaiting its writer.
+Completed calls and authoritative peer errors return `false`. -/
+def cancelIfActive (call : Call) : Async Bool :=
+  cancelActive call true
 
 /-- Cancel the call locally and reset the stream on the server. -/
 def cancel (call : Call) : Async Unit := do
@@ -1336,35 +1564,26 @@ private def callRawResult (connection : Connection) (path : String) (requests : 
     | .error status => return .error status
   let mut sendFailure : Option Status := none
   for request in requests do
-    if sendFailure.isNone then
-      match ← call.send request with
-      | .ok () => pure ()
-      | .error status => sendFailure := some status
-  match sendFailure with
-  | some status =>
-      -- A locally rejected message (for example, one above the configured
-      -- send limit) never put END_STREAM on the wire. Reset and reap the call
-      -- instead of waiting forever for a response that the peer cannot send.
-      call.cancel
+    if let .error status ← call.send request then
+      sendFailure := some status
+      break
+  if sendFailure.isNone then
+    if let .error status ← call.closeSend then sendFailure := some status
+  if let some status := sendFailure then
+    -- Only a local rejection (e.g. the send limit) leaves the call active
+    -- without END_STREAM. If a failure or peer trailers already won, use
+    -- finish just as we would if they arrived after the half-close.
+    if ← call.cancelActive false then
       discard <| call.finish
-      pure (.ok { status := status })
-  | none =>
-      match ← call.closeSend with
-      | .error status =>
-          call.cancel
-          discard <| call.finish
-          pure (.ok { status := status })
-      | .ok () =>
-          let messages ← collectResponses call #[]
-          match ← call.finish with
-          | .ok (status, headers, trailers) =>
-              pure (.ok {
-                headers := headers
-                trailers := trailers
-                messages := messages
-                status := status
-              })
-          | .error status => pure (.error status)
+      return .ok { status }
+  let messages ← collectResponses call #[]
+  match ← call.finish with
+  | .ok (status, headers, trailers) =>
+      -- Peer rejection is authoritative, but early OK cannot turn a failed
+      -- request transmission into a successful RPC.
+      let status := if status.isOk then sendFailure.getD status else status
+      pure (.ok { headers, trailers, messages, status })
+  | .error status => pure (.error status)
 
 /-- Issue one RPC with a fixed request-message list and collect the full
 response. Works for unary, server-streaming, and batch client-streaming

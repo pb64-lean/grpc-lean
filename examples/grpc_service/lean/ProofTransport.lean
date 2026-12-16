@@ -11,7 +11,7 @@ import Lean
 
   The verifier wraps them as
 
-    def __proof_transport_check : (propTerm) := (proofTerm)
+    theorem __proof_transport_check : (propTerm) := (proofTerm)
 
   and elaborates that declaration in-process with `Lean.Elab.process`.
   Success means the frontend and kernel accepted the proof against the
@@ -37,58 +37,37 @@ private def checkName : Name := `__proof_transport_check
 
 private def checkFileName : String := "<proof-transport>"
 
-private initialize verifierEnv : IO.Ref (Except String Environment) ← do
-  let result ←
-    try
-      let sysroot ← Lean.findSysroot
-      Lean.initSearchPath sysroot
-      let env ← Lean.importModules
-        (imports := #[{ module := `Init }])
-        (opts := {})
-        (trustLevel := 1024)
-      pure (Except.ok env)
-    catch e =>
-      pure (Except.error (toString e))
-  IO.mkRef result
+/-- The diagnostic probe and the verifier use the same immutable environment. -/
+initialize verifierEnv : Except String Environment ← do
+  try
+    Lean.initSearchPath (← Lean.findSysroot)
+    -- Load Init's syntax, instances and tactics once, during single-threaded
+    -- startup. The imported environment lives for the entire process.
+    unsafe Lean.enableInitializersExecution
+    let env ← Lean.importModules #[{ module := `Init }] {} (loadExts := true) (leakEnv := true)
+    pure (.ok env)
+  catch e =>
+    pure (.error (toString e))
 
 private def checkSource (proofTerm propTerm : String) : String :=
-  s!"def {checkName} : ({propTerm}) := ({proofTerm})\n"
+  s!"theorem {checkName} : ({propTerm}) := ({proofTerm})\n"
 
-private def logMessages (messages : MessageLog) : IO Unit := do
-  for message in messages.toList do
-    let text ← message.toString
-    IO.eprintln s!"[ProofTransport] lean message: {text}"
-
-/-- Verify that `proofTerm` is a valid proof of `propTerm`. Returns
-    true iff `Lean.Elab.process` accepts
-    `def __proof_transport_check : (propTerm) := (proofTerm)`. -/
+/-- Check a proof produced by the local example service. Reject warnings,
+errors and axiom dependencies. Keep embedded user data out of diagnostics. -/
 def verifyProof (proofTerm propTerm : String) : IO Bool := do
-  let envResult ← verifierEnv.get
-  match envResult with
+  match verifierEnv with
   | Except.error err =>
       IO.eprintln s!"[ProofTransport] verifier initialization failed: {err}"
       return false
   | Except.ok env =>
       let source := checkSource proofTerm propTerm
-      let result : Except String MessageLog ←
-        try
-          let (_, messages) ← Lean.Elab.process source env {} (some checkFileName)
-          pure (Except.ok messages)
-        catch e =>
-          pure (Except.error (toString e))
-
-      match result with
-      | Except.error err =>
-          IO.eprintln s!"[ProofTransport] verification failed: {err}"
-          IO.eprintln s!"[ProofTransport] source:\n{source}"
-          return false
-      | Except.ok messages =>
-          if messages.hasErrors then
-            IO.eprintln "[ProofTransport] verification failed"
-            IO.eprintln s!"[ProofTransport] source:\n{source}"
-            logMessages messages
-            return false
-          else
-            return true
+      try
+        let (checked, messages) ← Lean.Elab.process source env {} (some checkFileName)
+        unless checked.contains checkName && messages.toList.isEmpty do return false
+        let (axioms, _) ← Core.CoreM.toIO (collectAxioms checkName)
+          { fileName := checkFileName, fileMap := default } { env := checked }
+        return axioms.isEmpty
+      catch _ =>
+        return false
 
 end ProofTransport

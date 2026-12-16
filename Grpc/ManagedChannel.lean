@@ -4709,7 +4709,8 @@ private def unaryWithBudget
   Subchannel.unaryWith channel fun connection configuration =>
     (UnaryCall.unaryCancellableWithPermit connection
       { configuration with deadline } budget.signal budget.claimStart
-      method encode decode request).block
+      method encode decode request (some budget.gate.absoluteDeadline)
+      budget.ownerCancellation).block
 
 /-- Runtime phase of one exact-generation callback capability. -/
 private inductive GenerationScopePhase where
@@ -5041,7 +5042,8 @@ def invoke
         generation.resource { generation.configuration with
           deadline := effectiveDeadline }
         admitted.budget.signal admitted.budget.claimStart
-        method encode decode request).block
+        method encode decode request (some admitted.budget.gate.absoluteDeadline)
+        admitted.budget.ownerCancellation).block
       pure (call.mapError mapCallError)
 
 end Generation

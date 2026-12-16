@@ -1613,6 +1613,9 @@ private def abortStreamShared (stateMutex : Std.Mutex State) (emit : Array _root
     (streamId : Nat) (code : _root_.Http2.ErrorCode) : IO Unit := do
   let reset? ← stateMutex.atomically do
     let state ← get
+    -- A failed transport owns teardown even if cancellation raced the
+    -- dispatch's final check. No stream reset can repair a lost frame batch.
+    if state.closing then return none
     match _root_.Http2.Connection.resetStream state.protocol streamId code with
     | .error _ => pure none
     | .ok (protocol, reset?) =>
@@ -2429,6 +2432,7 @@ private def flushProtocolResponsesShared (stateMutex : Std.Mutex State)
     (emit : Array _root_.Http2.Frame -> IO Unit) : IO (Except Status Unit) := do
   let result : Except Status (Array _root_.Http2.Frame) ← stateMutex.atomically do
     let state ← get
+    if state.closing then return .ok #[]
     match flushResponses state with
     | .error status => pure (Except.error status)
     | .ok (state, frames) =>

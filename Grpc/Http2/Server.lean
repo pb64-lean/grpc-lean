@@ -755,7 +755,7 @@ private def serveClientWithStateMutex (registry : Registry) (config : Config)
   let closeCause ← IO.mkRef (none : Option CloseCause)
   let keepaliveTask ← IO.mkRef (none : Option (Task (Except IO.Error Unit)))
   let writer ← startSocketWriter client config.writerLimits stopToken fun err => do
-    writerFailure.set (some err)
+    writerFailure.modify fun first => first <|> some err
     Connection.signalCancelActiveShared stateMutex
     discard <| _root_.Http2.CancellationToken.cancel stopToken
       (reason := Std.CancellationReason.shutdown)
@@ -1058,10 +1058,25 @@ structure TlsConfig where
 
 private def freshTlsServerConfig (tlsConfig : TlsConfig) : IO _root_.Tls.Server.Config :=
   Grpc.Tls.ServerConfig.fresh "h2" tlsConfig.certificateChain tlsConfig.signingKey
-    tlsConfig.identity? tlsConfig.clientAuth?
+    tlsConfig.identity? tlsConfig.clientAuth? (requireAlpn := true)
 
-private def tlsServerSend (session : _root_.Http2.Tls.ServerSession) (bytes : ByteArray) : IO Unit :=
-  session.send bytes
+/-- HTTP/2 may already have committed END_STREAM. Fence all dispatches before
+returning a synchronous send error to the stream. The session publishes that
+error on its writer selector, waking the owner for connection-wide teardown. -/
+private def tlsServerSend (session : _root_.Http2.Tls.ServerSession)
+    (stateMutex : Std.Mutex Connection.State) (bytes : ByteArray) : IO Unit := do
+  try session.send bytes
+  catch err =>
+    Connection.signalCancelActiveShared stateMutex
+    throw err
+
+/-- Socket readiness (including close_notify) can win selection even after the
+writer has published its failure. Check again at the point of attribution. -/
+private def reportTlsCloseCause (session : _root_.Http2.Tls.ServerSession)
+    (closeCause : IO.Ref (Option CloseCause)) (fallback : CloseCause) : IO Unit := do
+  match ← session.writerFailure? with
+  | some err => reportCloseCause closeCause (.transportError (toString err))
+  | none => reportCloseCause closeCause fallback
 
 private inductive TlsConnectionEvent where
   | received (chunk? : Option ByteArray)
@@ -1098,28 +1113,27 @@ private def nextTlsConnectionEvent (config : Config) (session : _root_.Http2.Tls
         Std.Async.Selectable.one <| events.push <|
           Std.Async.Selectable.case timer fun _ => pure TlsConnectionEvent.deadline
 
-/-- Observe TLS writer failure independently of the read loop.  Header
-authorization intentionally runs outside the connection-state mutex but the
-read owner still awaits its exact child; this watcher ensures a failed record
-writer can cancel that child immediately rather than waiting for authorization
-IO to return. -/
+/-- A reader can already be joining a handler or a stream-local cancellation
+callback when the writer fails. The retained watcher fences dispatches and
+retires the failed transport independently. Return true if it did so. -/
 private def watchTlsWriterFailure (session : _root_.Http2.Tls.ServerSession)
-    (stateMutex : Std.Mutex Connection.State) (stopToken : Std.CancellationToken)
-    (closeCause : IO.Ref (Option CloseCause)) : Std.Async.Async Unit := do
-  let failed ← Std.Async.Selectable.one #[
-    Std.Async.Selectable.case session.writerFailureSelector fun _ => pure true,
-    Std.Async.Selectable.case stopToken.selector fun _ => pure false
+    (stateMutex : Std.Mutex Connection.State) (stopToken finalizing : Std.CancellationToken)
+    (closeCause : IO.Ref (Option CloseCause)) : Std.Async.Async Bool := do
+  -- Keepalive or forced stop can fire while the reader is stuck in a reset
+  -- callback and a committed response is still waiting for TLS admission.
+  -- Only the finalizer can take over transport retirement from this watcher.
+  Std.Async.Selectable.one #[
+    Std.Async.Selectable.case session.writerFailureSelector fun _ => pure (),
+    Std.Async.Selectable.case finalizing.selector fun _ => pure ()
   ]
-  if failed then
-    -- A failed TLS read also aborts the writer. Let the reader report that
-    -- error unless the writer itself encountered a socket failure.
-    let some err ← session.writerFailure? | return
-    reportCloseCause closeCause (CloseCause.transportError (toString err))
-    Connection.signalCancelActiveShared stateMutex
-    discard <| _root_.Http2.CancellationToken.cancel stopToken
-      (reason := Std.CancellationReason.shutdown)
-  else
-    pure ()
+  -- A read-side abort also wakes the selector without a writer error.
+  let some err ← session.writerFailure? | return false
+  reportCloseCause closeCause (CloseCause.transportError (toString err))
+  Connection.signalCancelActiveShared stateMutex
+  discard <| _root_.Http2.CancellationToken.cancel stopToken
+    (reason := Std.CancellationReason.shutdown)
+  session.close
+  return true
 
 /-- Apply one decrypted inbound chunk to the HTTP/2 connection; `true` means the
 connection should keep serving.  Shared by the event loop below and by the
@@ -1130,16 +1144,15 @@ private def serveTlsInboundPlaintext (registry : Registry)
     (closeCause : IO.Ref (Option CloseCause)) (plaintext : ByteArray) :
     Std.Async.Async Bool := do
   match ← Connection.processBytesEncodedSharedWithOwned
-      registry stateMutex plaintext (tlsServerSend session) with
+      registry stateMutex plaintext (tlsServerSend session stateMutex) with
   | .ok () =>
       if Connection.isDrainedAfterOutboundGoAway (← getConnectionState stateMutex) then
-        reportCloseCause closeCause CloseCause.peerClosed
+        reportTlsCloseCause session closeCause .peerClosed
         pure false
       else
         pure true
   | .error status =>
-      reportCloseCause closeCause (CloseCause.protocolError status)
-      discard <| Connection.cancelActiveSharedOwned stateMutex
+      reportTlsCloseCause session closeCause (.protocolError status)
       pure false
 
 /-- Per-connection event loop over TLS.  Structurally the same as
@@ -1153,67 +1166,60 @@ private partial def serveTlsClientLoop (registry : Registry) (config : Config)
   let deadline? := Connection.nextPendingDeadlineFallback? (← getConnectionState stateMutex)
   match ← nextTlsConnectionEvent config session stopToken deadline? with
   | TlsConnectionEvent.stop =>
-      reportCloseCause closeCause CloseCause.serverShutdown
-      discard <| Connection.cancelActiveSharedOwned stateMutex
+      reportTlsCloseCause session closeCause .serverShutdown
   | TlsConnectionEvent.writerFailed =>
-      let message := match ← session.writerFailure? with
-        | some err => toString err
-        | none => "TLS record writer stopped"
-      reportCloseCause closeCause (CloseCause.transportError message)
-      discard <| Connection.cancelActiveSharedOwned stateMutex
+      reportTlsCloseCause session closeCause (.transportError "TLS record writer stopped")
   | TlsConnectionEvent.deadline =>
       match ← Connection.expirePendingDeadlinesEncodedSharedWith
-          stateMutex (tlsServerSend session) with
+          stateMutex (tlsServerSend session stateMutex) with
       | .ok () =>
           serveTlsClientLoop registry config session stateMutex stopToken closeCause
       | .error status =>
-          reportCloseCause closeCause (CloseCause.protocolError (.application status))
-          discard <| Connection.cancelActiveSharedOwned stateMutex
+          reportTlsCloseCause session closeCause (.protocolError (.application status))
   | TlsConnectionEvent.received none =>
       session.receiveEOF
-      reportCloseCause closeCause CloseCause.peerClosed
-      discard <| Connection.cancelActiveSharedOwned stateMutex
+      reportTlsCloseCause session closeCause .peerClosed
   | TlsConnectionEvent.received (some rawChunk) =>
       match ← session.feedInbound rawChunk with
       | none =>
           -- feedInbound returns none only for authenticated close_notify.
-          reportCloseCause closeCause CloseCause.peerClosed
-          discard <| Connection.cancelActiveSharedOwned stateMutex
+          reportTlsCloseCause session closeCause .peerClosed
       | some plaintext =>
           unless plaintext.isEmpty do
             unless ← serveTlsInboundPlaintext registry session stateMutex closeCause plaintext do
               return
           serveTlsClientLoop registry config session stateMutex stopToken closeCause
 
-/-- Single teardown point for a managed TLS connection, mirroring
-`finishManagedClient`: record the cause, seal the GOAWAY that names it through the
-session, unregister, then retire the transport.  `sendCauseGoAway` itself only
-emits once the HTTP/2 preface has been seen, which is exactly "far enough along to
-carry a GOAWAY" — a connection that died during the TLS handshake has no HTTP/2
-framing to say it in, and gets a recorded cause but no frame. -/
+/-- Retire the transport before joining application callbacks. A failed writer
+cannot carry a GOAWAY and its watcher may already have closed it. Keep the
+connection registered until its owner has finished cancellation. -/
 private def finishManagedTlsClient (server : Server) (id : Nat)
     (client : TCP.Socket.Client) (session? : Option _root_.Http2.Tls.ServerSession)
-    (stateMutex : Std.Mutex Connection.State) (stopToken : Std.CancellationToken)
+    (stateMutex : Std.Mutex Connection.State) (stopToken finalizing : Std.CancellationToken)
     (connection? : Option ActiveConnection) (closeCause : IO.Ref (Option CloseCause))
-    (keepaliveTask? : Option (Task (Except IO.Error Unit))) :
+    (writerWatchTask? : Option (AsyncTask Bool)) (keepaliveTask? : Option (AsyncTask Unit)) :
     Std.Async.Async Unit := do
+  Connection.signalCancelActiveShared stateMutex
   discard <| _root_.Http2.CancellationToken.cancel stopToken
     (reason := Std.CancellationReason.shutdown)
+  discard <| _root_.Http2.CancellationToken.cancel finalizing
+  let retired ← match writerWatchTask? with
+    | none => pure false
+    | some task => try Std.Async.Async.ofAsyncTask task catch _ => pure false
   match keepaliveTask? with
   | none => pure ()
   | some task =>
       try Std.Async.Async.ofAsyncTask task catch _ => pure ()
-  discard <| Connection.cancelActiveSharedOwned stateMutex
   let cause := (← closeCause.get).getD CloseCause.peerClosed
   recordClosedConnection server id cause
   try
-    sendCauseGoAway none session? stateMutex cause
-  catch _ =>
-    pure ()
-  unregisterActiveConnection server connection?
-  -- A peer EOF/close_notify is a read-side half-close, not proof the peer cannot
-  -- read our close_notify and FIN. Retire the local side for every cause.
-  retireConnection none session? client
+    unless retired do
+      try sendCauseGoAway none session? stateMutex cause catch _ => pure ()
+      -- An in-flight write can still fail after the handoff.
+      retireConnection none session? client
+  finally
+    discard <| Connection.cancelActiveSharedOwned stateMutex
+    unregisterActiveConnection server connection?
 
 private def serveManagedTlsClient (server : Server) (registry : Registry) (config : Config)
     (tlsConfig : TlsConfig) (id : Nat) (client : TCP.Socket.Client)
@@ -1221,7 +1227,8 @@ private def serveManagedTlsClient (server : Server) (registry : Registry) (confi
     (connection? : Option ActiveConnection) (closeCause : IO.Ref (Option CloseCause))
     (tlsSession : IO.Ref (Option _root_.Http2.Tls.ServerSession))
     (retained : IO.Promise Unit) : Std.Async.Async Unit := do
-  let writerWatchTask ← IO.mkRef (none : Option (Task (Except IO.Error Unit)))
+  let finalizing ← Std.CancellationToken.new
+  let writerWatchTask ← IO.mkRef (none : Option (AsyncTask Bool))
   let keepaliveTask ← IO.mkRef (none : Option (Task (Except IO.Error Unit)))
   let runError? ← try
       waitUntilConnectionTaskRetained retained
@@ -1236,10 +1243,10 @@ private def serveManagedTlsClient (server : Server) (registry : Registry) (confi
       unless (← session.alpnSelected) == some "h2" do
         throw (IO.userError "gRPC TLS peer did not negotiate the h2 ALPN protocol")
       writerWatchTask.set (some (← Std.Async.Async.toIO
-        (watchTlsWriterFailure session stateMutex stopToken closeCause)))
+        (watchTlsWriterFailure session stateMutex stopToken finalizing closeCause)))
       let preface ← initialConnectionWireBytes stateMutex
-      session.send preface
-      keepaliveTask.set (← spawnKeepalive config (tlsServerSend session)
+      tlsServerSend session stateMutex preface
+      keepaliveTask.set (← spawnKeepalive config (tlsServerSend session stateMutex)
         stateMutex stopToken closeCause)
       -- A fast client's HTTP/2 preface can ride in the same transport chunk as
       -- its TLS Finished; those bytes were decrypted during the handshake and
@@ -1254,22 +1261,15 @@ private def serveManagedTlsClient (server : Server) (registry : Registry) (confi
       pure none
     catch err =>
       -- Shutdown may interrupt a handshake before the drain loop records its cause.
-      if (← tlsSession.get).isNone && (← (server.shutdownToken.getD stopToken).isCancelled) then
+      if let some session ← tlsSession.get then
+        reportTlsCloseCause session closeCause (.transportError (toString err))
+      else if ← (server.shutdownToken.getD stopToken).isCancelled then
         reportCloseCause closeCause .serverShutdown
       else
         reportCloseCause closeCause (.transportError (toString err))
       pure (some err)
-  discard <| _root_.Http2.CancellationToken.cancel stopToken
-    (reason := Std.CancellationReason.shutdown)
-  match ← writerWatchTask.get with
-  | none => pure ()
-  | some task =>
-      try
-        discard <| Std.Async.Async.ofAsyncTask task
-      catch _ =>
-        pure ()
-  finishManagedTlsClient server id client (← tlsSession.get) stateMutex stopToken
-    connection? closeCause (← keepaliveTask.get)
+  finishManagedTlsClient server id client (← tlsSession.get) stateMutex stopToken finalizing
+    connection? closeCause (← writerWatchTask.get) (← keepaliveTask.get)
   match runError? with
   | none => pure ()
   | some err => throw err
@@ -1324,14 +1324,8 @@ private partial def acceptTlsLoop (server : Server) (registry : Registry)
       spawnManagedTlsClient server registry tlsConfig client token
       acceptTlsLoop server registry tlsConfig token
 
-/-- Bind, then accept connections and serve gRPC over TLS 1.3 on each. -/
-def serveTls (registry : Registry) (tlsConfig : TlsConfig) (config : Config := {}) : IO Server := do
-  unless tlsConfig.alpnProtocols.contains "h2" do
-    throw (IO.userError "gRPC TLS server ALPN policy must include h2")
-  Grpc.Tls.ServerConfig.validateIdentity tlsConfig.certificateChain tlsConfig.signingKey
-    tlsConfig.identity?
-  validateRegistryLimits registry
-  let server ← bind config
+private def startTlsListener (server : Server) (registry : Registry) (tlsConfig : TlsConfig) :
+    IO Server := do
   let token ← Std.CancellationToken.new
   let activeConnections ← Std.Mutex.new #[]
   let connectionTasks ← Std.Mutex.new #[]
@@ -1347,6 +1341,15 @@ def serveTls (registry : Registry) (tlsConfig : TlsConfig) (config : Config := {
   }
   let task ← Std.Async.Async.toIO (acceptTlsLoop server registry tlsConfig token)
   pure { server with acceptTask := some task }
+
+/-- Bind, then accept connections and serve gRPC over TLS 1.3 on each. -/
+def serveTls (registry : Registry) (tlsConfig : TlsConfig) (config : Config := {}) : IO Server := do
+  unless tlsConfig.alpnProtocols.contains "h2" do
+    throw (IO.userError "gRPC TLS server ALPN policy must include h2")
+  Grpc.Tls.ServerConfig.validateIdentity tlsConfig.certificateChain tlsConfig.signingKey
+    tlsConfig.identity?
+  validateRegistryLimits registry
+  startTlsListener (← bind config) registry tlsConfig
 
 def shutdown (server : Server) : IO Unit := do
   match server.shutdownToken with

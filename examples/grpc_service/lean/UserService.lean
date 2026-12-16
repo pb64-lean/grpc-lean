@@ -15,11 +15,22 @@ server surface is pure Lean: generated protobuf records are constructed in
 Lean and registered through the generated pure-Lean service bindings.
 -/
 
-def emailMatchPropSource (queriedId returnedId : UInt64) : String :=
-  s!"(({returnedId} : UInt64) = ({queriedId} : UInt64))"
+/-- Both services build the statement from the actual records. Render emails
+as quoted Lean string literals. The claim covers every returned match, without
+asserting that the database returned all possible matches. -/
+def emailMatchPropSource (queriedId : UInt64) (user : userservice.User)
+    (group : Array userservice.User) : String :=
+  -- Keep both list spines short during reduction, including for large groups.
+  let width := Nat.sqrt group.size + 1
+  let batches := (List.range ((group.size + width - 1) / width)).map fun i =>
+    (group.extract (i * width) ((i + 1) * width)).toList.map fun m => (m.id, m.email)
+  s!"({user.id} : UInt64) = {queriedId} ∧ \
+    ∀ batch ∈ ({reprStr batches} : List (List (UInt64 × String))), \
+    ∀ m ∈ batch, m.1 ≠ {queriedId} ∧ m.2 = {reprStr user.email}"
 
 def emailMatchProofSource (returnedId : UInt64) : String :=
-  s!"(@Eq.refl UInt64 ({returnedId} : UInt64))"
+  -- Ask the kernel to check the decision procedure directly.
+  s!"⟨@Eq.refl UInt64 ({returnedId} : UInt64), by decide +kernel⟩"
 
 def liftRepository (action : IO α) : Grpc.GrpcM α :=
   ExceptT.mk do
@@ -36,7 +47,7 @@ def getUserWithEmailMatches (userId : UInt64) :
     | some user =>
         let envelope : ProofEnvelope := {
           proof_term := emailMatchProofSource user.id
-          prop_term := emailMatchPropSource userId user.id
+          prop_term := emailMatchPropSource userId user resp.email_matches
         }
         pure { resp with proof := some envelope }
     | none => pure resp

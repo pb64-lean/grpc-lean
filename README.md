@@ -144,7 +144,9 @@ loop is a reportable failure instead of clients hanging on connect.
 `Grpc.Server.wait` is bounded by its finite drain timeout only after
 `Grpc.Server.shutdown`; before shutdown it is intentionally the serving
 process's blocking join. Nested handler and `MessageStream.cancel` work is
-retained by the exact connection task. If arbitrary user code ignores
+retained by the exact connection task. A fatal TLS writer failure starts
+bounded transport shutdown immediately, so a blocked cancellation callback
+cannot keep other RPCs waiting for EOF. If arbitrary user code ignores
 cancellation, finite post-shutdown `wait` returns an ownership-timeout error
 with that task and its `ActiveConnection` still visible rather than orphaning
 it. A later wait can complete if the user work eventually returns.
@@ -183,6 +185,10 @@ over one HTTP/2 connection (background reader + writer tasks). On top of it:
 deadline of the request a handler is currently serving. The client advertises `grpc-accept-encoding: identity,gzip` and
 transparently inflates gzip responses; it never compresses requests.
 `Test/ClientTest.lean` and `Test/StreamingTest.lean` are the reference usage.
+`Client.callRaw` and `Client.serverStreaming` preserve a failed request
+send even if the peer sent early OK trailers. Early non-OK trailers still
+report the peer's status. The client retains the first writer failure across
+the outbound queue and the TLS record writer.
 `Client.close` cooperatively joins the exact reader/writer owners with bounds.
 A plaintext writer failure has its own sticky signal, so it wakes a reader even
 when the peer keeps its write side open; that reader marks calls failed and
@@ -224,10 +230,11 @@ The options builder in `Grpc.UnaryCall` is deliberately module-private — no
 publicly renderable `CallOptions` value carrying secret material is offered —
 and its timeout, metadata, and header-installation theorems are certified
 in-module against that private builder. Each unary invocation owns a local
-monotonic deadline: the
-`grpc-timeout` header is sent for peer-side enforcement but never trusted
-locally, and an expired call is cancelled and joined before the deadline error
-returns. The certified kernels behind this layer — the channel-lease state
+monotonic deadline that includes waiting for peer stream capacity. A cancelled
+or expired waiter leaves the queue without opening a stream. On admission,
+the client sends the remaining budget in `grpc-timeout` and continues to
+enforce the deadline locally. If it expires, the client cancels and joins
+the call before returning. The certified kernels behind this layer — the channel-lease state
 machine, the supervisor snapshot invariant, clean-close inventory, and the
 `Grpc.ChannelInitialization` ownership model — are enumerated as principal
 theorems in `//:grpc_assurance`.
@@ -296,7 +303,11 @@ gRPC-facing integration and tests:
 - Connection preface, SETTINGS exchange and ACK, PING/ACK, WINDOW_UPDATE,
   RST_STREAM, CONTINUATION sequencing (header blocks capped at 1 MiB), DATA
   padding and HEADERS priority-prefix stripping, stream-id validity and
-  monotonicity, `MAX_CONCURRENT_STREAMS` enforcement on inbound streams.
+  monotonicity, and `MAX_CONCURRENT_STREAMS` enforcement on inbound and outbound streams.
+- The shared HTTP/2 layer checks header lists against the peer's advertised
+  `MAX_HEADER_LIST_SIZE` before sending them.
+- [Bounded transport writers](#bounded-transport-writers) limit queued and
+  in-flight bytes and items on both plaintext and TLS connections.
 - Flow control in both directions at both connection and stream level.
   Streaming request bodies use credit-on-consume: stream window credit is
   granted as the handler consumes messages, giving real backpressure; the
@@ -314,8 +325,6 @@ Unsupported or intentionally ignored:
 - `PRIORITY` frames are parsed, validated, and ignored — no priority tree.
 - Inbound GOAWAY is ignored by the server (the client honors it and fails
   affected calls with `UNAVAILABLE`).
-- Peer `MAX_CONCURRENT_STREAMS` / `MAX_HEADER_LIST_SIZE` settings are
-  accepted but not enforced against outbound work.
 - Connection-scoped malformed framing answers GOAWAY; stream-scoped failures
   answer RST_STREAM and leave unrelated streams serving (see the table above).
 - Ordinary handlers and response streams run beneath retained per-stream tasks,
@@ -327,9 +336,6 @@ Unsupported or intentionally ignored:
   therefore park that owner. This is deliberate exact ownership, not detached
   per-stream retirement.
 - No HTTP/1.1 → h2c upgrade; plaintext is prior-knowledge h2c only.
-- Outbound plaintext and TLS writer channels are unbounded; flow
-  control bounds DATA progress, but sustained encoded control/response
-  production can still grow those queues.
 - Transport retirement cooperatively drains each connection's sole writer,
   bounds that drain and the TCP write-side shutdown, and sends a local FIN even
   after peer EOF when the OS accepts it (peer EOF is only a half-close). There
@@ -352,10 +358,16 @@ Unsupported or intentionally ignored:
 
 ## TLS
 
-`Grpc.Server.serveTls` serves gRPC over TLS 1.3 with ALPN `h2`.
+`Grpc.Server.serveTls` requires `h2` in the TLS 1.3 ClientHello. A missing
+or incompatible ALPN offer fails before the server requests a client certificate.
 `Grpc.Tls.Rest.serve` serves one HTTP/1.1 JSON request per TLS connection.
+It accepts fixed-length bodies up to 4 MiB and returns HTTP 413 for a larger
+`Content-Length` before waiting for body bytes. It rejects ambiguous framing
+and unsupported transfer codings and waits for the entire declared body
+before dispatch.
 Both listeners accept a leaf-first DER `certificateChain` and a 32-byte
-Ed25519 `signingKey` seed. To use a validated Ed25519, ECDSA P-256 or P-384,
+Ed25519 `signingKey` seed. They validate the certificates and check that the
+seed matches the leaf key before binding. To use a validated Ed25519, ECDSA P-256 or P-384,
 or RSA-PSS identity, set `identity? := some identity`. This supplies both
 the chain and key, so the legacy fields can be omitted.
 
@@ -382,7 +394,9 @@ TLS 1.3 and ALPN `h2` with **grpcurl** and **OpenSSL `s_client`**.
 
 TLS readers distinguish an authenticated `close_notify` from a bare TCP
 EOF, which signals truncation. A unary call waiting for trailers reports
-`UNAVAILABLE` on truncation. `Grpc.Tls.Rest.connectionFailures` retains
+`UNAVAILABLE` on truncation. `Client.callRaw` and `Client.serverStreaming`
+throw on transport failure during stream creation, send, half-close or finish.
+`Grpc.Tls.Rest.connectionFailures` retains
 the last 64 connection failures with the connection ID, stage and message,
 including responses the TLS writer could not finish before the drain deadline.
 Writer drain and socket shutdown are bounded. A blocked native write can
@@ -464,7 +478,9 @@ by `.bazelignore`.
 Use the same gRPC revision for all three modules, their dependency overrides
 and the Lean toolchain. For the TLS features in this checkout, follow the
 [service example](examples/grpc_service/MODULE.bazel) and adjust its three
-`local_path_override` paths relative to your root module.
+`local_path_override` paths relative to your root module. This checkout pins
+[`http2-lean` at `c8d79e6`](https://github.com/pb64-lean/http2-lean/tree/c8d79e622a55e3fdcb30cdd6bff5a264872befb5)
+and [`tls13-lean` at `a7077f0`](https://github.com/pb64-lean/tls13-lean/tree/a7077f0071de8abedc724d968f60d0c770a4b227).
 
 To use the published `v0.2.0` release, download its archive and compute its
 SHA-256 integrity value once.
@@ -511,7 +527,7 @@ archive_override(
 Bazel reads overrides only from the consumer's root module. Copy the
 `archive_override` blocks for `rules_lean`, `http2-lean` and `tls13-lean` from
 the [v0.2.0 module definition](https://github.com/pb64-lean/grpc-lean/blob/v0.2.0/MODULE.bazel)
-into that module. This release uses `tls13-lean` at `8cf6e56`. Register the
+into that module. Register the
 Lean 4.35.0 toolchain from `@rules_lean_grpc//nix:toolchain.nix` as shown in
 the [v0.2.0 service example](https://github.com/pb64-lean/grpc-lean/blob/v0.2.0/examples/grpc_service/MODULE.bazel).
 

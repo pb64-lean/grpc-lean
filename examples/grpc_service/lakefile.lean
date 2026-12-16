@@ -16,6 +16,10 @@ Populate generated sources first:
 package «grpc-service» where
   leanOptions := #[⟨`experimental.module, true⟩]
 
+-- Inherit the runtime, its protobuf libraries and the exact HTTP/2 and TLS pins.
+require «rules-lean-grpc» from "../.."
+
+@[default_target]
 lean_lib «Handwritten» where
   srcDir := "lean"
   roots := #[
@@ -23,6 +27,7 @@ lean_lib «Handwritten» where
     `UserService,
     `Analytics,
     `EmailAnalyticsService,
+    `EmailGroupTest,
     `ProofTransport,
     `Main
   ]
@@ -33,15 +38,3 @@ lean_lib «Generated» where
     `GrpcServiceExample.user_service,
     `GrpcServiceExample.analytics_service
   ]
-
-lean_lib «GrpcRuntime» where
-  srcDir := "../.."
-  roots := #[`Grpc]
-
-lean_lib «Protobuf» where
-  srcDir := "../../third_party/Lean-zh/protobuf"
-  roots := #[`Protobuf]
-
-lean_lib «Binary» where
-  srcDir := "../../third_party/Lean-zh/binary"
-  roots := #[`Binary]

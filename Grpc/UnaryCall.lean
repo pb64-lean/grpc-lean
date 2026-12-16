@@ -71,16 +71,9 @@ private theorem optionsFor_singleton_get?
   simp [optionsFor, _root_.Http2.Headers.get?, _root_.Http2.Headers.getAll,
     _root_.Http2.Header.of]
 
-/-- Obtain fresh per-call credential entries and build the call options. -/
-private def callOptions
-    (configuration : ManagedChannel.Config)
-    (timeout : String) :
-    IO Grpc.Client.CallOptions := do
-  pure (optionsFor (← configuration.credentials.fresh) timeout)
-
 inductive Error where
   | requestEncoding
-  /-- The local monotonic deadline won after the exact call was joined. -/
+  /-- The local deadline prevented admission, or the exact call was joined. -/
   | localDeadlineExceeded
   /-- Cancellation prevented admission, or the admitted exact owner was joined. -/
   | ownerCancelled
@@ -154,9 +147,9 @@ structure ArmedDeadline where
   disarm : Async Unit
 
 /--
-A deadline source prepared before the call is started.  Production begins its
-monotonic countdown when the exact call handle enters `Selectable.one`; tests
-may supply controlled selectors.
+A deadline source prepared before the call is started. Its argument uses
+the same clock as the permit and starter. Production uses an absolute
+`IO.monoMsNow` instant. Test drivers may supply controlled selectors.
 -/
 structure DeadlineDriver where
   arm : Nat → Async ArmedDeadline
@@ -176,19 +169,12 @@ private def asyncTaskSelector (task : AsyncTask α) : Selector α where
 private def deadlineMilliseconds (deadline : RpcDeadline) : Nat :=
   deadline.seconds * 1000
 
-/--
-Create a real monotonic timer.  `Selectable.one` starts it and invokes its
-unregister hook when the call wins, so completed calls retain neither a timer
-nor a separately blocked waiter task.
--/
+/-- Arm the timer against the same absolute instant used during admission.
+Only allocate the post-start timer when the exact call is ready to race. -/
 private def systemDeadlineDriver : DeadlineDriver where
-  arm := fun milliseconds => do
-    let sleeper ← Sleep.mk
-      (Std.Time.Millisecond.Offset.ofNat milliseconds)
-    pure {
-      selector := sleeper.selector
-      disarm := sleeper.stop
-    }
+  arm := fun deadlineMs => do
+    let selector ← Grpc.Client.deadlineSelector deadlineMs
+    pure { selector, disarm := selector.unregisterFn }
 
 private def grpcPrimitives : Primitives Grpc.Client.Call where
   send := Grpc.Client.Call.send
@@ -1178,7 +1164,7 @@ inductive Command (Handle : Type) where
   | .permit => Option Nat
   | .arm _ => ArmedDeadline
   | .disarm _ => Unit
-  | .start _ => Except Grpc.Status Handle
+  | .start _ => Except Grpc.Client.StartError Handle
   | .settle call request deadline => Owned.Completion call request deadline cancellation decode
 
 @[expose] def Outcome (cancellation : Option Cancellation)
@@ -1208,9 +1194,12 @@ private def startProgram (Handle : Type) (cancellation : Option Cancellation)
     (milliseconds : Nat) (deadline : ArmedDeadline) : ResultProgram Handle cancellation decode :=
   .call (.start milliseconds) fun
     | .error error => .call (.disarm deadline) fun _ => .done (.error error)
-    | .ok (.error status) => .call (.disarm deadline) fun
+    | .ok (.error failure) => .call (.disarm deadline) fun
         | .error error => .done (.error error)
-        | .ok () => .done (.ok (.error (.rpc status)))
+        | .ok () => .done (.ok (.error (match failure with
+            | .failed status => .rpc status
+            | .cancelled => .ownerCancelled
+            | .deadlineExceeded => .localDeadlineExceeded)))
     | .ok (.ok call) => .call (.settle call request deadline) fun
         | .error error => .done (.error error)
         | .ok completion => .done (.ok completion.val)
@@ -1340,7 +1329,7 @@ theorem admitted_return_has_exact_completion
 
 private def invoke (deadlineDriver : DeadlineDriver) (cancellation : Option Cancellation)
     (decode : ByteArray → Except δ Response) (permit : Async (Option Nat))
-    (start : Nat → Async (Except Grpc.Status Handle)) (primitives : Primitives Handle)
+    (start : Nat → Async (Except Grpc.Client.StartError Handle)) (primitives : Primitives Handle)
     (command : Command Handle) : Async (Outcome cancellation decode command) := do
   try
     match command with
@@ -1357,9 +1346,9 @@ end Lifecycle
 
 /-- Execute the certified invocation program with the production asynchronous
 operations. The evidence is erased; public results and exceptions are retained. -/
-def unaryWithCancellationAndPermit
+private def runUnary
     (deadlineDriver : DeadlineDriver) (cancellation : Option Cancellation)
-    (permit : Async (Option Nat)) (start : Nat → Async (Except Grpc.Status Handle))
+    (permit : Async (Option Nat)) (start : Nat → Async (Except Grpc.Client.StartError Handle))
     (primitives : Primitives Handle) (encode : Request → Except ε ByteArray)
     (decode : ByteArray → Except δ Response) (request : Request) :
     Async (Except Error Response) := do
@@ -1368,6 +1357,18 @@ def unaryWithCancellationAndPermit
   match completion.val with
   | .ok result => pure result
   | .error error => throw error
+
+/-- Transport-injected lifecycle. The permit and starter use relative
+milliseconds. A transport status retains RPC provenance. -/
+def unaryWithCancellationAndPermit
+    (deadlineDriver : DeadlineDriver) (cancellation : Option Cancellation)
+    (permit : Async (Option Nat)) (start : Nat → Async (Except Grpc.Status Handle))
+    (primitives : Primitives Handle) (encode : Request → Except ε ByteArray)
+    (decode : ByteArray → Except δ Response) (request : Request) :
+    Async (Except Error Response) :=
+  runUnary deadlineDriver cancellation permit
+    (fun milliseconds => do pure ((← start milliseconds).mapError .failed))
+    primitives encode decode request
 
 /--
 Transport-injected unary lifecycle used by deterministic tests.  Its permit
@@ -1405,26 +1406,6 @@ def unaryWith
   unaryWithCancellation deadline deadlineDriver none
     start primitives encode decode request
 
-/--
-Run one generated unary method with fresh per-call credential metadata and a
-locally enforced relative deadline.
--/
-def unaryCancellable
-    (connection : Grpc.Client.Connection)
-    (configuration : ManagedChannel.Config)
-    (cancellation : Option Cancellation)
-    (method : Grpc.MethodName)
-    (encode : Request → Except ε ByteArray)
-    (decode : ByteArray → Except δ Response)
-    (request : Request) :
-    Async (Except Error Response) :=
-  unaryWithCancellation configuration.deadline systemDeadlineDriver cancellation
-    (do
-      let options ←
-        callOptions configuration configuration.deadline.grpcTimeoutValue
-      Grpc.Client.start connection method.path options)
-    grpcPrimitives encode decode request
-
 private def grpcTimeoutValueForMilliseconds (milliseconds : Nat) : String :=
   if milliseconds % 1000 == 0 then
     toString (milliseconds / 1000) ++ "S"
@@ -1435,12 +1416,46 @@ private def grpcTimeoutValueForMilliseconds (milliseconds : Nat) : String :=
     -- seconds keeps peer enforcement inside, never beyond, the local budget.
     toString (milliseconds / 1000) ++ "S"
 
-/--
-Run one generated unary method after an absolute outer owner atomically admits
-its transport start.  The permit's remaining milliseconds drive both the
-exact-call timer and the `grpc-timeout` header, so setup never restarts a full
-relative peer budget.
--/
+/-- One absolute monotonic instant covers credential acquisition, waiting
+for an HTTP/2 stream, and the admitted call. Encode the peer timeout from
+the budget still available when the stream actually opens. -/
+private def runGrpc
+    (connection : Grpc.Client.Connection)
+    (configuration : ManagedChannel.Config)
+    (cancellation : Option Cancellation)
+    (ownerCancellation : Option Cancellation)
+    (permit : Async (Option Nat))
+    (method : Grpc.MethodName)
+    (encode : Request → Except ε ByteArray)
+    (decode : ByteArray → Except δ Response)
+    (request : Request) :
+    Async (Except Error Response) :=
+  runUnary systemDeadlineDriver cancellation permit
+    (fun deadlineMs => do
+      let entries ← configuration.credentials.fresh
+      Grpc.Client.startBefore connection method.path deadlineMs cancellation
+        (fun remaining => optionsFor entries (grpcTimeoutValueForMilliseconds remaining))
+        ownerCancellation)
+    grpcPrimitives encode decode request
+
+/-- Run one generated unary method with fresh per-call credential metadata and
+a locally enforced relative deadline. -/
+def unaryCancellable
+    (connection : Grpc.Client.Connection)
+    (configuration : ManagedChannel.Config)
+    (cancellation : Option Cancellation)
+    (method : Grpc.MethodName)
+    (encode : Request → Except ε ByteArray)
+    (decode : ByteArray → Except δ Response)
+    (request : Request) :
+    Async (Except Error Response) :=
+  runGrpc connection configuration cancellation none
+    (do pure (some ((← IO.monoMsNow) + deadlineMilliseconds configuration.deadline)))
+    method encode decode request
+
+/-- The managed channel passes the original instant and owner token as well
+as its monitor signal. Admission checks them directly, even if the monitor
+has not yet delivered a cancellation. -/
 def unaryCancellableWithPermit
     (connection : Grpc.Client.Connection)
     (configuration : ManagedChannel.Config)
@@ -1449,15 +1464,17 @@ def unaryCancellableWithPermit
     (method : Grpc.MethodName)
     (encode : Request → Except ε ByteArray)
     (decode : ByteArray → Except δ Response)
-    (request : Request) :
+    (request : Request)
+    (absoluteDeadlineMs : Option Nat := none)
+    (ownerCancellation : Option Cancellation := none) :
     Async (Except Error Response) :=
-  unaryWithCancellationAndPermit systemDeadlineDriver (some cancellation)
-    permit
-    (fun remainingMilliseconds => do
-      let options ← callOptions configuration
-        (grpcTimeoutValueForMilliseconds remainingMilliseconds)
-      Grpc.Client.start connection method.path options)
-    grpcPrimitives encode decode request
+  runGrpc connection configuration (some cancellation) ownerCancellation
+    (do
+      let some remaining ← permit | return none
+      if remaining == 0 then return none
+      let deadline := (← IO.monoMsNow) + remaining
+      pure (some (min deadline (absoluteDeadlineMs.getD deadline))))
+    method encode decode request
 
 def unary
     (connection : Grpc.Client.Connection)

@@ -21,11 +21,15 @@ def validateIdentity (chain : Array ByteArray) (seed : ByteArray)
       unless !chain.isEmpty && chain.all (!·.isEmpty) && seed.size == 32 do
         throw (IO.userError
           "TLS server requires an identity or a nonempty certificate chain and a 32-byte Ed25519 seed")
+      let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt
+      if let .error reason := Identity.create chain seed .serverAuth now then
+        throw (IO.userError s!"invalid TLS server identity: {reason}")
 
 /-- Build one handshake for either listener. The TLS engine requests a missing
 key share with HelloRetryRequest, including when it prefers the hybrid group. -/
 def fresh (alpn : String) (chain : Array ByteArray) (seed : ByteArray)
-    (identity? : Option Identity) (clientAuth? : Option Server.ClientAuthPolicy) :
+    (identity? : Option Identity) (clientAuth? : Option Server.ClientAuthPolicy)
+    (requireAlpn : Bool := false) :
     IO Server.Config := do
   let (certificateChain, signingKey) := match identity? with
     | some identity => (identity.certificateChain, identity.signingKey)
@@ -41,6 +45,7 @@ def fresh (alpn : String) (chain : Array ByteArray) (seed : ByteArray)
     signingKey
     signingEntropy := ← Http2.Tls.signingEntropy signingKey
     alpnProtocols := [alpn]
+    requireAlpn
     clientAuth := ← clientAuth?.mapM fun policy => do
       pure { policy with now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt }
     cipherSuites := CipherSuite.all

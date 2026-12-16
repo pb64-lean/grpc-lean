@@ -64,8 +64,6 @@ structure ConnectionFailure where
   message : String
   deriving Inhabited, Repr
 
-private def crlf : ByteArray := "\r\n".toUTF8
-
 private def findSubarray (haystack needle : ByteArray) (start : Nat) : Option Nat :=
   if needle.size == 0 || haystack.size < needle.size then none
   else Id.run do
@@ -79,33 +77,75 @@ private def findSubarray (haystack needle : ByteArray) (start : Nat) : Option Na
         return some i
     return none
 
-private def headerValue? (headers : Array (String × String)) (name : String) : Option String :=
-  (headers.find? (fun (k, _) => k.toLower == name.toLower)).map (·.2)
+/-- Maximum accepted Content-Length for a REST request (4 MiB). -/
+def maxRequestBodyBytes : Nat := 4 * 1024 * 1024
+
+private inductive HeadError where
+  | badRequest (message : String)
+  | payloadTooLarge
+  | unsupportedTransferEncoding
+
+/-- RFC 9112 §5.1 allows optional SP/HTAB around the value. Whitespace
+before the colon, folded lines and bare line breaks are invalid. -/
+private def parseHeader (line : String) : Except HeadError (String × String) := do
+  let key := (line.takeWhile (· != ':')).copy
+  let tokenChar := fun (c : Char) => c.isAlphanum || "!#$%&'*+-.^_`|~".contains c
+  if key.isEmpty || key == line || !key.all tokenChar then
+    throw (.badRequest "malformed request header")
+  let value := line.drop (key.length + 1)
+  unless value.all (fun c => c == '\t' || (c >= ' ' && c.toNat != 127)) do
+    throw (.badRequest "invalid request header value")
+  return (key, value.trimAscii.copy)
+
+/-- RFC 9112 §6.3. Repeated or combined lengths must agree on one decimal
+octet count. This endpoint supports only fixed-length request bodies. -/
+private def requestLength (headers : Array (String × String)) : Except HeadError Nat := do
+  let mut length? : Option Nat := none
+  let mut transferEncoding? : Option String := none
+  for (key, value) in headers do
+    match key.toLower with
+    | "content-length" =>
+      for item in value.splitOn "," do
+        let digits := item.trimAscii
+        if digits.isEmpty then throw (.badRequest "invalid Content-Length")
+        -- Bound the accumulator even for arbitrarily long decimal fields.
+        let mut n := 0
+        for digit in digits do
+          unless digit.isDigit do throw (.badRequest "invalid Content-Length")
+          n := n * 10 + (digit.toNat - '0'.toNat)
+          if n > maxRequestBodyBytes then throw .payloadTooLarge
+        if length?.any (· != n) then throw (.badRequest "conflicting Content-Length values")
+        length? := some n
+    | "transfer-encoding" => transferEncoding? := some value
+    | _ => pure ()
+  if let some coding := transferEncoding? then
+    if length?.isSome then throw (.badRequest "Transfer-Encoding with Content-Length")
+    unless (coding.splitOn ",").getLast?.any (·.trimAscii.copy.toLower == "chunked") do
+      throw (.badRequest "Transfer-Encoding without final chunked coding")
+    throw .unsupportedTransferEncoding
+  return length?.getD 0
 
 /-- Parse the request head (request line + headers) from `bytes`, returning the
 request (with empty body), the declared content length, and the byte offset just
 past the blank line. `none` if the head is not yet complete. -/
-private def parseHead (bytes : ByteArray) : Except String (Option (Request × Nat × Nat)) := do
+private def parseHead (bytes : ByteArray) : Except HeadError (Option (Request × Nat × Nat)) := do
   let doubleCrlf := "\r\n\r\n".toUTF8
   match findSubarray bytes doubleCrlf 0 with
   | none => pure none
   | some headEnd =>
       let headBytes := bytes.extract 0 headEnd
       let some headText := String.fromUTF8? headBytes
-        | throw "request head is not valid UTF-8"
+        | throw (.badRequest "request head is not valid UTF-8")
       let lines := headText.splitOn "\r\n"
       let some requestLine := lines[0]?
-        | throw "empty request"
+        | throw (.badRequest "empty request")
+      if requestLine.contains '\r' || requestLine.contains '\n' then
+        throw (.badRequest "malformed request line")
       let parts := requestLine.splitOn " "
-      let some method := parts[0]? | throw "malformed request line"
-      let some path := parts[1]? | throw "malformed request line"
-      let mut headers : Array (String × String) := #[]
-      for line in lines.drop 1 do
-        if !line.isEmpty then
-          match line.splitOn ": " with
-          | key :: rest => headers := headers.push (key, ": ".intercalate rest)
-          | [] => pure ()
-      let contentLength := (headerValue? headers "content-length").bind (·.toNat?) |>.getD 0
+      let some method := parts[0]? | throw (.badRequest "malformed request line")
+      let some path := parts[1]? | throw (.badRequest "malformed request line")
+      let headers := (← (lines.drop 1).mapM parseHeader).toArray
+      let contentLength ← requestLength headers
       pure (some ({ method, path, headers }, contentLength, headEnd + doubleCrlf.size))
 
 private def encodeResponse (response : Response) : ByteArray :=
@@ -124,11 +164,22 @@ private partial def serveOneRequest (session : _root_.Http2.Tls.ServerSession) (
     (reportFailure : ConnectionFailureStage → String → IO Unit)
     (buffered : ByteArray) : Async (Option (AsyncTask Unit)) := do
   match parseHead buffered with
-  | .error message =>
+  | .error error =>
+      let (message, response) : String × Response := match error with
+        | .badRequest message =>
+          (message, { status := 400, reason := "Bad Request", json := "{\"error\":\"bad request\"}" })
+        | .payloadTooLarge =>
+          (s!"Content-Length exceeds {maxRequestBodyBytes} bytes", {
+            status := 413, reason := "Payload Too Large", json := "{\"error\":\"payload too large\"}" })
+        | .unsupportedTransferEncoding =>
+          ("unsupported Transfer-Encoding", {
+            status := 501, reason := "Not Implemented",
+            json := "{\"error\":\"unsupported transfer encoding\"}" })
       reportFailure .request message
-      return none
+      return some (← Async.toIO (session.sendAcknowledged (encodeResponse response)))
   | .ok none =>
-      -- Head incomplete; read more.
+      -- recvApp watches the TLS writer as well as socket input and shutdown,
+      -- including while waiting for more data after a reciprocal KeyUpdate.
       match ← session.recvApp readSize (stopToken := some shutdownToken) with
       | none =>
           unless ← shutdownToken.isCancelled do
@@ -154,6 +205,9 @@ private partial def serveOneRequest (session : _root_.Http2.Tls.ServerSession) (
       -- A handler already running at shutdown may complete its one response.
       if ← shutdownToken.isCancelled then return none
       let request := { request with body := body.extract 0 contentLength }
+      -- Also cover a complete request coalesced with the handshake, which
+      -- bypasses recvApp, and a writer failure racing the last body read.
+      if let some err ← session.writerFailure? then throw err
       let response ← try handler request
         catch err =>
           reportFailure .handler (toString err)
@@ -278,7 +332,9 @@ private def serveRestConnection (connectionId : Nat) (handler : Handler) (config
       let responseAck? ← try
           serveOneRequest session handler config.readSize shutdownToken reportFailure handshakeLeftover
         catch err =>
-          unless ← shutdownToken.isCancelled do
+          -- Retirement reports a failed control write as a record-writer
+          -- failure, even when it woke the reader before a request arrived.
+          unless (← shutdownToken.isCancelled) || (← session.writerFailure?).isSome do
             reportFailure .request (toString err)
           pure none
       retireSession session responseAck? reportFailure

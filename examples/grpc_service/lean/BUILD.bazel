@@ -1,4 +1,4 @@
-load("@rules_lean//lean:defs.bzl", "lean_binary", "lean_library")
+load("@rules_lean//lean:defs.bzl", "lean_binary", "lean_library", "lean_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -43,6 +43,17 @@ lean_library(
         "//proto:analytics_service_lean_proto",
         "//proto:user_service_lean_proto",
         "@rules_lean_grpc//:grpc_lean",
+    ],
+)
+
+lean_test(
+    name = "email_group_test",
+    srcs = ["EmailGroupTest.lean"],
+    strip_module_prefix = "lean",
+    deps = [
+        ":proof_transport",
+        ":user_handlers",
+        "//proto:user_service_lean_proto",
     ],
 )
 
