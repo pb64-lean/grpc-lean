@@ -145,16 +145,16 @@ public section
 @[always_inline]
 instance : Decode UInt8 where
   get d :=
-    if h : d.offset < d.data.size then
-      DecodeResult.success (d.data.get d.offset) {d with offset := d.offset + 1}
+    if h : d.offset < d.stop then
+      DecodeResult.success (d.getByte d.offset) {d with offset := d.offset + 1}
     else
       DecodeResult.mkEOI d
 
 @[always_inline]
 instance : Decode Int8 where
   get d :=
-    if h : d.offset < d.data.size then
-      DecodeResult.success (d.data.get d.offset).toInt8 {d with offset := d.offset + 1}
+    if h : d.offset < d.stop then
+      DecodeResult.success (d.getByte d.offset).toInt8 {d with offset := d.offset + 1}
     else
       DecodeResult.mkEOI d
 
@@ -191,14 +191,13 @@ private meta def generate_prim (le : Bool) (unsigned : Bool) (type : Lean.TSynta
     let newSize := Lean.TSyntax.mk <| size.raw.setArg 0 (size.raw[0].setAtomVal s!"{len - 1}")
     let d ← Lean.mkIdent <$> Lean.Macro.addMacroScope `d
     let d_offset ← `($(Lean.mkIdent `Decoder.offset) $d:ident)
-    let d_data ← `($(Lean.mkIdent `Decoder.data) $d:ident)
-    let d_data_size ← `($(Lean.mkIdent `ByteArray.size) ($(Lean.mkIdent `Decoder.data) $d:ident))
+    let d_stop ← `($(Lean.mkIdent `Decoder.stop) $d:ident)
     -- Assemble unsigned bytes at the destination width to avoid sign-extending
     -- individual bytes into positions belonging to more significant bytes.
     let uintType := if unsigned then type.getId.getString! else s!"U{type.getId.getString!}"
     let ns := List.range len
     let ts ← ns.mapM fun x => do
-      let y ← `($(Lean.mkIdent `ByteArray.get) $d_data ($d_offset + $(Lean.Syntax.mkNatLit x):num))
+      let y ← `($(Lean.mkIdent `Decoder.getByte) $d:ident ($d_offset + $(Lean.Syntax.mkNatLit x):num))
       let y ← `($(Lean.mkIdent (Lean.Name.mkStr2 "UInt8" s!"to{uintType}")) $y)
       let shift := if le then x * 8 else (len - 1 - x) * 8
       `($y <<< $(Lean.Syntax.mkNatLit shift):num)
@@ -217,7 +216,7 @@ private meta def generate_prim (le : Bool) (unsigned : Bool) (type : Lean.TSynta
       @[always_inline]
       scoped instance : Decode $type where
         get $d:ident :=
-          if h : $d_offset + $newSize:num < $d_data_size then
+          if h : $d_offset + $newSize:num < $d_stop then
             let val := $combined
             DecodeResult.success val {$d with offset := $d_offset + $(Lean.Syntax.mkNatLit len):num}
           else

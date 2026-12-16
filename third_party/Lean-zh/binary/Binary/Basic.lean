@@ -1,5 +1,7 @@
 module
 
+public import Std.Data.ByteSlice
+
 public section
 
 namespace Binary
@@ -7,7 +9,17 @@ namespace Binary
 structure Decoder where
   data : ByteArray
   offset : Nat
+  /-- Exclusive end of a bounded input. Unbounded input can grow with `feed`. -/
+  limit? : Option Nat := none
 deriving Inhabited
+
+@[always_inline]
+def Decoder.stop (d : Decoder) : Nat :=
+  min (d.limit?.getD d.data.size) d.data.size
+
+@[always_inline]
+def Decoder.getByte (d : Decoder) (index : Nat) (h : index < d.stop := by get_elem_tactic) : UInt8 :=
+  d.data[index]'(Nat.lt_of_lt_of_le h (Nat.min_le_right ..))
 
 private def Decoder.append (bytes : ByteArray) : Decoder → Decoder := fun d => {d with data := d.data.append bytes}
 
@@ -53,7 +65,7 @@ def Get (α : Type) : Type := Decoder → (DecodeResult α)
 
 /-- The bytes in the current inner buffer, **not** considering pending input. -/
 @[always_inline]
-def remaining : Get Nat := fun d => DecodeResult.success (d.data.size - d.offset) d
+def remaining : Get Nat := fun d => DecodeResult.success (d.stop - d.offset) d
 
 @[always_inline]
 def DecodeResult.feed {α} (bytes : ByteArray) : DecodeResult α → DecodeResult α
@@ -133,6 +145,11 @@ instance : MonadFinally Get where
 @[always_inline]
 def Get.run (x : Get α) (bytes : ByteArray) : (DecodeResult α) := x {data := bytes, offset := 0}
 
+/-- Run against a bounded region of the original input, with absolute offsets. -/
+@[always_inline]
+def Get.runSlice (x : Get α) (bytes : ByteSlice) : DecodeResult α :=
+  x { data := bytes.byteArray, offset := bytes.start, limit? := some bytes.stop }
+
 @[always_inline]
 protected def DecodeResult.mkEOI : Decoder → DecodeResult α := .error .eoi
 
@@ -142,12 +159,14 @@ def throwEOI : Get α := DecodeResult.mkEOI
 /-- Drop the parsed data from inner buffer. This can be used to save memory. -/
 @[always_inline]
 def shrink : Get Unit := fun d =>
-  DecodeResult.success () { data := d.data.extract d.offset d.data.size, offset := 0 }
+  DecodeResult.success () {
+    data := d.data.extract d.offset d.stop, offset := 0
+    limit? := d.limit?.map (· - d.offset) }
 
 @[always_inline]
 def peek? : Get (Option UInt8) := fun d =>
-  if h : d.offset < d.data.size then
-    DecodeResult.success (some d.data[d.offset]) d
+  if h : d.offset < d.stop then
+    DecodeResult.success (some (d.getByte d.offset)) d
   else
     DecodeResult.success none d
 
@@ -181,12 +200,22 @@ def put_bytes (bytes : ByteArray) : Put := do
   modify fun s => s.append bytes
 
 @[always_inline]
+def put_slice (bytes : ByteSlice) : Put := do
+  modify fun s => bytes.byteArray.copySlice bytes.start s s.size bytes.size false
+
+/-- Consume exactly `len` bytes without copying. Check the enclosing limit
+before slicing because `ByteArray.toByteSlice` clamps out-of-range indices. -/
+@[always_inline]
+def get_slice (len : Nat) : Get ByteSlice := fun d =>
+  let stop := d.offset + len
+  if stop > d.stop then DecodeResult.mkEOI d
+  else DecodeResult.success (d.data.toByteSlice d.offset stop) { d with offset := stop }
+
+@[always_inline]
 protected def Decoder.get_bytes (d : Decoder) (len : Nat) : Option (ByteArray × Decoder) :=
-  let start := d.offset
-  let end' := start + len
-  if end' > d.data.size then none
-  else
-    some (d.data.extract start end', { d with offset := end' })
+  match get_slice len d with
+  | .success bytes k => some (bytes.toByteArray, k)
+  | _ => none
 
 @[always_inline]
 def get_bytes (len : Nat) : Get ByteArray := fun d =>
@@ -206,10 +235,12 @@ partial def pending (x : Get α) : Get α := do
   try x
   catch err =>
     match err with
-    | .eoi => fun d => .pending fun bytes? =>
-      match bytes? with
-      | none => DecodeResult.mkEOI d
-      | some bytes => pending x (d.append bytes)
+    | .eoi => fun d =>
+      if d.limit?.any (· ≤ d.data.size) then DecodeResult.mkEOI d
+      else .pending fun bytes? =>
+        match bytes? with
+        | none => DecodeResult.mkEOI d
+        | some bytes => pending x (d.append bytes)
     | e => throw e
 
 namespace Primitive

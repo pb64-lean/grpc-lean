@@ -64,10 +64,10 @@ structure ConnectionFailure where
   message : String
   deriving Inhabited, Repr
 
-private def findSubarray (haystack needle : ByteArray) (start : Nat) : Option Nat :=
-  if needle.size == 0 || haystack.size < needle.size then none
+private def findSubarray (haystack needle : ByteArray) (start limit : Nat) : Option Nat :=
+  if needle.size == 0 || min haystack.size limit < needle.size then none
   else Id.run do
-    for i in [start:haystack.size - needle.size + 1] do
+    for i in [start:min haystack.size limit - needle.size + 1] do
       let mut hit := true
       for j in [0:needle.size] do
         if haystack.get! (i + j) != needle.get! j then
@@ -77,11 +77,15 @@ private def findSubarray (haystack needle : ByteArray) (start : Nat) : Option Na
         return some i
     return none
 
+/-- Maximum request line and headers, including the terminating CRLF pair. -/
+def maxRequestHeadBytes : Nat := 16 * 1024
+
 /-- Maximum accepted Content-Length for a REST request (4 MiB). -/
 def maxRequestBodyBytes : Nat := 4 * 1024 * 1024
 
 private inductive HeadError where
   | badRequest (message : String)
+  | headTooLarge
   | payloadTooLarge
   | unsupportedTransferEncoding
 
@@ -128,10 +132,12 @@ private def requestLength (headers : Array (String × String)) : Except HeadErro
 /-- Parse the request head (request line + headers) from `bytes`, returning the
 request (with empty body), the declared content length, and the byte offset just
 past the blank line. `none` if the head is not yet complete. -/
-private def parseHead (bytes : ByteArray) : Except HeadError (Option (Request × Nat × Nat)) := do
+private def parseHead (bytes : ByteArray) (start : Nat := 0) : Except HeadError (Option (Request × Nat × Nat)) := do
   let doubleCrlf := "\r\n\r\n".toUTF8
-  match findSubarray bytes doubleCrlf 0 with
-  | none => pure none
+  match findSubarray bytes doubleCrlf start maxRequestHeadBytes with
+  | none =>
+      if bytes.size >= maxRequestHeadBytes then throw .headTooLarge
+      pure none
   | some headEnd =>
       let headBytes := bytes.extract 0 headEnd
       let some headText := String.fromUTF8? headBytes
@@ -141,9 +147,10 @@ private def parseHead (bytes : ByteArray) : Except HeadError (Option (Request ×
         | throw (.badRequest "empty request")
       if requestLine.contains '\r' || requestLine.contains '\n' then
         throw (.badRequest "malformed request line")
-      let parts := requestLine.splitOn " "
-      let some method := parts[0]? | throw (.badRequest "malformed request line")
-      let some path := parts[1]? | throw (.badRequest "malformed request line")
+      let [method, path, version] := requestLine.splitOn " "
+        | throw (.badRequest "malformed request line")
+      if method.isEmpty || path.isEmpty || (version != "HTTP/1.1" && version != "HTTP/1.0") then
+        throw (.badRequest "malformed request line")
       let headers := (← (lines.drop 1).mapM parseHeader).toArray
       let contentLength ← requestLength headers
       pure (some ({ method, path, headers }, contentLength, headEnd + doubleCrlf.size))
@@ -162,12 +169,16 @@ private partial def serveOneRequest (session : _root_.Http2.Tls.ServerSession) (
     (readSize : UInt64)
     (shutdownToken : Std.CancellationToken)
     (reportFailure : ConnectionFailureStage → String → IO Unit)
-    (buffered : ByteArray) : Async (Option (AsyncTask Unit)) := do
-  match parseHead buffered with
+    (buffered : ByteArray) (scanFrom : Nat := 0) : Async (Option (AsyncTask Unit)) := do
+  match parseHead buffered scanFrom with
   | .error error =>
       let (message, response) : String × Response := match error with
         | .badRequest message =>
           (message, { status := 400, reason := "Bad Request", json := "{\"error\":\"bad request\"}" })
+        | .headTooLarge =>
+          (s!"request head exceeds {maxRequestHeadBytes} bytes", {
+            status := 431, reason := "Request Header Fields Too Large",
+            json := "{\"error\":\"request head too large\"}" })
         | .payloadTooLarge =>
           (s!"Content-Length exceeds {maxRequestBodyBytes} bytes", {
             status := 413, reason := "Payload Too Large", json := "{\"error\":\"payload too large\"}" })
@@ -186,7 +197,10 @@ private partial def serveOneRequest (session : _root_.Http2.Tls.ServerSession) (
             reportFailure .request "peer closed before completing the request head"
           return none
       | some more =>
-          serveOneRequest session handler readSize shutdownToken reportFailure (buffered.append more)
+          -- Only the last three bytes can start a split CRLF CRLF.
+          let next := buffered.size - 3
+          serveOneRequest session handler readSize shutdownToken reportFailure
+            (buffered.append more) next
   | .ok (some (request, contentLength, bodyStart)) =>
       let mut body := buffered.extract bodyStart buffered.size
       -- Read until the declared body is complete.
@@ -244,6 +258,7 @@ structure Server where
   shutdownToken : Std.CancellationToken
   private acceptTask : AsyncTask Unit
   private connectionTasks : Std.Mutex (Array ConnectionTask)
+  private retirement : Std.Mutex Unit
   private failureLog : Std.Mutex (Array ConnectionFailure)
 
 /-- Keep observability bounded for a long-lived endpoint under hostile traffic. -/
@@ -412,6 +427,7 @@ def serve (handler : Handler) (config : Config)
   let localAddress ← socket.getSockName
   let token ← Std.CancellationToken.new
   let connectionTasks ← Std.Mutex.new (#[] : Array ConnectionTask)
+  let retirement ← Std.Mutex.new ()
   let failureLog ← Std.Mutex.new (#[] : Array ConnectionFailure)
   let nextConnectionId ← IO.mkRef 0
   let acceptTask ← Async.toIO
@@ -422,6 +438,7 @@ def serve (handler : Handler) (config : Config)
     shutdownToken := token,
     acceptTask := acceptTask,
     connectionTasks := connectionTasks,
+    retirement := retirement,
     failureLog := failureLog
   }
 
@@ -517,12 +534,15 @@ private def forceRetireOwners (server : Server) : IO (Option IO.Error) := do
   -- any exceptionally late publication remains in the registry rather than
   -- being silently orphaned.
   let acceptFenceClosed ← IO.hasFinished server.acceptTask
-  let owners ← takeConnectionTasks server
+  -- Leave all owners visible to concurrent observers until after joining.
+  let owners ← server.connectionTasks.atomically get
+  let mut joined : Std.HashSet Nat := {}
   let mut cancelledOwners : Array ConnectionTask := #[]
   let mut retireTasks : Array (AsyncTask Unit) := #[]
   for owner in owners do
     if ← IO.hasFinished owner.task then
       discard <| joinConnectionOwner server owner
+      joined := joined.insert owner.id
     else
       IO.cancel owner.task
       cancelledOwners := cancelledOwners.push owner
@@ -532,22 +552,16 @@ private def forceRetireOwners (server : Server) : IO (Option IO.Error) := do
   discard <| waitCancelledOwners server.acceptTask cancelledOwners
   for task in retireTasks do
     discard <| IO.wait task
-  let mut everyOwnerJoined := true
-  let mut unfinishedOwners : Array ConnectionTask := #[]
   for owner in cancelledOwners do
     -- An error caused by the deliberate force-path cancellation is not a
     -- connection failure. Genuine errors from owners already complete before
     -- cancellation were recorded in the loop above.
-    unless ← joinConnectionOwner server owner (recordTaskError := false) do
-      everyOwnerJoined := false
-      unfinishedOwners := unfinishedOwners.push owner
-  unless unfinishedOwners.isEmpty do
-    -- Never turn an uncooperative user handler into an untracked task. Preserve
-    -- exact ownership for a later `wait`/diagnostic even though this wait reports
-    -- that its bounded cancellation contract could not be met.
-    server.connectionTasks.atomically do
-      modify fun retained => retained ++ unfinishedOwners
-  if !acceptFenceClosed || !everyOwnerJoined then
+    if ← joinConnectionOwner server owner (recordTaskError := false) then
+      joined := joined.insert owner.id
+  -- Preserve both unfinished owners and any late accept-loop publication.
+  server.connectionTasks.atomically do
+    modify fun retained => retained.filter fun owner => !joined.contains owner.id
+  if !acceptFenceClosed || joined.size != owners.size then
     pure (some (IO.userError
       "REST shutdown could not join every cancelled task within the retirement bound"))
   else
@@ -564,10 +578,14 @@ cancellation past the forced-join bound, `wait` throws and retains that exact
 owner so a later `wait` can still observe it rather than orphaning the task. -/
 def wait (server : Server) (drainTimeoutMs : Option Nat := some 30000) : IO Unit := do
   shutdown server
-  let error? ← if ← waitOwnedTasks server drainTimeoutMs then
-    joinFinishedOwners server
-  else
-    forceRetireOwners server
+  -- A graceful waiter never prevents a second caller from forcing shutdown.
+  -- Serialize only retirement, then recheck after any concurrent retiree.
+  discard <| waitOwnedTasks server drainTimeoutMs
+  let error? ← server.retirement.atomically do
+    if ← ownedTasksFinished server then
+      joinFinishedOwners server
+    else
+      forceRetireOwners server
   match error? with
   | none => pure ()
   | some err => throw err

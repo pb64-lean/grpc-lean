@@ -10,6 +10,7 @@
 #include <lean/lean.h>
 #include <pqxx/pqxx>
 
+#include <cerrno>
 #include <cstdint>
 #include <exception>
 #include <iostream>
@@ -104,10 +105,39 @@ lean_object* error_string(const std::exception& e, const char* operation) {
     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(e.what())));
 }
 
-std::string lean_string_to_std(lean_object* value) {
+std::string lean_string_to_std(b_lean_obj_arg value) {
     const char* data = lean_string_cstr(value);
     const std::size_t size = lean_string_size(value);
     return std::string(data, size == 0 ? 0 : size - 1);
+}
+
+// libpqxx truncates text at NUL, even in parameterized queries.
+lean_object* validate_user_text(const std::string& username, const std::string& email) {
+    if (username.find('\0') != std::string::npos || email.find('\0') != std::string::npos) {
+        return lean_io_result_mk_error(lean_mk_io_error_invalid_argument(
+            EINVAL, lean_mk_string("Username and email must not contain NUL bytes")));
+    }
+    return nullptr;
+}
+
+lean_object* user_write_error(const std::string& message) {
+    std::vector<std::string> tokens;
+    add_bool(tokens, false);
+    add_empty_user(tokens);
+    add_string(tokens, message);
+    return ok_string(join_tokens(tokens));
+}
+
+// The analytics fixtures intentionally share emails. Both write paths lock
+// the target email until commit. READ COMMITTED gives the subsequent conflict
+// check a fresh snapshot after any wait. Call before the first query.
+bool lock_email_if_fits(pqxx::work& txn, const std::string& email) {
+    txn.exec0("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    // VARCHAR(255) drops excess trailing spaces on assignment. Only take
+    // the lock if the entire text fits, counting characters as PostgreSQL does.
+    return !txn.exec_params(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0)) "
+        "WHERE char_length($1::text) <= 255", email).empty();
 }
 
 }  // namespace
@@ -174,34 +204,33 @@ lean_object* user_repository_get_user_with_email_matches(std::uint64_t user_id) 
     }
 }
 
-lean_object* user_repository_create_user(lean_object* username, lean_object* email) {
+lean_object* user_repository_create_user(b_lean_obj_arg username, b_lean_obj_arg email) {
     ensure_lean_thread();
     try {
         const std::string username_str = lean_string_to_std(username);
         const std::string email_str = lean_string_to_std(email);
+        if (auto* error = validate_user_text(username_str, email_str)) {
+            return error;
+        }
 
         pqxx::connection conn(CONNECTION_STRING);
         pqxx::work txn(conn);
+        if (!lock_email_if_fits(txn, email_str)) {
+            return user_write_error("Email exceeds 255 characters");
+        }
 
-        std::vector<std::string> tokens;
         pqxx::result check = txn.exec_params(
             "SELECT 1 FROM users WHERE username = $1",
             username_str);
         if (!check.empty()) {
-            add_bool(tokens, false);
-            add_empty_user(tokens);
-            add_string(tokens, "Username already exists");
-            return ok_string(join_tokens(tokens));
+            return user_write_error("Username already exists");
         }
 
         check = txn.exec_params(
             "SELECT 1 FROM users WHERE email = $1",
             email_str);
         if (!check.empty()) {
-            add_bool(tokens, false);
-            add_empty_user(tokens);
-            add_string(tokens, "Email already exists");
-            return ok_string(join_tokens(tokens));
+            return user_write_error("Email already exists");
         }
 
         pqxx::result inserted = txn.exec_params(
@@ -210,6 +239,7 @@ lean_object* user_repository_create_user(lean_object* username, lean_object* ema
             username_str, email_str);
         txn.commit();
 
+        std::vector<std::string> tokens;
         add_bool(tokens, true);
         add_user(tokens, inserted[0]);
         add_string(tokens, "");
@@ -221,54 +251,45 @@ lean_object* user_repository_create_user(lean_object* username, lean_object* ema
 
 lean_object* user_repository_update_user(
     std::uint64_t user_id,
-    std::uint8_t has_username, lean_object* username,
-    std::uint8_t has_email, lean_object* email,
+    std::uint8_t has_username, b_lean_obj_arg username,
+    std::uint8_t has_email, b_lean_obj_arg email,
     std::uint8_t has_status, std::uint32_t status) {
     ensure_lean_thread();
     try {
+        const std::string username_str = has_username ? lean_string_to_std(username) : "";
+        const std::string email_str = has_email ? lean_string_to_std(email) : "";
+        if (auto* error = validate_user_text(username_str, email_str)) {
+            return error;
+        }
+
         pqxx::connection conn(CONNECTION_STRING);
         pqxx::work txn(conn);
-
-        pqxx::result existing = txn.exec_params(
-            "SELECT id, username, email, status FROM users WHERE id = $1",
-            user_id);
-
-        std::vector<std::string> tokens;
-        if (existing.empty()) {
-            add_bool(tokens, false);
-            add_empty_user(tokens);
-            add_string(tokens, "User not found");
-            return ok_string(join_tokens(tokens));
+        if (has_email && !lock_email_if_fits(txn, email_str)) {
+            return user_write_error("Email exceeds 255 characters");
         }
 
         std::string query = "UPDATE users SET ";
         bool first = true;
 
         if (has_username) {
-            const std::string username_str = lean_string_to_std(username);
             pqxx::result check = txn.exec_params(
-                "SELECT 1 FROM users WHERE username = $1 AND id != $2",
+                "SELECT 1 FROM users WHERE username = $1 AND id != $2 "
+                "AND EXISTS (SELECT 1 FROM users WHERE id = $2)",
                 username_str, user_id);
             if (!check.empty()) {
-                add_bool(tokens, false);
-                add_empty_user(tokens);
-                add_string(tokens, "Username already taken");
-                return ok_string(join_tokens(tokens));
+                return user_write_error("Username already taken");
             }
             query += "username = " + txn.quote(username_str);
             first = false;
         }
 
         if (has_email) {
-            const std::string email_str = lean_string_to_std(email);
             pqxx::result check = txn.exec_params(
-                "SELECT 1 FROM users WHERE email = $1 AND id != $2",
+                "SELECT 1 FROM users WHERE email = $1 AND id != $2 "
+                "AND EXISTS (SELECT 1 FROM users WHERE id = $2)",
                 email_str, user_id);
             if (!check.empty()) {
-                add_bool(tokens, false);
-                add_empty_user(tokens);
-                add_string(tokens, "Email already taken");
-                return ok_string(join_tokens(tokens));
+                return user_write_error("Email already taken");
             }
             if (!first) {
                 query += ", ";
@@ -285,19 +306,18 @@ lean_object* user_repository_update_user(
             first = false;
         }
 
-        add_bool(tokens, true);
-        if (first) {
-            add_user(tokens, existing[0]);
-            add_string(tokens, "");
-            return ok_string(join_tokens(tokens));
+        // An empty patch is a read. Otherwise the mutation itself determines
+        // whether a concurrent DELETE already removed this user.
+        const auto rows = first
+            ? txn.exec_params("SELECT id, username, email, status FROM users WHERE id = $1", user_id)
+            : txn.exec_params(query + " WHERE id = $1 RETURNING id, username, email, status", user_id);
+        if (rows.empty()) {
+            return user_write_error("User not found");
         }
-
-        query += " WHERE id = " + txn.quote(user_id) +
-                 " RETURNING id, username, email, status";
-        pqxx::result updated = txn.exec(query);
         txn.commit();
-
-        add_user(tokens, updated[0]);
+        std::vector<std::string> tokens;
+        add_bool(tokens, true);
+        add_user(tokens, rows[0]);
         add_string(tokens, "");
         return ok_string(join_tokens(tokens));
     } catch (const std::exception& e) {
@@ -311,18 +331,17 @@ lean_object* user_repository_delete_user(std::uint64_t user_id) {
         pqxx::connection conn(CONNECTION_STRING);
         pqxx::work txn(conn);
 
-        pqxx::result check = txn.exec_params(
-            "SELECT 1 FROM users WHERE id = $1",
+        const auto deleted = txn.exec_params(
+            "DELETE FROM users WHERE id = $1 RETURNING id",
             user_id);
 
         std::vector<std::string> tokens;
-        if (check.empty()) {
+        if (deleted.empty()) {
             add_bool(tokens, false);
             add_string(tokens, "User not found");
             return ok_string(join_tokens(tokens));
         }
 
-        txn.exec_params("DELETE FROM users WHERE id = $1", user_id);
         txn.commit();
 
         add_bool(tokens, true);

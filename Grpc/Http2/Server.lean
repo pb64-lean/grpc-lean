@@ -107,6 +107,7 @@ structure SocketWriter where
   task : AsyncTask Unit
   budget : _root_.Http2.WriterBudget
   stopToken : Std.CancellationToken
+  onError : IO.Error → IO Unit
 
 structure ActiveConnection where
   id : Nat
@@ -269,11 +270,11 @@ private partial def socketWriterLoop (client : TCP.Socket.Client)
 
 private def startSocketWriter (client : TCP.Socket.Client)
     (limits : _root_.Http2.WriterLimits) (stopToken : Std.CancellationToken)
-    (onError : IO.Error → IO Unit := fun _ => pure ()) : IO SocketWriter := do
+    (onError : IO.Error → IO Unit) : IO SocketWriter := do
   let outbound ← Std.CloseableChannel.new
   let budget ← _root_.Http2.WriterBudget.create limits
   let task ← Std.Async.Async.toIO (socketWriterLoop client outbound budget onError)
-  pure { outbound, task, budget, stopToken }
+  pure { outbound, task, budget, stopToken, onError }
 
 /-- Non-blocking producer side of a plaintext connection writer. -/
 private def sendBytes (writer : SocketWriter) (bytes : ByteArray) : IO Unit := do
@@ -284,15 +285,18 @@ private def sendBytes (writer : SocketWriter) (bytes : ByteArray) : IO Unit := d
       for _ in [:writer.budget.limits.maxItems] do
         let some queued ← writer.outbound.tryRecv | break
         writer.budget.release queued.size
-      -- Do not invoke onError here: producers may hold the protocol mutex and
-      -- its full cancellation callback re-enters that mutex. Wake its owner.
-      discard <| _root_.Http2.CancellationToken.cancel writer.stopToken (reason := .shutdown)
-      throw (IO.userError "gRPC server writer queue capacity exceeded")
+      -- Enqueue runs outside the protocol mutex. Record the transport error
+      -- and wake blocked authorizers before signalling the connection loop.
+      let error := IO.userError "gRPC server writer queue capacity exceeded"
+      writer.onError error
+      throw error
     match ← (Std.CloseableChannel.Sync.send writer.outbound bytes).toBaseIO with
     | .ok () => pure ()
     | .error _ =>
       writer.budget.release bytes.size
-      throw (IO.userError "gRPC server writer closed")
+      let error := IO.userError "gRPC server writer closed"
+      writer.onError error
+      throw error
 
 private def drainSocketWriter (writer : SocketWriter) : Std.Async.Async Unit := do
   writer.budget.close
@@ -330,89 +334,56 @@ private def retireConnection (plainWriter? : Option SocketWriter)
   | none, some session => return ← session.close
   closeConnectionSocket client
 
-private def sendGoAway (writer : SocketWriter) (state : Connection.State)
-    (error : Connection.ProcessError) : IO Unit := do
-  if state.protocol.prefaceReceived then
-    match errorGoAwayBytes state error with
-    | .ok bytes =>
-        try
-          sendBytes writer bytes
-        catch _ =>
-          pure ()
-    | .error _ => pure ()
-
 private def getConnectionState (stateMutex : Std.Mutex Connection.State) : IO Connection.State :=
   stateMutex.atomically get
 
-private def initialConnectionWireBytes (stateMutex : Std.Mutex Connection.State) : IO ByteArray := do
-  let state ← getConnectionState stateMutex
-  ofStatusExcept (ofHttp2 (_root_.Http2.Connection.initialWireBytes state.protocol))
-
-private def markGracefulShutdownState (stateMutex : Std.Mutex Connection.State) :
-    IO (Connection.State × Option _root_.Http2.Frame) :=
-  stateMutex.atomically do
+private def sendInitialSettings (stateMutex : Std.Mutex Connection.State)
+    (send : ByteArray → IO Unit) : IO Unit := do
+  let result ← Connection.commitFrames stateMutex (Connection.emitEncoded send) do
     let state ← get
-    if state.protocol.localGoAwayLastStream?.isSome then
-      pure (state, none)
-    else
-      match _root_.Http2.Connection.beginGoAway state.protocol with
-      | .error _ => pure (state, none)
-      | .ok (protocol, frame) =>
-          let state := { state with protocol := protocol }
-          set state
-          pure (state, some frame)
+    pure <| (ofHttp2 (_root_.Http2.Connection.initialSettingsFrame state.protocol)).map (#[·])
+  ofStatusExcept result
+
+private def sendGoAway (writer : SocketWriter) (stateMutex : Std.Mutex Connection.State)
+    (error : Connection.ProcessError) : IO Unit := do
+  discard <| Connection.commitFrames stateMutex (Connection.emitEncoded (sendBytes writer)) do
+    let state ← get
+    if !state.protocol.prefaceReceived then return .ok #[]
+    pure <| (errorGoAwayFrame state error).map (#[·])
 
 private def sendGracefulGoAway (connection : ActiveConnection) : IO Unit := do
-  let (state, frame?) ← markGracefulShutdownState connection.stateMutex
-  if state.protocol.prefaceReceived then
-    match frame? with
-    | none => pure ()
-    | some frame =>
-      match _root_.Http2.Frame.encode frame with
-      | .ok bytes =>
-          try
-            sendConnectionBytes connection.plainWriter (← connection.tlsSession.get) bytes
-          catch _ =>
-            pure ()
-      | .error _ => pure ()
+  let send (bytes : ByteArray) : IO Unit := do
+    sendConnectionBytes connection.plainWriter (← connection.tlsSession.get) bytes
+  let result ← Connection.commitFrames connection.stateMutex (Connection.emitEncoded send) do
+    let state ← get
+    if state.protocol.localGoAwayLastStream?.isSome then return .ok #[]
+    match ofHttp2 <| _root_.Http2.Connection.beginGoAway state.protocol with
+    | .error status => pure (.error status)
+    | .ok (protocol, frame) =>
+        set { state with protocol }
+        pure (.ok (if protocol.prefaceReceived then #[frame] else #[]))
+  ofStatusExcept result
 
-/-- Tell the peer why this connection is ending, exactly once.  Claiming
-the protocol GOAWAY state under the state mutex makes this idempotent and makes it
-defer to a GOAWAY that some other path (graceful drain) already sent. -/
+/-- Claim the GOAWAY and its writer position together. A fatal error may
+tighten a graceful shutdown once while retaining the last stream bound. -/
 private def sendCauseGoAway (plainWriter? : Option SocketWriter)
     (tls? : Option _root_.Http2.Tls.ServerSession)
     (stateMutex : Std.Mutex Connection.State) (cause : CloseCause) : IO Unit := do
-  if !cause.notifiesPeer then
-    return ()
-  let claimed ← stateMutex.atomically do
+  if !cause.notifiesPeer then return
+  let emit := Connection.emitEncoded (sendConnectionBytes plainWriter? tls?)
+  discard <| Connection.commitFrames stateMutex emit do
     let state ← get
     let fatal := cause.errorCode != _root_.Http2.ErrorCode.noError
     let eligible :=
       if fatal then !state.terminalGoAwaySent
       else state.protocol.localGoAwayLastStream?.isNone
-    if state.protocol.prefaceReceived && eligible then
-      match _root_.Http2.Connection.beginGoAway state.protocol cause.errorCode
-          cause.describe.toUTF8 with
-      | .error _ => pure none
-      | .ok (protocol, frame) =>
-          set {
-            state with
-            protocol := protocol
-            terminalGoAwaySent := state.terminalGoAwaySent || fatal
-          }
-          pure (some frame)
-    else
-      pure none
-  match claimed with
-  | none => pure ()
-  | some frame =>
-      match _root_.Http2.Frame.encode frame with
-      | .error _ => pure ()
-      | .ok bytes =>
-          try
-            sendConnectionBytes plainWriter? tls? bytes
-          catch _ =>
-            pure ()
+    if !state.protocol.prefaceReceived || !eligible then return .ok #[]
+    match ofHttp2 <| _root_.Http2.Connection.beginGoAway state.protocol cause.errorCode
+        cause.describe.toUTF8 with
+    | .error status => pure (.error status)
+    | .ok (protocol, frame) =>
+        set { state with protocol, terminalGoAwaySent := state.terminalGoAwaySent || fatal }
+        pure (.ok #[frame])
 
 /-- Record the first cause reported for a connection; later reports lose. -/
 private def reportCloseCause (closeCause : IO.Ref (Option CloseCause)) (cause : CloseCause) :
@@ -651,8 +622,7 @@ private partial def serveClientLoop (registry : Registry) (config : Config)
       match ← Connection.expirePendingDeadlinesEncodedSharedWith stateMutex (sendBytes writer) with
       | .ok () => serveClientLoop registry config client writer stateMutex stopToken
       | .error status =>
-          let state ← getConnectionState stateMutex
-          sendGoAway writer state (.application status)
+          sendGoAway writer stateMutex (.application status)
           Connection.cancelActiveSharedOwned stateMutex
   | .received (some chunk) =>
       if chunk.isEmpty then
@@ -663,8 +633,7 @@ private partial def serveClientLoop (registry : Registry) (config : Config)
         | .ok () =>
             serveClientLoop registry config client writer stateMutex stopToken
         | .error status =>
-            let state ← getConnectionState stateMutex
-            sendGoAway writer state status
+            sendGoAway writer stateMutex status
             Connection.cancelActiveSharedOwned stateMutex
 
 private def keepalivePingPayload : ByteArray :=
@@ -672,19 +641,15 @@ private def keepalivePingPayload : ByteArray :=
 
 private def sendKeepalivePing (send : ByteArray -> IO Unit)
     (stateMutex : Std.Mutex Connection.State) : IO Bool := do
-  stateMutex.atomically do
-    modify fun state => { state with pendingKeepalivePing := some keepalivePingPayload }
-  match _root_.Http2.Ping.frame keepalivePingPayload with
-  | .error _ => pure false
-  | .ok ping =>
-      match _root_.Http2.Frame.encode ping with
-      | .error _ => pure false
-      | .ok bytes =>
-          try
-            send bytes
-            pure true
-          catch _ =>
-            pure false
+  let result ← Connection.commitFrames stateMutex (Connection.emitEncoded send) do
+    let state ← get
+    if state.closing then return .error (Status.cancelled "HTTP/2 connection is closing")
+    match ofHttp2 <| _root_.Http2.Ping.frame keepalivePingPayload with
+    | .error status => pure (.error status)
+    | .ok ping =>
+        set { state with pendingKeepalivePing := some keepalivePingPayload }
+        pure (.ok #[ping])
+  pure result.isOk
 
 private inductive KeepaliveEvent where
   | tick
@@ -763,8 +728,7 @@ private def serveClientWithStateMutex (registry : Registry) (config : Config)
     installDeadlineScheduler stateMutex
     if config.noDelay then
       client.noDelay
-    let serverPreface ← initialConnectionWireBytes stateMutex
-    sendBytes writer serverPreface
+    sendInitialSettings stateMutex (sendBytes writer)
     keepaliveTask.set (← spawnKeepalive config (sendBytes writer)
       stateMutex stopToken closeCause)
     let state ← serveClientLoop registry config client writer stateMutex stopToken
@@ -904,8 +868,7 @@ private def serveManagedClient (server : Server) (registry : Registry) (id : Nat
       installDeadlineScheduler stateMutex
       if server.config.noDelay then
         client.noDelay
-      let serverPreface ← initialConnectionWireBytes stateMutex
-      sendBytes writer serverPreface
+      sendInitialSettings stateMutex (sendBytes writer)
       keepaliveTask.set (← spawnKeepalive server.config (sendBytes writer)
         stateMutex stopToken closeCause)
       discard <| serveManagedClientLoop registry server.config client writer stateMutex stopToken closeCause
@@ -1244,8 +1207,7 @@ private def serveManagedTlsClient (server : Server) (registry : Registry) (confi
         throw (IO.userError "gRPC TLS peer did not negotiate the h2 ALPN protocol")
       writerWatchTask.set (some (← Std.Async.Async.toIO
         (watchTlsWriterFailure session stateMutex stopToken finalizing closeCause)))
-      let preface ← initialConnectionWireBytes stateMutex
-      tlsServerSend session stateMutex preface
+      sendInitialSettings stateMutex (tlsServerSend session stateMutex)
       keepaliveTask.set (← spawnKeepalive config (tlsServerSend session stateMutex)
         stateMutex stopToken closeCause)
       -- A fast client's HTTP/2 preface can ride in the same transport chunk as

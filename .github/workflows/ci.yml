@@ -4,7 +4,7 @@ name: ci
 # NixOS runners. The weekly schedule exercises independent Go/OpenSSL clients
 # even when main is otherwise quiet.
 # NEVER add pull_request here: these jobs run on self-hosted runners.
-# examples/grpc_service is deliberately out of CI scope (no test targets).
+# The standalone service has its own Bazel module, excluded from the root suite.
 
 on:
   push:
@@ -23,6 +23,17 @@ permissions:
 jobs:
   test:
     uses: pb64-lean/.github/.github/workflows/bazel-ci.yml@main
+
+  grpc-service:
+    runs-on: [self-hosted, nixos, lean-hermetic]
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Test the standalone service
+        working-directory: examples/grpc_service
+        run: bazel test --jobs=4 --test_output=errors //lean:email_group_test
 
   interop:
     # Explicit target name runs it despite its `manual` tag. The client

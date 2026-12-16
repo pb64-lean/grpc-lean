@@ -160,8 +160,10 @@ partial def Plan.ofValue (fieldNumber : Nat) : ProtoVal → Except ProtoError Pl
         }
   | .LEN value =>
       pure
-        { size := bytesFieldSize fieldNumber value
-        , put := putBytesField fieldNumber value
+        { size := lengthDelimitedFieldSize fieldNumber value.size
+        , put := do
+            putLengthDelimitedHeader fieldNumber value.size
+            Binary.put_slice value
         }
   | .GROUPED message => do
       let child ← Plan.ofMessage message

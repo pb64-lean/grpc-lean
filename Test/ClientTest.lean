@@ -1,7 +1,10 @@
+module
+
 import Std.Async.TCP
 import Std.Sync.Barrier
 
 import Grpc
+import all Grpc.Client
 
 open Grpc
 open Std.Async
@@ -145,10 +148,8 @@ private def readHeaderStreams (peer : TCP.Socket.Client) : IO (Array Nat) := do
   pure <| frames.filterMap fun frame =>
     if frame.header.frameType == .headers then some frame.header.streamId else none
 
-/-- Hold the sole slot open until both managed invocations have returned.
-Releasing it must admit only the live waiter, with no deferred HEADERS from
-the expired or cancelled calls. Check the bytes actually seen by the peer. -/
-private def testManagedStreamAdmission : IO Unit := do
+private def connectManagedPeer :
+    IO (ManagedChannel Client.Connection × Client.Connection × TCP.Socket.Client) := do
   let listener ← TCP.Socket.Server.mk
   listener.bind (Grpc.Server.loopback 0)
   listener.listen 1
@@ -160,6 +161,13 @@ private def testManagedStreamAdmission : IO Unit := do
   let .ok connection ← shared.unaryWith fun connection _ => pure (.ok connection)
     | throw (IO.userError "could not initialize managed channel")
   let peer ← Async.block (Async.ofAsyncTask accepted)
+  pure (shared, connection, peer)
+
+/-- Hold the sole slot open until both managed invocations have returned.
+Releasing it must admit only the live waiter, with no deferred HEADERS from
+the expired or cancelled calls. Check the bytes actually seen by the peer. -/
+private def testManagedStreamAdmission : IO Unit := do
+  let (shared, connection, peer) ← connectManagedPeer
   setPeerLimit peer connection 1
   let .ok holder ← (Client.start connection echoMethod.path).block
     | throw (IO.userError "could not occupy the only stream")
@@ -248,6 +256,153 @@ private def testReversedAdmissionTokens : IO Unit := do
     (Client.close conn).block
     try peer.shutdown.block catch _ => pure ()
 
+private def responseFrame (frameType : _root_.Http2.FrameType) (payload : ByteArray)
+    (flags : UInt8 := 0) (streamId : Nat := 1) : IO ByteArray := do
+  let .ok bytes := _root_.Http2.Frame.encode {
+    header := { length := payload.size, streamId, frameType, flags }
+    payload
+  } | throw (IO.userError "response frame encoding failed")
+  return bytes
+
+private def headersFrame (headers : _root_.Http2.Headers) (last : Bool := false)
+    (streamId : Nat := 1) : IO ByteArray := do
+  let .ok (payload, _) := _root_.Http2.Hpack.encodeHeaderBlock {} headers
+    | throw (IO.userError "response HPACK encoding failed")
+  responseFrame .headers payload (_root_.Http2.FrameFlag.endHeaders |||
+    (if last then _root_.Http2.FrameFlag.endStream else 0)) streamId
+
+/-- Closing the oldest stream in the same chunk as its second unary message
+prunes its HTTP/2 record before the client handles the DATA event. -/
+private def testPrunedUnaryResponse : IO Unit := do
+  let (connection, peer) ← connectRawPeer
+  try
+    setPeerLimit peer connection 2
+    let .ok message := Message.encode { data := ByteArray.empty }
+      | throw (IO.userError "could not encode empty response")
+    let startUnary : IO Client.Call := do
+      let .ok call ← (Client.startCall connection echoMethod.path {} (unaryResponse := true)).block
+        | throw (IO.userError "could not start unary call")
+      let .ok () ← (call.send ByteArray.empty).block
+        | throw (IO.userError "could not send unary request")
+      let .ok () ← call.closeSend.block
+        | throw (IO.userError "could not half-close unary request")
+      pure call
+    let respond := fun (call : Client.Call) (body : ByteArray) => do
+      let headers ← headersFrame Headers.responseHeaders (streamId := call.streamId)
+      let data ← responseFrame .data body (streamId := call.streamId)
+      let trailers ← headersFrame (Headers.trailers .ok) true call.streamId
+      -- A single socket send need not arrive in one read.
+      (Client.processInboundChunk connection (headers ++ data ++ trailers)).block
+    let complete := fun (call : Client.Call) => do
+      expect (← respond call message) s!"stream {call.streamId} killed the connection"
+      let .ok (some response) ← call.recv?.block
+        | throw (IO.userError s!"missing response on stream {call.streamId}")
+      expect response.isEmpty "unexpected response payload"
+      let .ok (status, _, _) ← call.finish.block
+        | throw (IO.userError s!"stream {call.streamId} failed")
+      expectEq status.code Code.ok "expected successful unary trailers"
+
+    let first ← startUnary
+    expectEq first.streamId 1 "expected stream 1"
+    for _ in [:_root_.Http2.Connection.maximumClosedStreamRecords] do
+      complete (← startUnary)
+    let active ← startUnary
+    let keepGoing ← respond first (message ++ message)
+    let .error status ← first.finish.block
+      | throw (IO.userError "two unary responses succeeded")
+    expectEq status (.internal "expected exactly one response message, got 2")
+      s!"wrong error on pruned stream: {status.messageD}"
+    expect keepGoing "unary cardinality failure stopped the reader"
+    let state ← connection.state.atomically get
+    expect (_root_.Http2.Connection.stream? state.protocol first.streamId).isNone
+      "stream 1 was not pruned"
+    complete active
+    complete (← startUnary)
+  finally
+    (Client.close connection).block
+    try peer.shutdown.block catch _ => pure ()
+
+/-- Apply both possible write observations to a real trailers-only record.
+The OK case witnesses that the pinned transition can actually commit. -/
+private def testProvisionalCancellation : IO Unit := do
+  for code in ["0", "7", "bad"] do
+    let (connection, peer) ← connectRawPeer
+    try
+      setPeerLimit peer connection 1
+      let .ok call ← (Client.start connection echoMethod.path).block
+        | throw (IO.userError "could not start cancellation test")
+      let headers := Headers.responseHeaders.insert "grpc-status" code
+      (peer.send (← headersFrame headers true)).block
+      waitUntil "missing trailers-only record" 2000 do
+        connection.state.atomically do pure ((← get).calls.any (·.trailers.isSome))
+      let some record := (← connection.state.atomically get).calls[0]?
+        | throw (IO.userError "trailers-only call was retired prematurely")
+      for (includePending, pending) in [(false, false), (true, false), (false, true)] do
+        expect (Client.Call.cancelActiveRecord? record includePending pending).isNone
+          "trailers cleared without both cancellation permission and a pending write"
+      let result := Client.Call.cancelActiveRecord? record true true
+      if code == "0" then
+        let some cancelled := result | throw (IO.userError "pending OK prevented cancellation")
+        expect (cancelled.streamId == call.streamId && cancelled.trailers.isNone &&
+          cancelled.failure == some (Status.cancelled "call cancelled locally"))
+          "provisional OK was not replaced by local cancellation"
+      else
+        expect result.isNone "cancellation masked an authoritative peer outcome"
+        expect (!(← call.cancelIfActive.block)) "live cancellation masked a peer failure"
+      discard <| call.finish.block
+    finally
+      (Client.close connection).block
+      try peer.shutdown.block catch _ => pure ()
+
+/-- Exercise both the invalid media type and a peer that never sends trailers.
+The latter must receive RST_STREAM while its connection is still usable. -/
+private def testRawUnaryRejections : IO Unit := do
+  let .ok message := Message.encode { data := "hello".toUTF8 }
+    | throw (IO.userError "response message encoding failed")
+  let data ← responseFrame .data message
+  let trailers ← headersFrame (Headers.trailers .ok) true
+  for contentType in ["text/plain", "application/grpc"] do
+    let (connection, peer) ← connectRawPeer
+    try
+      setPeerLimit peer connection 2
+      let pending ← Async.toIO (Client.call connection echoMethod.path "request".toUTF8)
+      waitUntil "client did not finish sending" 2000 (hasConnectionWaiter connection)
+      let headers ← headersFrame <| _root_.Http2.Headers.empty.insert ":status" "200"
+        |>.insert "content-type" contentType
+      if contentType == "text/plain" then
+        (peer.send (headers ++ data ++ trailers)).block
+      else
+        (peer.send (headers ++ data)).block
+        waitUntil "first unary response not consumed" 2000 do
+          connection.state.atomically do
+            pure ((← get).calls.any fun call =>
+              call.remainingResponses == some 0 && call.inbound.isEmpty)
+        (peer.send data).block
+      waitUntil "client waited for peer EOF or trailers" 2000 (IO.hasFinished pending)
+      let .error status ← Async.block (Async.ofAsyncTask pending)
+        | throw (IO.userError "malformed unary response succeeded")
+      let expected := if contentType == "text/plain" then "content-type" else "got 2"
+      expect (status.code == .internal && status.messageD.contains expected)
+        s!"unexpected unary error {status.messageD}"
+      let state ← connection.state.atomically get
+      expect (state.calls.isEmpty && state.dead.isNone)
+        "malformed response leaked a call or failed the whole connection"
+      if contentType == "application/grpc" then
+        let reset ← IO.asTask do
+          let mut wire := ByteArray.empty
+          repeat
+            let some bytes ← (peer.recv? 4096).block
+              | throw (IO.userError "EOF before RST_STREAM")
+            wire := wire ++ bytes
+            if let .ok frames := _root_.Http2.Frame.decodeAll wire then
+              if frames.any (fun f => f.header.frameType == .rstStream && f.header.streamId == 1) then
+                return ()
+        waitUntil "client did not reset overfull unary stream" 2000 (IO.hasFinished reset)
+        if let .error err ← IO.wait reset then throw err
+    finally
+      (Client.close connection).block
+      try peer.shutdown.block catch _ => pure ()
+
 private def sendEarlyTrailers (peer : TCP.Socket.Client) (streamId : Nat) (code : Code) : IO Unit := do
   let .ok (payload, _) := _root_.Http2.Hpack.encodeHeaderBlock {}
       (Headers.responseHeaders.insert "grpc-status" code.toHeaderValue)
@@ -263,20 +418,50 @@ private def sendEarlyTrailers (peer : TCP.Socket.Client) (streamId : Nat) (code 
   } | throw (IO.userError "could not encode early HEADERS")
   (peer.send bytes).block
 
+private def setZeroStreamWindow (peer : TCP.Socket.Client) (connection : Client.Connection) :
+    IO Unit := do
+  let .ok settings := _root_.Http2.Settings.frame #[{ id := .initialWindowSize, value := 0 }]
+    | throw (IO.userError "invalid stream window")
+  let .ok wire := _root_.Http2.Frame.encode settings
+    | throw (IO.userError "could not encode stream window")
+  (peer.send wire).block
+  waitUntil "client did not apply zero stream window" 2000 do
+    connection.state.atomically do
+      pure ((← get).protocol.peerSettings.initialWindowSize == 0)
+
+/-- The sender cannot reach receive while its request is flow-controlled.
+The reader must reject message two without trailers or a WINDOW_UPDATE. -/
+private def testManagedUnaryCardinalityDuringSend : IO Unit := do
+  let (shared, connection, peer) ← connectManagedPeer
+  try
+    setZeroStreamWindow peer connection
+    let codec := fun bytes : ByteArray => (Except.ok bytes : Except Unit ByteArray)
+    let pending ← IO.asTask (shared.unary echoMethod codec codec ByteArray.empty) .dedicated
+    waitUntil "managed request did not block on stream credit" 2000 (hasConnectionWaiter connection)
+    let headers ← headersFrame Headers.responseHeaders
+    let .ok message := Message.encode { data := ByteArray.empty }
+      | throw (IO.userError "could not encode empty response")
+    let data ← responseFrame .data (message ++ message)
+    (peer.send (headers ++ data)).block
+    waitUntil "managed unary call waited for trailers, credit or deadline" 2000 (IO.hasFinished pending)
+    let .ok (.error (.rpc status none)) ← IO.wait pending
+      | throw (IO.userError "expected a managed unary cardinality error")
+    expectEq status (.internal "expected exactly one response message, got 2")
+      s!"unexpected managed unary failure: {status.messageD}"
+    let state ← connection.state.atomically get
+    expect state.calls.isEmpty "managed unary failure left the call registered"
+    expectEq state.protocol.outboundConnectionWindow 65535 "request DATA escaped the zero window"
+  finally
+    try peer.shutdown.block catch _ => pure ()
+    discard <| shared.close
+
 /-- With no stream credit the peer can finish the call before the client
 sends even the gRPC length prefix. Only a peer rejection can settle it. -/
 private def testEarlyTrailersDuringSend : IO Unit := do
   for code in [Code.ok, .unauthenticated, .permissionDenied, .invalidArgument] do
     let (connection, peer) ← connectRawPeer
     try
-      let .ok settings := _root_.Http2.Settings.frame #[{ id := .initialWindowSize, value := 0 }]
-        | throw (IO.userError "invalid stream window")
-      let .ok wire := _root_.Http2.Frame.encode settings
-        | throw (IO.userError "could not encode stream window")
-      (peer.send wire).block
-      waitUntil "client did not apply zero stream window" 2000 do
-        connection.state.atomically do
-          pure ((← get).protocol.peerSettings.initialWindowSize == 0)
+      setZeroStreamWindow peer connection
       let pending ← Async.toIO (Client.serverStreaming connection echoMethod.path "request".toUTF8)
       waitUntil "request did not block on stream credit" 2000 (hasConnectionWaiter connection)
       sendEarlyTrailers peer 1 code
@@ -377,8 +562,11 @@ def testProtocolErrorRetiresClient : IO Unit := do
   Async.block (Client.close connection)
   try (peer.shutdown).block catch _ => pure ()
 
-def main : IO Unit := do
+public def main : IO Unit := do
   testRetainedDecodedResponseBound
+  testProvisionalCancellation
+  testRawUnaryRejections
+  testPrunedUnaryResponse
   IO.println "client retained decoded-response bound ok"
 
   let zeroReadRejected ← try
@@ -406,6 +594,8 @@ def main : IO Unit := do
   IO.println "client pre-ownership configuration validation ok"
 
   testManagedStreamAdmission
+  testManagedUnaryCardinalityDuringSend
+  IO.println "managed unary rejects a second response while sending is blocked"
   testReversedAdmissionTokens
   IO.println "concurrent reversed admission tokens ok"
   testEarlyTrailersDuringSend

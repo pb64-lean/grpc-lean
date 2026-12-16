@@ -926,6 +926,101 @@ private def testCallCleanupUncertaintyPoisonsChannel : IO Unit := do
   | .ok () => pure ()
   | _ => fail "close did not join cleanup-uncertainty containment"
 
+/--
+The unused plaintext trust hook holds the last reference to an unresolved
+promise. Its result task becomes `none` exactly when that hook is reclaimed.
+Keep the channel and the promise in a separate stack frame so the test
+observes actual object lifetime, including any reference cycles.
+-/
+@[noinline] private def closeAndDropChannel (inlineClose : Bool) :
+    IO (Task (Option Unit)) := do
+  let marker : IO.Promise Unit ← IO.Promise.new
+  let configuration ← apiConfiguration "http://localhost:50051"
+  let destinations ← addresses configuration #["127.0.0.1"]
+  let dependencies : ManagedChannel.Dependencies Nat := {
+    resolve := fun _ => pure (.ok destinations)
+    loadTrust := do
+      marker.resolve ()
+      fail "plaintext lifecycle fixture loaded trust"
+    connector := {
+      connect := fun _ register => registered register 42
+      selectedAlpn := fun _ => fail "plaintext lifecycle fixture queried ALPN"
+      close := fun _ => pure ()
+    }
+    beforeClaimedCloseTask := do
+      if inlineClose then fail "force inline close"
+  }
+  let observed := marker.result?
+  let shared ← ManagedChannel.createWith dependencies configuration
+  let .ok 42 ← shared.unaryWith fun resource _ => pure (.ok resource)
+    | fail "lifecycle fixture did not initialize"
+  expect (!(← IO.hasFinished observed)) "channel dropped its live dependency"
+  let .ok () ← shared.close | fail "lifecycle fixture did not close"
+  pure observed
+
+private def testClosedChannelReleasesDependencies : IO Unit := do
+  for inlineClose in [false, true] do
+    let dropped ← closeAndDropChannel inlineClose
+    waitForTask dropped
+    expect (← IO.wait dropped).isNone
+      "closed channel retained its dependencies or invoked plaintext trust"
+
+private def testNestedUnaryRetirement : IO Unit := do
+  let method : MethodName := { service := "test.Nested", method := "Unavailable" }
+  let status := Status.error .unavailable "retire the scoped generation"
+  let calls ← IO.mkRef 0
+  let registry := Registry.empty.registerUnary method fun _ => do
+    calls.modify (· + 1)
+    throw status
+  let server ← Grpc.Server.serve registry { address := Grpc.Server.loopback 0 }
+  try
+    let .v4 address := server.localAddress | fail "expected IPv4 loopback"
+    let .ok endpoint := Endpoint.parse s!"http://127.0.0.1:{address.port}"
+      | fail "could not parse loopback endpoint"
+    let shared ← ManagedChannel.create { endpoint }
+    let codec := fun bytes : ByteArray => (Except.ok bytes : Except Unit ByteArray)
+    let scopeTask ← IO.asTask <| shared.withGeneration fun _ => do
+      let result ← shared.unary method codec codec "nested".toUTF8
+      expectSupervisorSnapshot shared .accepting 1 1 none [0] [] .idle
+        0 false { channelOwners := 1 } .absent
+        "nested call lost the pinned generation before scope exit"
+      pure result
+    waitForTask scopeTask
+    let .ok (.error (.rpc actual _)) ← IO.wait scopeTask
+      | fail "nested unary did not return the peer error"
+    expect (actual == status && (← calls.get) == 1)
+      "nested unary changed the peer status or replayed the RPC"
+    expectSupervisorSnapshot shared .accepting 0 1 none [] [] .idle
+      0 false {} .absent "scope exit did not settle retirement"
+    let .ok () ← shared.close | fail "nested unary left cleanup debt"
+  finally
+    Grpc.Server.shutdown server
+    Grpc.Server.wait server
+
+private def testNestedUncertainCleanup : IO Unit := do
+  let configuration ← apiConfiguration "http://localhost:50051"
+  let destinations ← addresses configuration #["127.0.0.1"]
+  let closes ← IO.mkRef (#[] : Array Nat)
+  let shared ← ManagedChannel.createWith {
+    resolve := fun _ => pure (.ok destinations)
+    loadTrust := fail "plaintext nested cleanup loaded trust"
+    connector := {
+      connect := fun _ register => registered register 43
+      selectedAlpn := fun _ => fail "plaintext nested cleanup queried ALPN"
+      close := fun resource => closes.modify (·.push resource)
+    }
+  } configuration
+  let scopeTask ← IO.asTask <| shared.withGeneration fun _ => do
+    let result : Except CallError Unit ←
+      shared.unaryWith fun _ _ => pure (.error .cleanupUncertain)
+    expect (← closes.get).isEmpty "poisoned generation closed under a live lease"
+    pure result
+  waitForTask scopeTask
+  let .ok (.error .cleanupUncertain) ← IO.wait scopeTask
+    | fail "nested uncertainty lost its cleanup result"
+  expect ((← closes.get) == #[43]) "nested uncertainty did not drain exactly once"
+  let .ok () ← shared.close | fail "nested uncertainty left cleanup debt"
+
 private def testLazySharedSingleFlightAndReconnect : IO Unit := do
   let configuration ← apiConfiguration "http://localhost:50051"
   let destinations ← addresses configuration #["127.0.0.1"]
@@ -1095,7 +1190,11 @@ private def testSharedGenerationScopePinsAcrossReconnect : IO Unit := do
   awaitSignal retirementEntered
   let replacement ← awaitReconnectedGeneration shared
   expect (replacement == 101) "shared cache did not reconnect to H"
-  expectSupervisorSnapshot shared .accepting 2 2 (some 1) [0] [] .idle
+  -- Retirement returns even while the scoped call holds G. Only that
+  -- scope's lease still pins the generation when the cache already holds H.
+  waitForTask retiringCaller
+  expect ((← closes.get).isEmpty) "retirement closed G before its scope drained"
+  expectSupervisorSnapshot shared .accepting 1 2 (some 1) [0] [] .idle
     0 false { channelOwners := 1 } .absent
     "reconnect did not atomically retain the pinned retired generation"
   replacementConnected.resolve (some ())
@@ -2667,6 +2766,68 @@ private def testDistinctOwnedCleanupFailuresAtSameGenerationAreBothRetained :
       (← secondCloseCount.get) == 1 &&
       (← liveCloseCount.get) == 1 && (← actionCount.get) == 0)
     "distinct owner settlement retried or discarded a cleanup effect"
+
+private def testCancelledWaiterAfterSuccessfulGenerationRetired : IO Unit := do
+  let configuration ← apiConfiguration "http://localhost:50051"
+  let destinations ← addresses configuration #["127.0.0.1"]
+  let connects ← IO.mkRef 0
+  let closes ← IO.mkRef (#[] : Array Nat)
+  let cancelledActions ← IO.mkRef 0
+  let connecting ← IO.Promise.new
+  let allowConnect ← IO.Promise.new
+  let settling ← IO.Promise.new
+  let allowSettlement ← IO.Promise.new
+  let shared ← ManagedChannel.createWith {
+    resolve := fun _ => pure (.ok destinations)
+    loadTrust := fail "plaintext stale initialization loaded trust"
+    connector := {
+      connect := fun _ register => do
+        let resource ← connects.modifyGet fun n => (n, n + 1)
+        if resource == 0 then
+          connecting.resolve (some ())
+          awaitSignal allowConnect
+        registered register resource
+      selectedAlpn := fun _ => fail "plaintext stale initialization queried ALPN"
+      close := fun resource => closes.modify (·.push resource)
+    }
+    beforeCancelledInitializationSettlement := do
+      settling.resolve (some ())
+      awaitSignal allowSettlement
+  } configuration
+  let status := Status.error .unavailable "retire before stale observation"
+  let first ← IO.asTask <| shared.unaryWith fun resource _ => do
+    expect (resource == 0) "first waiter did not receive generation zero"
+    pure (Except.error (.rpc status) : Except Grpc.UnaryCall.Error Unit)
+  awaitSignal connecting
+  let token ← Cancellation.create
+  let second ← IO.asTask <|
+    ManagedChannel.TestSupport.unaryWithInitializationCancellation
+      shared token fun _ _ => do
+        cancelledActions.modify (· + 1)
+        pure (Except.ok () : Except Grpc.UnaryCall.Error Unit)
+  waitForInitializationCompletionWaiters shared 1
+  token.cancel
+  awaitSignal settling
+  try
+    allowConnect.resolve (some ())
+    waitForTask first
+    let .ok (.error (.rpc actual _)) ← IO.wait first
+      | fail "first waiter did not retire the generation"
+    expect (actual == status && (← closes.get) == #[0])
+      "generation zero did not retire cleanly before stale settlement"
+    expectSupervisorSnapshot shared .accepting 1 1 none [] [] .idle
+      0 false {} .absent "expected an idle supervisor with a stale waiter"
+  finally
+    allowSettlement.resolve (some ())
+  waitForTask second
+  let .ok (.error .ownerCancelled) ← IO.wait second
+    | fail "a retired successful initialization overrode selected cancellation"
+  expect ((← cancelledActions.get) == 0 && (← connects.get) == 1)
+    "cancelled waiter invoked its action or restarted initialization"
+  let .ok 1 ← shared.unaryWith fun resource _ => pure (.ok resource)
+    | fail "stale success prevented fresh initialization"
+  let .ok () ← shared.close | fail "stale success stranded cleanup"
+  expect ((← closes.get) == #[0, 1]) "stale success duplicated or lost an owner"
 
 private def testStaleOwnerFreeWaiterUsesAuthoritativeFailure : IO Unit := do
   let configuration ← apiConfiguration "http://localhost:50051"
@@ -6218,6 +6379,9 @@ def run : IO Unit := do
   testCallLeaseAndCloseLifecycle
   testTransportCloseFailure
   testCallCleanupUncertaintyPoisonsChannel
+  testClosedChannelReleasesDependencies
+  testNestedUnaryRetirement
+  testNestedUncertainCleanup
   testLazySharedSingleFlightAndReconnect
   testSharedGenerationScopePinsAcrossReconnect
   testEscapedGenerationScopeIsRevoked
@@ -6238,6 +6402,7 @@ def run : IO Unit := do
   testCopiedCleanupDiagnosticIsSupervisorInert
   testSameOwnedCleanupFailureAcrossGenerationsTransfersOnce
   testDistinctOwnedCleanupFailuresAtSameGenerationAreBothRetained
+  testCancelledWaiterAfterSuccessfulGenerationRetired
   testStaleOwnerFreeWaiterUsesAuthoritativeFailure
   testSharedPreOpenFailureIsOwnerFreeAndRetryable
   testInitializationTaskAllocationFailureIsRetryable

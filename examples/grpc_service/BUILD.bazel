@@ -17,3 +17,24 @@ alias(
     name = "lean_lib",
     actual = "//proto:user_service_lean_proto",
 )
+
+sh_test(
+    name = "email_claim_test",
+    srcs = ["email_claim_test.sh"],
+    args = [
+        "$(location :server)",
+        "$(location init.sql)",
+        "$(location //proto:user_service.proto)",
+    ],
+    data = [
+        "init.sql",
+        ":server",
+        "//proto:user_service.proto",
+    ],
+    tags = [
+        "local",
+        "manual",
+        "requires-grpcurl",
+        "requires-postgresql",
+    ],
+)

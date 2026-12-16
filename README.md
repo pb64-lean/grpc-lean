@@ -219,7 +219,9 @@ generation on a later call, while endpoint policy, trust-anchor policy,
 supervisor invariants, and cleanup uncertainty are terminal and drain the
 channel. After an RPC settles with a transport-ambiguous status code
 (`rpcCodeRequiresGenerationRetirement`), its generation is retired and the
-next call reconnects — the settled RPC is never replayed. `close` runs
+next call reconnects — the settled RPC is never replayed. A nested RPC can
+return while an enclosing `withGeneration` scope still pins the old connection.
+The last user of that generation joins its transport cleanup. `close` runs
 exactly once with a joined result; `closeWithin` observes that one close
 generation under a monotonic budget without ever abandoning or duplicating
 transport cleanup custody.
@@ -314,9 +316,11 @@ gRPC-facing integration and tests:
   advertised 4 MiB initial stream window guarantees one maximum-size message
   always fits. Outbound buffering above 4 MiB fails the RPC with
   `RESOURCE_EXHAUSTED`.
-- Concurrent gRPC server responses advertise a zero-sized HPACK encoder table,
-  making each response header block independent of stream completion order;
-  `authorization` and `proxy-authorization` are always emitted never-indexed.
+- Server handlers run concurrently. Each connection queues response and control
+  frames in the order their HTTP/2 state changes commit. This keeps resets
+  behind committed DATA and sends mandatory HPACK size updates before later
+  header blocks. The server keeps its encoder table at zero and always marks
+  `authorization` and `proxy-authorization` as never-indexed.
 
 Unsupported or intentionally ignored:
 
@@ -348,8 +352,12 @@ Unsupported or intentionally ignored:
   dispatch (per message on streaming paths), guarded by a 4 MiB
   decompression-size limit in the zlib C shim. Any other `grpc-encoding`
   value is rejected with `UNIMPLEMENTED`.
-- Responses are gzip-compressed per message (≥ 1 KiB) when the client
-  advertised gzip; the client itself sends requests uncompressed.
+- `Content-Length` counts the transmitted gRPC frames before decompression.
+  The gzip decoder checks every member against a shared inflation budget and
+  rejects trailing garbage. `Zlib.Gzip.compress` returns `none` on failure.
+- When a client advertises gzip, the server compresses messages of at least
+  1 KiB if compression succeeds and saves bytes. Otherwise it sends the
+  original message. The client itself sends requests uncompressed.
 - The dispatch layer (`Registry.dispatch*`) rejects messages that still carry
   the compressed flag with `UNIMPLEMENTED "compressed requests are not
   supported"` — reachable only when driving the registry directly, since the
@@ -360,7 +368,11 @@ Unsupported or intentionally ignored:
 
 `Grpc.Server.serveTls` requires `h2` in the TLS 1.3 ClientHello. A missing
 or incompatible ALPN offer fails before the server requests a client certificate.
-`Grpc.Tls.Rest.serve` serves one HTTP/1.1 JSON request per TLS connection.
+`Client.Config.scheme` defaults to `none`. Plaintext requests use `http` and
+TLS requests use `https` unless a scheme is explicitly supplied.
+`Grpc.Tls.Rest.serve` serves one HTTP/1.x JSON request per TLS connection.
+The request line must specify HTTP/1.0 or HTTP/1.1. The request head,
+including the terminating blank line, is limited to 16 KiB (HTTP 431).
 It accepts fixed-length bodies up to 4 MiB and returns HTTP 413 for a larger
 `Content-Length` before waiting for body bytes. It rejects ambiguous framing
 and unsupported transfer codings and waits for the entire declared body
@@ -479,8 +491,8 @@ Use the same gRPC revision for all three modules, their dependency overrides
 and the Lean toolchain. For the TLS features in this checkout, follow the
 [service example](examples/grpc_service/MODULE.bazel) and adjust its three
 `local_path_override` paths relative to your root module. This checkout pins
-[`http2-lean` at `c8d79e6`](https://github.com/pb64-lean/http2-lean/tree/c8d79e622a55e3fdcb30cdd6bff5a264872befb5)
-and [`tls13-lean` at `a7077f0`](https://github.com/pb64-lean/tls13-lean/tree/a7077f0071de8abedc724d968f60d0c770a4b227).
+[`http2-lean` at `5350b5c`](https://github.com/pb64-lean/http2-lean/tree/5350b5c1be849925dad797f0bd4966588a3839ed)
+and [`tls13-lean` at `025ec49`](https://github.com/pb64-lean/tls13-lean/tree/025ec49c68e3a6ef5f1745d3e3e52258b44a54c7).
 
 To use the published `v0.2.0` release, download its archive and compute its
 SHA-256 integrity value once.
@@ -586,7 +598,9 @@ Verified scope:
   exact primitive call. `Lifecycle` bounds start/replay; its `Owned` contracts
   tie successful decoding and ordinary local cancellation to the task actually
   spawned for that call. Local cancellation requires `Call.cancelIfActive`'s
-  atomic commit, never status text alone, and joining that exact owner.
+  atomic commit and joining that exact owner. `Call.cancelActiveRecord?_committed`
+  proves that a committed cancellation can clear peer trailers only for a
+  valid OK while the request write is still pending.
 
   These safety contracts assume atomic mutex operations, faithful primitive
   results, promise/task identity and joins, non-reused managed stream IDs, and

@@ -12,8 +12,13 @@ partial def repeatByte (n : Nat) (byte : UInt8) (out : ByteArray := ByteArray.em
   else
     repeatByte (n - 1) byte (out.push byte)
 
+private def compress (data : ByteArray) : IO ByteArray := do
+  let some bytes := Zlib.Gzip.compress data
+    | throw (IO.userError "gzip compression failed")
+  return bytes
+
 def roundTrip (label : String) (data : ByteArray) : IO Unit := do
-  let compressed := Zlib.Gzip.compress data
+  let compressed ← compress data
   expect (compressed.size >= 2) s!"{label}: compressed output too short"
   expect (compressed[0]! == 0x1f && compressed[1]! == 0x8b)
     s!"{label}: missing gzip magic bytes"
@@ -29,26 +34,44 @@ def main : IO Unit := do
   roundTrip "1MiB repetitive" oneMiB
 
   -- Repetitive data should actually compress.
-  expect ((Zlib.Gzip.compress oneMiB).size < 1048576 / 100)
+  let compressed ← compress oneMiB
+  expect (compressed.size < 1048576 / 100)
     "1MiB of 'a' should compress well"
+
+  let a ← compress "A".toUTF8
+  let b ← compress "B".toUTF8
+  let empty ← compress .empty
+  expect (Zlib.Gzip.decompress (a ++ b) 2 == some "AB".toUTF8)
+    "concatenated gzip members must all be decoded"
+  expect (Zlib.Gzip.decompress (a ++ b) 1 |>.isNone)
+    "inflation limit applies across members"
+  expect (Zlib.Gzip.decompress (a ++ empty) 1 == some "A".toUTF8 &&
+          Zlib.Gzip.decompress empty 0 == some ByteArray.empty)
+    "an exact fit must allow empty members"
+  expect (Zlib.Gzip.decompress (a ++ "garbage".toUTF8) 32 |>.isNone)
+    "reject non-member suffix"
+  expect (Zlib.Gzip.decompress (a ++ b.extract 0 (b.size - 1)) 32 |>.isNone)
+    "reject truncated second member"
+  expect (Zlib.Gzip.compress oneMiB 1 |>.isNone)
+    "a failed deflate must not produce a successful empty or partial result"
 
   -- Corrupt input is rejected.
   expect (Zlib.Gzip.decompress (ByteArray.mk #[0xde, 0xad, 0xbe, 0xef]) 4096 |>.isNone)
     "corrupt input should decompress to none"
-  let truncated := (Zlib.Gzip.compress oneMiB).extract 0 10
+  let truncated := compressed.extract 0 10
   expect (Zlib.Gzip.decompress truncated 4194304 |>.isNone)
     "truncated input should decompress to none"
 
   -- Decompression-bomb guard: 1MiB of zeros capped at 1000 bytes.
   let zeros := repeatByte 1048576 0
-  expect (Zlib.Gzip.decompress (Zlib.Gzip.compress zeros) 1000 |>.isNone)
+  expect (Zlib.Gzip.decompress (← compress zeros) 1000 |>.isNone)
     "maxLen guard should reject oversized inflation"
-  expect (Zlib.Gzip.decompress (Zlib.Gzip.compress zeros) 1048576 |>.isSome)
+  expect (Zlib.Gzip.decompress (← compress zeros) 1048576 |>.isSome)
     "exact maxLen should be accepted"
 
   -- gRPC framing integration: compressed message round-trip.
   let payload := repeatByte 4096 0x7a
-  let framed := Zlib.Gzip.compress payload
+  let framed ← compress payload
   let message : Message := { compressed := .compressed, data := framed }
   match Message.decompress true 4194304 message with
   | .ok restored =>
@@ -82,6 +105,17 @@ def main : IO Unit := do
     "small messages should stay identity"
   expect ((Message.gzipped payload).compressed == .compressed)
     "large messages should be gzip-compressed"
+
+  -- Force the production output budget to run out on incompressible data.
+  let mut seed : UInt32 := 7
+  let mut random := ByteArray.empty
+  for _ in [:4096] do
+    seed := seed * 1664525 + 1013904223
+    random := random.push (seed >>> 24).toUInt8
+  expect (Zlib.Gzip.compress random 4095 |>.isNone) "fixture unexpectedly compressed"
+  let fallback := Message.gzipped random
+  expect (fallback.compressed == .identity && fallback.data == random)
+    "compression failure must preserve the entire identity payload"
 
   -- _root_.Http2.Header helpers.
   expect (Headers.acceptedEncodings == "identity,gzip")

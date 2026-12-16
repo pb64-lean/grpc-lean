@@ -47,8 +47,8 @@ partial def google.protobuf.Duration.builder : google.protobuf.Duration → _roo
   let m ← google.protobuf.Duration.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.Duration.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.Duration := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.Duration), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.Duration × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.Duration.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.Duration) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.Duration := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.Duration × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -72,6 +72,9 @@ partial def google.protobuf.Duration.fromMessageWithOptions : Protobuf.Encoding.
   let seen := acc.2
   return st
 
+partial def google.protobuf.Duration.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.Duration := fun options depth =>
+  google.protobuf.Duration.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.Duration.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.Duration :=
   google.protobuf.Duration.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -81,12 +84,8 @@ partial def google.protobuf.Duration.merge : google.protobuf.Duration → google
     nanos := if (b.nanos == 0) then a.nanos else b.nanos
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.Duration.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.Duration) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.Duration.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.Duration.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.Duration.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.Duration) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.Duration.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.Duration.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.Duration) :=
   google.protobuf.Duration.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -121,7 +120,7 @@ partial def google.protobuf.Duration.decode : _root_.ByteArray → _root_.Except
 end
 
 def google.protobuf.Duration.has_seconds (m : google.protobuf.Duration) : _root_.Bool :=
-  m.seconds != _root_.Inhabited.default
+  !(m.seconds == 0)
 
 def google.protobuf.Duration.has_nanos (m : google.protobuf.Duration) : _root_.Bool :=
-  m.nanos != _root_.Inhabited.default
+  !(m.nanos == 0)

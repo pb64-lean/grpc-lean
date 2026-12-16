@@ -66,6 +66,14 @@ Each `.proto` file becomes one Lean module. Names follow the schema: package
 Every message also carries `«Unknown.Fields»`, so fields the schema does not
 declare survive a decode and re-encode.
 
+At the wire level, `ProtoVal.LEN` holds a `ByteSlice`. Nested messages and
+packed fields read bounded regions of the original input without copying.
+An unknown LEN field retains that input while the slice is live. Generated
+`bytes` fields still return `ByteArray`. For low-level code, `open Protobuf.Encoding`
+allows `.LEN bytes` to accept a `ByteArray` through a scoped coercion. Otherwise,
+use `Protobuf.Encoding.ProtoVal.LEN bytes.toByteSlice`. Use `slice.toByteArray`
+to copy just the payload, or `value.isLEN?` to obtain `Option ByteArray`.
+
 For a message `T` the generator emits `T.encode`, `T.decode`, their
 `WithOptions` forms, `T.merge`, `T.«Default.Value»`, an `Inhabited` instance,
 presence predicates `T.has_<field>`, and `T.<field>D` readers that return the

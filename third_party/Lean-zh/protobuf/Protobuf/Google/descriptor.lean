@@ -1269,8 +1269,8 @@ partial def google.protobuf.FieldOptions.EditionDefault.builder : google.protobu
   let m ← google.protobuf.FieldOptions.EditionDefault.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.FieldOptions.EditionDefault.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FieldOptions.EditionDefault := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.FieldOptions.EditionDefault), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.FieldOptions.EditionDefault × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.FieldOptions.EditionDefault.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.FieldOptions.EditionDefault) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FieldOptions.EditionDefault := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.FieldOptions.EditionDefault × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -1290,6 +1290,9 @@ partial def google.protobuf.FieldOptions.EditionDefault.fromMessageWithOptions :
   let seen := acc.2
   return st
 
+partial def google.protobuf.FieldOptions.EditionDefault.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FieldOptions.EditionDefault := fun options depth =>
+  google.protobuf.FieldOptions.EditionDefault.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.FieldOptions.EditionDefault.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FieldOptions.EditionDefault :=
   google.protobuf.FieldOptions.EditionDefault.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -1299,12 +1302,8 @@ partial def google.protobuf.FieldOptions.EditionDefault.merge : google.protobuf.
     value := b.value <|> a.value
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.FieldOptions.EditionDefault.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FieldOptions.EditionDefault) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.FieldOptions.EditionDefault.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.FieldOptions.EditionDefault.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.FieldOptions.EditionDefault.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FieldOptions.EditionDefault) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FieldOptions.EditionDefault.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.FieldOptions.EditionDefault.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FieldOptions.EditionDefault) :=
   google.protobuf.FieldOptions.EditionDefault.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -1407,8 +1406,8 @@ partial def google.protobuf.FeatureSet.builder : google.protobuf.FeatureSet → 
   let m ← google.protobuf.FeatureSet.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.FeatureSet.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FeatureSet := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.FeatureSet), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.FeatureSet × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.FeatureSet.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.FeatureSet) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FeatureSet := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.FeatureSet × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -1452,6 +1451,9 @@ partial def google.protobuf.FeatureSet.fromMessageWithOptions : Protobuf.Encodin
   let seen := acc.2
   return st
 
+partial def google.protobuf.FeatureSet.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FeatureSet := fun options depth =>
+  google.protobuf.FeatureSet.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.FeatureSet.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FeatureSet :=
   google.protobuf.FeatureSet.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -1467,12 +1469,8 @@ partial def google.protobuf.FeatureSet.merge : google.protobuf.FeatureSet → go
     default_symbol_visibility := b.default_symbol_visibility <|> a.default_symbol_visibility
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.FeatureSet.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FeatureSet) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.FeatureSet.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.FeatureSet.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.FeatureSet.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FeatureSet) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FeatureSet.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.FeatureSet.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FeatureSet) :=
   google.protobuf.FeatureSet.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -1599,8 +1597,8 @@ partial def google.protobuf.FieldOptions.FeatureSupport.builder : google.protobu
   let m ← google.protobuf.FieldOptions.FeatureSupport.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.FieldOptions.FeatureSupport.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FieldOptions.FeatureSupport := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.FieldOptions.FeatureSupport), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.FieldOptions.FeatureSupport × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.FieldOptions.FeatureSupport.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.FieldOptions.FeatureSupport) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FieldOptions.FeatureSupport := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.FieldOptions.FeatureSupport × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -1628,6 +1626,9 @@ partial def google.protobuf.FieldOptions.FeatureSupport.fromMessageWithOptions :
   let seen := acc.2
   return st
 
+partial def google.protobuf.FieldOptions.FeatureSupport.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FieldOptions.FeatureSupport := fun options depth =>
+  google.protobuf.FieldOptions.FeatureSupport.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.FieldOptions.FeatureSupport.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FieldOptions.FeatureSupport :=
   google.protobuf.FieldOptions.FeatureSupport.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -1639,12 +1640,8 @@ partial def google.protobuf.FieldOptions.FeatureSupport.merge : google.protobuf.
     edition_removed := b.edition_removed <|> a.edition_removed
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.FieldOptions.FeatureSupport.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FieldOptions.FeatureSupport) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.FieldOptions.FeatureSupport.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.FieldOptions.FeatureSupport.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.FieldOptions.FeatureSupport.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FieldOptions.FeatureSupport) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FieldOptions.FeatureSupport.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.FieldOptions.FeatureSupport.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FieldOptions.FeatureSupport) :=
   google.protobuf.FieldOptions.FeatureSupport.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -1741,8 +1738,8 @@ partial def google.protobuf.UninterpretedOption.NamePart.builder : google.protob
   let m ← google.protobuf.UninterpretedOption.NamePart.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.UninterpretedOption.NamePart.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.UninterpretedOption.NamePart := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.UninterpretedOption.NamePart), _root_.Array.replicate 2 _root_.Bool.false) : (google.protobuf.UninterpretedOption.NamePart × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.UninterpretedOption.NamePart.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.UninterpretedOption.NamePart) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.UninterpretedOption.NamePart := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 2 previous.isSome) : (google.protobuf.UninterpretedOption.NamePart × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -1770,6 +1767,9 @@ partial def google.protobuf.UninterpretedOption.NamePart.fromMessageWithOptions 
     _root_.MonadExcept.throw (Protobuf.Encoding.ProtoError.missingRequiredField "required field `google.protobuf.UninterpretedOption.NamePart.is_extension` is missing when decoding the message")
   return st
 
+partial def google.protobuf.UninterpretedOption.NamePart.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.UninterpretedOption.NamePart := fun options depth =>
+  google.protobuf.UninterpretedOption.NamePart.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.UninterpretedOption.NamePart.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.UninterpretedOption.NamePart :=
   google.protobuf.UninterpretedOption.NamePart.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -1779,12 +1779,8 @@ partial def google.protobuf.UninterpretedOption.NamePart.merge : google.protobuf
     is_extension := b.is_extension
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.UninterpretedOption.NamePart.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.UninterpretedOption.NamePart) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.UninterpretedOption.NamePart.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.UninterpretedOption.NamePart.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.UninterpretedOption.NamePart.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.UninterpretedOption.NamePart) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.UninterpretedOption.NamePart.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.UninterpretedOption.NamePart.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.UninterpretedOption.NamePart) :=
   google.protobuf.UninterpretedOption.NamePart.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -1878,8 +1874,8 @@ partial def google.protobuf.UninterpretedOption.builder : google.protobuf.Uninte
   let m ← google.protobuf.UninterpretedOption.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.UninterpretedOption.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.UninterpretedOption := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.UninterpretedOption), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.UninterpretedOption × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.UninterpretedOption.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.UninterpretedOption) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.UninterpretedOption := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.UninterpretedOption × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -1919,6 +1915,9 @@ partial def google.protobuf.UninterpretedOption.fromMessageWithOptions : Protobu
   let seen := acc.2
   return st
 
+partial def google.protobuf.UninterpretedOption.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.UninterpretedOption := fun options depth =>
+  google.protobuf.UninterpretedOption.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.UninterpretedOption.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.UninterpretedOption :=
   google.protobuf.UninterpretedOption.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -1933,12 +1932,8 @@ partial def google.protobuf.UninterpretedOption.merge : google.protobuf.Uninterp
     aggregate_value := b.aggregate_value <|> a.aggregate_value
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.UninterpretedOption.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.UninterpretedOption) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.UninterpretedOption.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.UninterpretedOption.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.UninterpretedOption.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.UninterpretedOption) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.UninterpretedOption.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.UninterpretedOption.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.UninterpretedOption) :=
   google.protobuf.UninterpretedOption.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -2086,8 +2081,8 @@ partial def google.protobuf.FieldOptions.builder : google.protobuf.FieldOptions 
   let m ← google.protobuf.FieldOptions.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.FieldOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FieldOptions := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.FieldOptions), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.FieldOptions × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.FieldOptions.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.FieldOptions) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FieldOptions := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.FieldOptions × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -2139,12 +2134,12 @@ partial def google.protobuf.FieldOptions.fromMessageWithOptions : Protobuf.Encod
         return ({ st with edition_defaults := st.edition_defaults ++ values }, seen)) unknown
     else if r.fieldNum == 21 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.FeatureSet.decoderWithOptions? options depth recordMsg 21
-        return ({ st with features := Protobuf.Encoding.Generated.mergeOption google.protobuf.FeatureSet.merge st.features value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FeatureSet.«_pb$decodeInto» options depth recordMsg 21 st.features
+        return ({ st with features := value }, seen)) unknown
     else if r.fieldNum == 22 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.FieldOptions.FeatureSupport.decoderWithOptions? options depth recordMsg 22
-        return ({ st with feature_support := Protobuf.Encoding.Generated.mergeOption google.protobuf.FieldOptions.FeatureSupport.merge st.feature_support value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FieldOptions.FeatureSupport.«_pb$decodeInto» options depth recordMsg 22 st.feature_support
+        return ({ st with feature_support := value }, seen)) unknown
     else if r.fieldNum == 999 then
       Protobuf.Encoding.Generated.orUnknown (do
         let values ← google.protobuf.UninterpretedOption.decoderRepWithOptions options depth recordMsg 999
@@ -2154,6 +2149,9 @@ partial def google.protobuf.FieldOptions.fromMessageWithOptions : Protobuf.Encod
   let st := acc.1
   let seen := acc.2
   return st
+
+partial def google.protobuf.FieldOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FieldOptions := fun options depth =>
+  google.protobuf.FieldOptions.«_pb$decodeInto» options depth _root_.Option.none
 
 partial def google.protobuf.FieldOptions.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FieldOptions :=
   google.protobuf.FieldOptions.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
@@ -2176,12 +2174,8 @@ partial def google.protobuf.FieldOptions.merge : google.protobuf.FieldOptions �
     uninterpreted_option := a.uninterpreted_option ++ b.uninterpreted_option
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.FieldOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FieldOptions) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.FieldOptions.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.FieldOptions.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.FieldOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FieldOptions) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FieldOptions.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.FieldOptions.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FieldOptions) :=
   google.protobuf.FieldOptions.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -2358,8 +2352,8 @@ partial def google.protobuf.FieldDescriptorProto.builder : google.protobuf.Field
   let m ← google.protobuf.FieldDescriptorProto.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.FieldDescriptorProto.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FieldDescriptorProto := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.FieldDescriptorProto), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.FieldDescriptorProto × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.FieldDescriptorProto.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.FieldDescriptorProto) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FieldDescriptorProto := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.FieldDescriptorProto × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -2403,8 +2397,8 @@ partial def google.protobuf.FieldDescriptorProto.fromMessageWithOptions : Protob
         return ({ st with json_name := value? }, seen)) unknown
     else if r.fieldNum == 8 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.FieldOptions.decoderWithOptions? options depth recordMsg 8
-        return ({ st with options := Protobuf.Encoding.Generated.mergeOption google.protobuf.FieldOptions.merge st.options value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FieldOptions.«_pb$decodeInto» options depth recordMsg 8 st.options
+        return ({ st with options := value }, seen)) unknown
     else if r.fieldNum == 17 then
       Protobuf.Encoding.Generated.orUnknown (do
         let value? ← Protobuf.Encoding.Message.getBool? recordMsg 17
@@ -2414,6 +2408,9 @@ partial def google.protobuf.FieldDescriptorProto.fromMessageWithOptions : Protob
   let st := acc.1
   let seen := acc.2
   return st
+
+partial def google.protobuf.FieldDescriptorProto.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FieldDescriptorProto := fun options depth =>
+  google.protobuf.FieldDescriptorProto.«_pb$decodeInto» options depth _root_.Option.none
 
 partial def google.protobuf.FieldDescriptorProto.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FieldDescriptorProto :=
   google.protobuf.FieldDescriptorProto.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
@@ -2433,12 +2430,8 @@ partial def google.protobuf.FieldDescriptorProto.merge : google.protobuf.FieldDe
     proto3_optional := b.proto3_optional <|> a.proto3_optional
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.FieldDescriptorProto.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FieldDescriptorProto) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.FieldDescriptorProto.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.FieldDescriptorProto.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.FieldDescriptorProto.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FieldDescriptorProto) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FieldDescriptorProto.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.FieldDescriptorProto.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FieldDescriptorProto) :=
   google.protobuf.FieldDescriptorProto.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -2586,8 +2579,8 @@ partial def google.protobuf.EnumValueOptions.builder : google.protobuf.EnumValue
   let m ← google.protobuf.EnumValueOptions.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.EnumValueOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumValueOptions := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.EnumValueOptions), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.EnumValueOptions × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.EnumValueOptions.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.EnumValueOptions) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumValueOptions := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.EnumValueOptions × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -2599,16 +2592,16 @@ partial def google.protobuf.EnumValueOptions.fromMessageWithOptions : Protobuf.E
         return ({ st with deprecated := value? }, seen)) unknown
     else if r.fieldNum == 2 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.FeatureSet.decoderWithOptions? options depth recordMsg 2
-        return ({ st with features := Protobuf.Encoding.Generated.mergeOption google.protobuf.FeatureSet.merge st.features value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FeatureSet.«_pb$decodeInto» options depth recordMsg 2 st.features
+        return ({ st with features := value }, seen)) unknown
     else if r.fieldNum == 3 then
       Protobuf.Encoding.Generated.orUnknown (do
         let value? ← Protobuf.Encoding.Message.getBool? recordMsg 3
         return ({ st with debug_redact := value? }, seen)) unknown
     else if r.fieldNum == 4 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.FieldOptions.FeatureSupport.decoderWithOptions? options depth recordMsg 4
-        return ({ st with feature_support := Protobuf.Encoding.Generated.mergeOption google.protobuf.FieldOptions.FeatureSupport.merge st.feature_support value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FieldOptions.FeatureSupport.«_pb$decodeInto» options depth recordMsg 4 st.feature_support
+        return ({ st with feature_support := value }, seen)) unknown
     else if r.fieldNum == 999 then
       Protobuf.Encoding.Generated.orUnknown (do
         let values ← google.protobuf.UninterpretedOption.decoderRepWithOptions options depth recordMsg 999
@@ -2618,6 +2611,9 @@ partial def google.protobuf.EnumValueOptions.fromMessageWithOptions : Protobuf.E
   let st := acc.1
   let seen := acc.2
   return st
+
+partial def google.protobuf.EnumValueOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumValueOptions := fun options depth =>
+  google.protobuf.EnumValueOptions.«_pb$decodeInto» options depth _root_.Option.none
 
 partial def google.protobuf.EnumValueOptions.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumValueOptions :=
   google.protobuf.EnumValueOptions.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
@@ -2631,12 +2627,8 @@ partial def google.protobuf.EnumValueOptions.merge : google.protobuf.EnumValueOp
     uninterpreted_option := a.uninterpreted_option ++ b.uninterpreted_option
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.EnumValueOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.EnumValueOptions) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.EnumValueOptions.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.EnumValueOptions.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.EnumValueOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.EnumValueOptions) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.EnumValueOptions.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.EnumValueOptions.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.EnumValueOptions) :=
   google.protobuf.EnumValueOptions.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -2739,8 +2731,8 @@ partial def google.protobuf.EnumValueDescriptorProto.builder : google.protobuf.E
   let m ← google.protobuf.EnumValueDescriptorProto.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.EnumValueDescriptorProto.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumValueDescriptorProto := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.EnumValueDescriptorProto), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.EnumValueDescriptorProto × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.EnumValueDescriptorProto.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.EnumValueDescriptorProto) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumValueDescriptorProto := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.EnumValueDescriptorProto × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -2756,13 +2748,16 @@ partial def google.protobuf.EnumValueDescriptorProto.fromMessageWithOptions : Pr
         return ({ st with number := value? }, seen)) unknown
     else if r.fieldNum == 3 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.EnumValueOptions.decoderWithOptions? options depth recordMsg 3
-        return ({ st with options := Protobuf.Encoding.Generated.mergeOption google.protobuf.EnumValueOptions.merge st.options value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.EnumValueOptions.«_pb$decodeInto» options depth recordMsg 3 st.options
+        return ({ st with options := value }, seen)) unknown
     else
       _root_.Pure.pure (unknown ())
   let st := acc.1
   let seen := acc.2
   return st
+
+partial def google.protobuf.EnumValueDescriptorProto.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumValueDescriptorProto := fun options depth =>
+  google.protobuf.EnumValueDescriptorProto.«_pb$decodeInto» options depth _root_.Option.none
 
 partial def google.protobuf.EnumValueDescriptorProto.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumValueDescriptorProto :=
   google.protobuf.EnumValueDescriptorProto.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
@@ -2774,12 +2769,8 @@ partial def google.protobuf.EnumValueDescriptorProto.merge : google.protobuf.Enu
     options := Protobuf.Encoding.Generated.mergeOption google.protobuf.EnumValueOptions.merge a.options b.options
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.EnumValueDescriptorProto.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.EnumValueDescriptorProto) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.EnumValueDescriptorProto.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.EnumValueDescriptorProto.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.EnumValueDescriptorProto.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.EnumValueDescriptorProto) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.EnumValueDescriptorProto.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.EnumValueDescriptorProto.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.EnumValueDescriptorProto) :=
   google.protobuf.EnumValueDescriptorProto.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -2879,8 +2870,8 @@ partial def google.protobuf.EnumOptions.builder : google.protobuf.EnumOptions �
   let m ← google.protobuf.EnumOptions.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.EnumOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumOptions := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.EnumOptions), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.EnumOptions × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.EnumOptions.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.EnumOptions) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumOptions := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.EnumOptions × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -2900,8 +2891,8 @@ partial def google.protobuf.EnumOptions.fromMessageWithOptions : Protobuf.Encodi
         return ({ st with deprecated_legacy_json_field_conflicts := value? }, seen)) unknown
     else if r.fieldNum == 7 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.FeatureSet.decoderWithOptions? options depth recordMsg 7
-        return ({ st with features := Protobuf.Encoding.Generated.mergeOption google.protobuf.FeatureSet.merge st.features value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FeatureSet.«_pb$decodeInto» options depth recordMsg 7 st.features
+        return ({ st with features := value }, seen)) unknown
     else if r.fieldNum == 999 then
       Protobuf.Encoding.Generated.orUnknown (do
         let values ← google.protobuf.UninterpretedOption.decoderRepWithOptions options depth recordMsg 999
@@ -2911,6 +2902,9 @@ partial def google.protobuf.EnumOptions.fromMessageWithOptions : Protobuf.Encodi
   let st := acc.1
   let seen := acc.2
   return st
+
+partial def google.protobuf.EnumOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumOptions := fun options depth =>
+  google.protobuf.EnumOptions.«_pb$decodeInto» options depth _root_.Option.none
 
 partial def google.protobuf.EnumOptions.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumOptions :=
   google.protobuf.EnumOptions.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
@@ -2924,12 +2918,8 @@ partial def google.protobuf.EnumOptions.merge : google.protobuf.EnumOptions → 
     uninterpreted_option := a.uninterpreted_option ++ b.uninterpreted_option
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.EnumOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.EnumOptions) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.EnumOptions.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.EnumOptions.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.EnumOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.EnumOptions) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.EnumOptions.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.EnumOptions.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.EnumOptions) :=
   google.protobuf.EnumOptions.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -3031,8 +3021,8 @@ partial def google.protobuf.EnumDescriptorProto.EnumReservedRange.builder : goog
   let m ← google.protobuf.EnumDescriptorProto.EnumReservedRange.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.EnumDescriptorProto.EnumReservedRange.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumDescriptorProto.EnumReservedRange := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.EnumDescriptorProto.EnumReservedRange), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.EnumDescriptorProto.EnumReservedRange × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.EnumDescriptorProto.EnumReservedRange.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.EnumDescriptorProto.EnumReservedRange) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumDescriptorProto.EnumReservedRange := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.EnumDescriptorProto.EnumReservedRange × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -3052,6 +3042,9 @@ partial def google.protobuf.EnumDescriptorProto.EnumReservedRange.fromMessageWit
   let seen := acc.2
   return st
 
+partial def google.protobuf.EnumDescriptorProto.EnumReservedRange.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumDescriptorProto.EnumReservedRange := fun options depth =>
+  google.protobuf.EnumDescriptorProto.EnumReservedRange.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.EnumDescriptorProto.EnumReservedRange.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumDescriptorProto.EnumReservedRange :=
   google.protobuf.EnumDescriptorProto.EnumReservedRange.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -3061,12 +3054,8 @@ partial def google.protobuf.EnumDescriptorProto.EnumReservedRange.merge : google
     «end» := b.«end» <|> a.«end»
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.EnumDescriptorProto.EnumReservedRange.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.EnumDescriptorProto.EnumReservedRange) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.EnumDescriptorProto.EnumReservedRange.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.EnumDescriptorProto.EnumReservedRange.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.EnumDescriptorProto.EnumReservedRange.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.EnumDescriptorProto.EnumReservedRange) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.EnumDescriptorProto.EnumReservedRange.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.EnumDescriptorProto.EnumReservedRange.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.EnumDescriptorProto.EnumReservedRange) :=
   google.protobuf.EnumDescriptorProto.EnumReservedRange.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -3163,8 +3152,8 @@ partial def google.protobuf.EnumDescriptorProto.builder : google.protobuf.EnumDe
   let m ← google.protobuf.EnumDescriptorProto.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.EnumDescriptorProto.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumDescriptorProto := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.EnumDescriptorProto), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.EnumDescriptorProto × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.EnumDescriptorProto.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.EnumDescriptorProto) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumDescriptorProto := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.EnumDescriptorProto × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -3180,8 +3169,8 @@ partial def google.protobuf.EnumDescriptorProto.fromMessageWithOptions : Protobu
         return ({ st with value := st.value ++ values }, seen)) unknown
     else if r.fieldNum == 3 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.EnumOptions.decoderWithOptions? options depth recordMsg 3
-        return ({ st with options := Protobuf.Encoding.Generated.mergeOption google.protobuf.EnumOptions.merge st.options value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.EnumOptions.«_pb$decodeInto» options depth recordMsg 3 st.options
+        return ({ st with options := value }, seen)) unknown
     else if r.fieldNum == 4 then
       Protobuf.Encoding.Generated.orUnknown (do
         let values ← google.protobuf.EnumDescriptorProto.EnumReservedRange.decoderRepWithOptions options depth recordMsg 4
@@ -3200,6 +3189,9 @@ partial def google.protobuf.EnumDescriptorProto.fromMessageWithOptions : Protobu
   let seen := acc.2
   return st
 
+partial def google.protobuf.EnumDescriptorProto.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumDescriptorProto := fun options depth =>
+  google.protobuf.EnumDescriptorProto.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.EnumDescriptorProto.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.EnumDescriptorProto :=
   google.protobuf.EnumDescriptorProto.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -3213,12 +3205,8 @@ partial def google.protobuf.EnumDescriptorProto.merge : google.protobuf.EnumDesc
     visibility := b.visibility <|> a.visibility
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.EnumDescriptorProto.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.EnumDescriptorProto) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.EnumDescriptorProto.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.EnumDescriptorProto.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.EnumDescriptorProto.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.EnumDescriptorProto) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.EnumDescriptorProto.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.EnumDescriptorProto.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.EnumDescriptorProto) :=
   google.protobuf.EnumDescriptorProto.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -3327,8 +3315,8 @@ partial def google.protobuf.ExtensionRangeOptions.Declaration.builder : google.p
   let m ← google.protobuf.ExtensionRangeOptions.Declaration.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.ExtensionRangeOptions.Declaration.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.ExtensionRangeOptions.Declaration := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.ExtensionRangeOptions.Declaration), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.ExtensionRangeOptions.Declaration × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.ExtensionRangeOptions.Declaration.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.ExtensionRangeOptions.Declaration) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.ExtensionRangeOptions.Declaration := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.ExtensionRangeOptions.Declaration × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -3360,6 +3348,9 @@ partial def google.protobuf.ExtensionRangeOptions.Declaration.fromMessageWithOpt
   let seen := acc.2
   return st
 
+partial def google.protobuf.ExtensionRangeOptions.Declaration.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.ExtensionRangeOptions.Declaration := fun options depth =>
+  google.protobuf.ExtensionRangeOptions.Declaration.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.ExtensionRangeOptions.Declaration.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.ExtensionRangeOptions.Declaration :=
   google.protobuf.ExtensionRangeOptions.Declaration.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -3372,12 +3363,8 @@ partial def google.protobuf.ExtensionRangeOptions.Declaration.merge : google.pro
     repeated := b.repeated <|> a.repeated
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.ExtensionRangeOptions.Declaration.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.ExtensionRangeOptions.Declaration) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.ExtensionRangeOptions.Declaration.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.ExtensionRangeOptions.Declaration.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.ExtensionRangeOptions.Declaration.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.ExtensionRangeOptions.Declaration) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.ExtensionRangeOptions.Declaration.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.ExtensionRangeOptions.Declaration.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.ExtensionRangeOptions.Declaration) :=
   google.protobuf.ExtensionRangeOptions.Declaration.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -3486,8 +3473,8 @@ partial def google.protobuf.ExtensionRangeOptions.builder : google.protobuf.Exte
   let m ← google.protobuf.ExtensionRangeOptions.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.ExtensionRangeOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.ExtensionRangeOptions := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.ExtensionRangeOptions), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.ExtensionRangeOptions × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.ExtensionRangeOptions.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.ExtensionRangeOptions) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.ExtensionRangeOptions := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.ExtensionRangeOptions × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -3503,8 +3490,8 @@ partial def google.protobuf.ExtensionRangeOptions.fromMessageWithOptions : Proto
         return ({ st with declaration := st.declaration ++ values }, seen)) unknown
     else if r.fieldNum == 50 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.FeatureSet.decoderWithOptions? options depth recordMsg 50
-        return ({ st with features := Protobuf.Encoding.Generated.mergeOption google.protobuf.FeatureSet.merge st.features value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FeatureSet.«_pb$decodeInto» options depth recordMsg 50 st.features
+        return ({ st with features := value }, seen)) unknown
     else if r.fieldNum == 3 then
       Protobuf.Encoding.Generated.orUnknown (do
         let value? ← google.protobuf.ExtensionRangeOptions.VerificationState.decoder? recordMsg 3
@@ -3514,6 +3501,9 @@ partial def google.protobuf.ExtensionRangeOptions.fromMessageWithOptions : Proto
   let st := acc.1
   let seen := acc.2
   return st
+
+partial def google.protobuf.ExtensionRangeOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.ExtensionRangeOptions := fun options depth =>
+  google.protobuf.ExtensionRangeOptions.«_pb$decodeInto» options depth _root_.Option.none
 
 partial def google.protobuf.ExtensionRangeOptions.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.ExtensionRangeOptions :=
   google.protobuf.ExtensionRangeOptions.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
@@ -3526,12 +3516,8 @@ partial def google.protobuf.ExtensionRangeOptions.merge : google.protobuf.Extens
     verification := b.verification <|> a.verification
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.ExtensionRangeOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.ExtensionRangeOptions) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.ExtensionRangeOptions.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.ExtensionRangeOptions.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.ExtensionRangeOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.ExtensionRangeOptions) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.ExtensionRangeOptions.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.ExtensionRangeOptions.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.ExtensionRangeOptions) :=
   google.protobuf.ExtensionRangeOptions.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -3625,8 +3611,8 @@ partial def google.protobuf.DescriptorProto.ExtensionRange.builder : google.prot
   let m ← google.protobuf.DescriptorProto.ExtensionRange.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.DescriptorProto.ExtensionRange.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.DescriptorProto.ExtensionRange := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.DescriptorProto.ExtensionRange), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.DescriptorProto.ExtensionRange × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.DescriptorProto.ExtensionRange.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.DescriptorProto.ExtensionRange) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.DescriptorProto.ExtensionRange := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.DescriptorProto.ExtensionRange × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -3642,13 +3628,16 @@ partial def google.protobuf.DescriptorProto.ExtensionRange.fromMessageWithOption
         return ({ st with «end» := value? }, seen)) unknown
     else if r.fieldNum == 3 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.ExtensionRangeOptions.decoderWithOptions? options depth recordMsg 3
-        return ({ st with options := Protobuf.Encoding.Generated.mergeOption google.protobuf.ExtensionRangeOptions.merge st.options value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.ExtensionRangeOptions.«_pb$decodeInto» options depth recordMsg 3 st.options
+        return ({ st with options := value }, seen)) unknown
     else
       _root_.Pure.pure (unknown ())
   let st := acc.1
   let seen := acc.2
   return st
+
+partial def google.protobuf.DescriptorProto.ExtensionRange.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.DescriptorProto.ExtensionRange := fun options depth =>
+  google.protobuf.DescriptorProto.ExtensionRange.«_pb$decodeInto» options depth _root_.Option.none
 
 partial def google.protobuf.DescriptorProto.ExtensionRange.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.DescriptorProto.ExtensionRange :=
   google.protobuf.DescriptorProto.ExtensionRange.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
@@ -3660,12 +3649,8 @@ partial def google.protobuf.DescriptorProto.ExtensionRange.merge : google.protob
     options := Protobuf.Encoding.Generated.mergeOption google.protobuf.ExtensionRangeOptions.merge a.options b.options
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.DescriptorProto.ExtensionRange.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.DescriptorProto.ExtensionRange) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.DescriptorProto.ExtensionRange.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.DescriptorProto.ExtensionRange.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.DescriptorProto.ExtensionRange.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.DescriptorProto.ExtensionRange) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.DescriptorProto.ExtensionRange.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.DescriptorProto.ExtensionRange.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.DescriptorProto.ExtensionRange) :=
   google.protobuf.DescriptorProto.ExtensionRange.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -3756,8 +3741,8 @@ partial def google.protobuf.OneofOptions.builder : google.protobuf.OneofOptions 
   let m ← google.protobuf.OneofOptions.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.OneofOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.OneofOptions := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.OneofOptions), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.OneofOptions × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.OneofOptions.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.OneofOptions) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.OneofOptions := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.OneofOptions × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -3765,8 +3750,8 @@ partial def google.protobuf.OneofOptions.fromMessageWithOptions : Protobuf.Encod
       ({ st with «Unknown.Fields» := Protobuf.Encoding.Generated.keepUnknown st.«Unknown.Fields» r }, seen)
     if r.fieldNum == 1 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.FeatureSet.decoderWithOptions? options depth recordMsg 1
-        return ({ st with features := Protobuf.Encoding.Generated.mergeOption google.protobuf.FeatureSet.merge st.features value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FeatureSet.«_pb$decodeInto» options depth recordMsg 1 st.features
+        return ({ st with features := value }, seen)) unknown
     else if r.fieldNum == 999 then
       Protobuf.Encoding.Generated.orUnknown (do
         let values ← google.protobuf.UninterpretedOption.decoderRepWithOptions options depth recordMsg 999
@@ -3777,6 +3762,9 @@ partial def google.protobuf.OneofOptions.fromMessageWithOptions : Protobuf.Encod
   let seen := acc.2
   return st
 
+partial def google.protobuf.OneofOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.OneofOptions := fun options depth =>
+  google.protobuf.OneofOptions.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.OneofOptions.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.OneofOptions :=
   google.protobuf.OneofOptions.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -3786,12 +3774,8 @@ partial def google.protobuf.OneofOptions.merge : google.protobuf.OneofOptions �
     uninterpreted_option := a.uninterpreted_option ++ b.uninterpreted_option
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.OneofOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.OneofOptions) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.OneofOptions.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.OneofOptions.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.OneofOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.OneofOptions) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.OneofOptions.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.OneofOptions.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.OneofOptions) :=
   google.protobuf.OneofOptions.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -3873,8 +3857,8 @@ partial def google.protobuf.OneofDescriptorProto.builder : google.protobuf.Oneof
   let m ← google.protobuf.OneofDescriptorProto.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.OneofDescriptorProto.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.OneofDescriptorProto := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.OneofDescriptorProto), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.OneofDescriptorProto × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.OneofDescriptorProto.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.OneofDescriptorProto) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.OneofDescriptorProto := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.OneofDescriptorProto × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -3886,13 +3870,16 @@ partial def google.protobuf.OneofDescriptorProto.fromMessageWithOptions : Protob
         return ({ st with name := value? }, seen)) unknown
     else if r.fieldNum == 2 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.OneofOptions.decoderWithOptions? options depth recordMsg 2
-        return ({ st with options := Protobuf.Encoding.Generated.mergeOption google.protobuf.OneofOptions.merge st.options value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.OneofOptions.«_pb$decodeInto» options depth recordMsg 2 st.options
+        return ({ st with options := value }, seen)) unknown
     else
       _root_.Pure.pure (unknown ())
   let st := acc.1
   let seen := acc.2
   return st
+
+partial def google.protobuf.OneofDescriptorProto.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.OneofDescriptorProto := fun options depth =>
+  google.protobuf.OneofDescriptorProto.«_pb$decodeInto» options depth _root_.Option.none
 
 partial def google.protobuf.OneofDescriptorProto.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.OneofDescriptorProto :=
   google.protobuf.OneofDescriptorProto.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
@@ -3903,12 +3890,8 @@ partial def google.protobuf.OneofDescriptorProto.merge : google.protobuf.OneofDe
     options := Protobuf.Encoding.Generated.mergeOption google.protobuf.OneofOptions.merge a.options b.options
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.OneofDescriptorProto.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.OneofDescriptorProto) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.OneofDescriptorProto.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.OneofDescriptorProto.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.OneofDescriptorProto.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.OneofDescriptorProto) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.OneofDescriptorProto.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.OneofDescriptorProto.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.OneofDescriptorProto) :=
   google.protobuf.OneofDescriptorProto.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -4008,8 +3991,8 @@ partial def google.protobuf.MessageOptions.builder : google.protobuf.MessageOpti
   let m ← google.protobuf.MessageOptions.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.MessageOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.MessageOptions := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.MessageOptions), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.MessageOptions × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.MessageOptions.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.MessageOptions) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.MessageOptions := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.MessageOptions × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -4037,8 +4020,8 @@ partial def google.protobuf.MessageOptions.fromMessageWithOptions : Protobuf.Enc
         return ({ st with deprecated_legacy_json_field_conflicts := value? }, seen)) unknown
     else if r.fieldNum == 12 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.FeatureSet.decoderWithOptions? options depth recordMsg 12
-        return ({ st with features := Protobuf.Encoding.Generated.mergeOption google.protobuf.FeatureSet.merge st.features value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FeatureSet.«_pb$decodeInto» options depth recordMsg 12 st.features
+        return ({ st with features := value }, seen)) unknown
     else if r.fieldNum == 999 then
       Protobuf.Encoding.Generated.orUnknown (do
         let values ← google.protobuf.UninterpretedOption.decoderRepWithOptions options depth recordMsg 999
@@ -4048,6 +4031,9 @@ partial def google.protobuf.MessageOptions.fromMessageWithOptions : Protobuf.Enc
   let st := acc.1
   let seen := acc.2
   return st
+
+partial def google.protobuf.MessageOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.MessageOptions := fun options depth =>
+  google.protobuf.MessageOptions.«_pb$decodeInto» options depth _root_.Option.none
 
 partial def google.protobuf.MessageOptions.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.MessageOptions :=
   google.protobuf.MessageOptions.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
@@ -4063,12 +4049,8 @@ partial def google.protobuf.MessageOptions.merge : google.protobuf.MessageOption
     uninterpreted_option := a.uninterpreted_option ++ b.uninterpreted_option
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.MessageOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.MessageOptions) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.MessageOptions.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.MessageOptions.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.MessageOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.MessageOptions) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.MessageOptions.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.MessageOptions.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.MessageOptions) :=
   google.protobuf.MessageOptions.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -4182,8 +4164,8 @@ partial def google.protobuf.DescriptorProto.ReservedRange.builder : google.proto
   let m ← google.protobuf.DescriptorProto.ReservedRange.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.DescriptorProto.ReservedRange.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.DescriptorProto.ReservedRange := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.DescriptorProto.ReservedRange), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.DescriptorProto.ReservedRange × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.DescriptorProto.ReservedRange.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.DescriptorProto.ReservedRange) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.DescriptorProto.ReservedRange := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.DescriptorProto.ReservedRange × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -4203,6 +4185,9 @@ partial def google.protobuf.DescriptorProto.ReservedRange.fromMessageWithOptions
   let seen := acc.2
   return st
 
+partial def google.protobuf.DescriptorProto.ReservedRange.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.DescriptorProto.ReservedRange := fun options depth =>
+  google.protobuf.DescriptorProto.ReservedRange.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.DescriptorProto.ReservedRange.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.DescriptorProto.ReservedRange :=
   google.protobuf.DescriptorProto.ReservedRange.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -4212,12 +4197,8 @@ partial def google.protobuf.DescriptorProto.ReservedRange.merge : google.protobu
     «end» := b.«end» <|> a.«end»
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.DescriptorProto.ReservedRange.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.DescriptorProto.ReservedRange) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.DescriptorProto.ReservedRange.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.DescriptorProto.ReservedRange.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.DescriptorProto.ReservedRange.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.DescriptorProto.ReservedRange) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.DescriptorProto.ReservedRange.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.DescriptorProto.ReservedRange.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.DescriptorProto.ReservedRange) :=
   google.protobuf.DescriptorProto.ReservedRange.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -4329,8 +4310,8 @@ partial def google.protobuf.DescriptorProto.builder : google.protobuf.Descriptor
   let m ← google.protobuf.DescriptorProto.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.DescriptorProto.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.DescriptorProto := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.DescriptorProto), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.DescriptorProto × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.DescriptorProto.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.DescriptorProto) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.DescriptorProto := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.DescriptorProto × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -4366,8 +4347,8 @@ partial def google.protobuf.DescriptorProto.fromMessageWithOptions : Protobuf.En
         return ({ st with oneof_decl := st.oneof_decl ++ values }, seen)) unknown
     else if r.fieldNum == 7 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.MessageOptions.decoderWithOptions? options depth recordMsg 7
-        return ({ st with options := Protobuf.Encoding.Generated.mergeOption google.protobuf.MessageOptions.merge st.options value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.MessageOptions.«_pb$decodeInto» options depth recordMsg 7 st.options
+        return ({ st with options := value }, seen)) unknown
     else if r.fieldNum == 9 then
       Protobuf.Encoding.Generated.orUnknown (do
         let values ← google.protobuf.DescriptorProto.ReservedRange.decoderRepWithOptions options depth recordMsg 9
@@ -4385,6 +4366,9 @@ partial def google.protobuf.DescriptorProto.fromMessageWithOptions : Protobuf.En
   let st := acc.1
   let seen := acc.2
   return st
+
+partial def google.protobuf.DescriptorProto.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.DescriptorProto := fun options depth =>
+  google.protobuf.DescriptorProto.«_pb$decodeInto» options depth _root_.Option.none
 
 partial def google.protobuf.DescriptorProto.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.DescriptorProto :=
   google.protobuf.DescriptorProto.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
@@ -4404,12 +4388,8 @@ partial def google.protobuf.DescriptorProto.merge : google.protobuf.DescriptorPr
     visibility := b.visibility <|> a.visibility
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.DescriptorProto.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.DescriptorProto) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.DescriptorProto.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.DescriptorProto.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.DescriptorProto.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.DescriptorProto) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.DescriptorProto.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.DescriptorProto.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.DescriptorProto) :=
   google.protobuf.DescriptorProto.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -4530,8 +4510,8 @@ partial def google.protobuf.MethodOptions.builder : google.protobuf.MethodOption
   let m ← google.protobuf.MethodOptions.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.MethodOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.MethodOptions := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.MethodOptions), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.MethodOptions × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.MethodOptions.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.MethodOptions) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.MethodOptions := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.MethodOptions × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -4547,8 +4527,8 @@ partial def google.protobuf.MethodOptions.fromMessageWithOptions : Protobuf.Enco
         return ({ st with idempotency_level := value? }, seen)) unknown
     else if r.fieldNum == 35 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.FeatureSet.decoderWithOptions? options depth recordMsg 35
-        return ({ st with features := Protobuf.Encoding.Generated.mergeOption google.protobuf.FeatureSet.merge st.features value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FeatureSet.«_pb$decodeInto» options depth recordMsg 35 st.features
+        return ({ st with features := value }, seen)) unknown
     else if r.fieldNum == 999 then
       Protobuf.Encoding.Generated.orUnknown (do
         let values ← google.protobuf.UninterpretedOption.decoderRepWithOptions options depth recordMsg 999
@@ -4558,6 +4538,9 @@ partial def google.protobuf.MethodOptions.fromMessageWithOptions : Protobuf.Enco
   let st := acc.1
   let seen := acc.2
   return st
+
+partial def google.protobuf.MethodOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.MethodOptions := fun options depth =>
+  google.protobuf.MethodOptions.«_pb$decodeInto» options depth _root_.Option.none
 
 partial def google.protobuf.MethodOptions.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.MethodOptions :=
   google.protobuf.MethodOptions.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
@@ -4570,12 +4553,8 @@ partial def google.protobuf.MethodOptions.merge : google.protobuf.MethodOptions 
     uninterpreted_option := a.uninterpreted_option ++ b.uninterpreted_option
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.MethodOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.MethodOptions) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.MethodOptions.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.MethodOptions.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.MethodOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.MethodOptions) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.MethodOptions.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.MethodOptions.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.MethodOptions) :=
   google.protobuf.MethodOptions.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -4681,8 +4660,8 @@ partial def google.protobuf.MethodDescriptorProto.builder : google.protobuf.Meth
   let m ← google.protobuf.MethodDescriptorProto.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.MethodDescriptorProto.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.MethodDescriptorProto := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.MethodDescriptorProto), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.MethodDescriptorProto × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.MethodDescriptorProto.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.MethodDescriptorProto) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.MethodDescriptorProto := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.MethodDescriptorProto × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -4702,8 +4681,8 @@ partial def google.protobuf.MethodDescriptorProto.fromMessageWithOptions : Proto
         return ({ st with output_type := value? }, seen)) unknown
     else if r.fieldNum == 4 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.MethodOptions.decoderWithOptions? options depth recordMsg 4
-        return ({ st with options := Protobuf.Encoding.Generated.mergeOption google.protobuf.MethodOptions.merge st.options value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.MethodOptions.«_pb$decodeInto» options depth recordMsg 4 st.options
+        return ({ st with options := value }, seen)) unknown
     else if r.fieldNum == 5 then
       Protobuf.Encoding.Generated.orUnknown (do
         let value? ← Protobuf.Encoding.Message.getBool? recordMsg 5
@@ -4718,6 +4697,9 @@ partial def google.protobuf.MethodDescriptorProto.fromMessageWithOptions : Proto
   let seen := acc.2
   return st
 
+partial def google.protobuf.MethodDescriptorProto.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.MethodDescriptorProto := fun options depth =>
+  google.protobuf.MethodDescriptorProto.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.MethodDescriptorProto.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.MethodDescriptorProto :=
   google.protobuf.MethodDescriptorProto.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -4731,12 +4713,8 @@ partial def google.protobuf.MethodDescriptorProto.merge : google.protobuf.Method
     server_streaming := b.server_streaming <|> a.server_streaming
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.MethodDescriptorProto.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.MethodDescriptorProto) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.MethodDescriptorProto.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.MethodDescriptorProto.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.MethodDescriptorProto.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.MethodDescriptorProto) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.MethodDescriptorProto.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.MethodDescriptorProto.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.MethodDescriptorProto) :=
   google.protobuf.MethodDescriptorProto.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -4848,8 +4826,8 @@ partial def google.protobuf.ServiceOptions.builder : google.protobuf.ServiceOpti
   let m ← google.protobuf.ServiceOptions.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.ServiceOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.ServiceOptions := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.ServiceOptions), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.ServiceOptions × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.ServiceOptions.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.ServiceOptions) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.ServiceOptions := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.ServiceOptions × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -4857,8 +4835,8 @@ partial def google.protobuf.ServiceOptions.fromMessageWithOptions : Protobuf.Enc
       ({ st with «Unknown.Fields» := Protobuf.Encoding.Generated.keepUnknown st.«Unknown.Fields» r }, seen)
     if r.fieldNum == 34 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.FeatureSet.decoderWithOptions? options depth recordMsg 34
-        return ({ st with features := Protobuf.Encoding.Generated.mergeOption google.protobuf.FeatureSet.merge st.features value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FeatureSet.«_pb$decodeInto» options depth recordMsg 34 st.features
+        return ({ st with features := value }, seen)) unknown
     else if r.fieldNum == 33 then
       Protobuf.Encoding.Generated.orUnknown (do
         let value? ← Protobuf.Encoding.Message.getBool? recordMsg 33
@@ -4873,6 +4851,9 @@ partial def google.protobuf.ServiceOptions.fromMessageWithOptions : Protobuf.Enc
   let seen := acc.2
   return st
 
+partial def google.protobuf.ServiceOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.ServiceOptions := fun options depth =>
+  google.protobuf.ServiceOptions.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.ServiceOptions.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.ServiceOptions :=
   google.protobuf.ServiceOptions.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -4883,12 +4864,8 @@ partial def google.protobuf.ServiceOptions.merge : google.protobuf.ServiceOption
     uninterpreted_option := a.uninterpreted_option ++ b.uninterpreted_option
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.ServiceOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.ServiceOptions) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.ServiceOptions.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.ServiceOptions.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.ServiceOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.ServiceOptions) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.ServiceOptions.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.ServiceOptions.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.ServiceOptions) :=
   google.protobuf.ServiceOptions.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -4979,8 +4956,8 @@ partial def google.protobuf.ServiceDescriptorProto.builder : google.protobuf.Ser
   let m ← google.protobuf.ServiceDescriptorProto.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.ServiceDescriptorProto.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.ServiceDescriptorProto := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.ServiceDescriptorProto), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.ServiceDescriptorProto × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.ServiceDescriptorProto.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.ServiceDescriptorProto) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.ServiceDescriptorProto := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.ServiceDescriptorProto × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -4996,13 +4973,16 @@ partial def google.protobuf.ServiceDescriptorProto.fromMessageWithOptions : Prot
         return ({ st with method := st.method ++ values }, seen)) unknown
     else if r.fieldNum == 3 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.ServiceOptions.decoderWithOptions? options depth recordMsg 3
-        return ({ st with options := Protobuf.Encoding.Generated.mergeOption google.protobuf.ServiceOptions.merge st.options value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.ServiceOptions.«_pb$decodeInto» options depth recordMsg 3 st.options
+        return ({ st with options := value }, seen)) unknown
     else
       _root_.Pure.pure (unknown ())
   let st := acc.1
   let seen := acc.2
   return st
+
+partial def google.protobuf.ServiceDescriptorProto.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.ServiceDescriptorProto := fun options depth =>
+  google.protobuf.ServiceDescriptorProto.«_pb$decodeInto» options depth _root_.Option.none
 
 partial def google.protobuf.ServiceDescriptorProto.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.ServiceDescriptorProto :=
   google.protobuf.ServiceDescriptorProto.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
@@ -5014,12 +4994,8 @@ partial def google.protobuf.ServiceDescriptorProto.merge : google.protobuf.Servi
     options := Protobuf.Encoding.Generated.mergeOption google.protobuf.ServiceOptions.merge a.options b.options
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.ServiceDescriptorProto.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.ServiceDescriptorProto) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.ServiceDescriptorProto.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.ServiceDescriptorProto.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.ServiceDescriptorProto.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.ServiceDescriptorProto) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.ServiceDescriptorProto.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.ServiceDescriptorProto.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.ServiceDescriptorProto) :=
   google.protobuf.ServiceDescriptorProto.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -5164,8 +5140,8 @@ partial def google.protobuf.FileOptions.builder : google.protobuf.FileOptions �
   let m ← google.protobuf.FileOptions.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.FileOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FileOptions := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.FileOptions), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.FileOptions × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.FileOptions.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.FileOptions) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FileOptions := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.FileOptions × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -5249,8 +5225,8 @@ partial def google.protobuf.FileOptions.fromMessageWithOptions : Protobuf.Encodi
         return ({ st with ruby_package := value? }, seen)) unknown
     else if r.fieldNum == 50 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.FeatureSet.decoderWithOptions? options depth recordMsg 50
-        return ({ st with features := Protobuf.Encoding.Generated.mergeOption google.protobuf.FeatureSet.merge st.features value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FeatureSet.«_pb$decodeInto» options depth recordMsg 50 st.features
+        return ({ st with features := value }, seen)) unknown
     else if r.fieldNum == 999 then
       Protobuf.Encoding.Generated.orUnknown (do
         let values ← google.protobuf.UninterpretedOption.decoderRepWithOptions options depth recordMsg 999
@@ -5260,6 +5236,9 @@ partial def google.protobuf.FileOptions.fromMessageWithOptions : Protobuf.Encodi
   let st := acc.1
   let seen := acc.2
   return st
+
+partial def google.protobuf.FileOptions.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FileOptions := fun options depth =>
+  google.protobuf.FileOptions.«_pb$decodeInto» options depth _root_.Option.none
 
 partial def google.protobuf.FileOptions.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FileOptions :=
   google.protobuf.FileOptions.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
@@ -5289,12 +5268,8 @@ partial def google.protobuf.FileOptions.merge : google.protobuf.FileOptions → 
     uninterpreted_option := a.uninterpreted_option ++ b.uninterpreted_option
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.FileOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FileOptions) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.FileOptions.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.FileOptions.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.FileOptions.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FileOptions) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FileOptions.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.FileOptions.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FileOptions) :=
   google.protobuf.FileOptions.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -5501,8 +5476,8 @@ partial def google.protobuf.SourceCodeInfo.Location.builder : google.protobuf.So
   let m ← google.protobuf.SourceCodeInfo.Location.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.SourceCodeInfo.Location.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.SourceCodeInfo.Location := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.SourceCodeInfo.Location), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.SourceCodeInfo.Location × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.SourceCodeInfo.Location.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.SourceCodeInfo.Location) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.SourceCodeInfo.Location := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.SourceCodeInfo.Location × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -5534,6 +5509,9 @@ partial def google.protobuf.SourceCodeInfo.Location.fromMessageWithOptions : Pro
   let seen := acc.2
   return st
 
+partial def google.protobuf.SourceCodeInfo.Location.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.SourceCodeInfo.Location := fun options depth =>
+  google.protobuf.SourceCodeInfo.Location.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.SourceCodeInfo.Location.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.SourceCodeInfo.Location :=
   google.protobuf.SourceCodeInfo.Location.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -5546,12 +5524,8 @@ partial def google.protobuf.SourceCodeInfo.Location.merge : google.protobuf.Sour
     leading_detached_comments := a.leading_detached_comments ++ b.leading_detached_comments
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.SourceCodeInfo.Location.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.SourceCodeInfo.Location) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.SourceCodeInfo.Location.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.SourceCodeInfo.Location.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.SourceCodeInfo.Location.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.SourceCodeInfo.Location) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.SourceCodeInfo.Location.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.SourceCodeInfo.Location.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.SourceCodeInfo.Location) :=
   google.protobuf.SourceCodeInfo.Location.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -5642,8 +5616,8 @@ partial def google.protobuf.SourceCodeInfo.builder : google.protobuf.SourceCodeI
   let m ← google.protobuf.SourceCodeInfo.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.SourceCodeInfo.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.SourceCodeInfo := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.SourceCodeInfo), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.SourceCodeInfo × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.SourceCodeInfo.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.SourceCodeInfo) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.SourceCodeInfo := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.SourceCodeInfo × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -5659,6 +5633,9 @@ partial def google.protobuf.SourceCodeInfo.fromMessageWithOptions : Protobuf.Enc
   let seen := acc.2
   return st
 
+partial def google.protobuf.SourceCodeInfo.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.SourceCodeInfo := fun options depth =>
+  google.protobuf.SourceCodeInfo.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.SourceCodeInfo.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.SourceCodeInfo :=
   google.protobuf.SourceCodeInfo.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -5667,12 +5644,8 @@ partial def google.protobuf.SourceCodeInfo.merge : google.protobuf.SourceCodeInf
     location := a.location ++ b.location
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.SourceCodeInfo.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.SourceCodeInfo) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.SourceCodeInfo.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.SourceCodeInfo.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.SourceCodeInfo.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.SourceCodeInfo) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.SourceCodeInfo.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.SourceCodeInfo.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.SourceCodeInfo) :=
   google.protobuf.SourceCodeInfo.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -5790,8 +5763,8 @@ partial def google.protobuf.FileDescriptorProto.builder : google.protobuf.FileDe
   let m ← google.protobuf.FileDescriptorProto.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.FileDescriptorProto.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FileDescriptorProto := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.FileDescriptorProto), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.FileDescriptorProto × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.FileDescriptorProto.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.FileDescriptorProto) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FileDescriptorProto := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.FileDescriptorProto × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -5839,12 +5812,12 @@ partial def google.protobuf.FileDescriptorProto.fromMessageWithOptions : Protobu
         return ({ st with extension := st.extension ++ values }, seen)) unknown
     else if r.fieldNum == 8 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.FileOptions.decoderWithOptions? options depth recordMsg 8
-        return ({ st with options := Protobuf.Encoding.Generated.mergeOption google.protobuf.FileOptions.merge st.options value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FileOptions.«_pb$decodeInto» options depth recordMsg 8 st.options
+        return ({ st with options := value }, seen)) unknown
     else if r.fieldNum == 9 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.SourceCodeInfo.decoderWithOptions? options depth recordMsg 9
-        return ({ st with source_code_info := Protobuf.Encoding.Generated.mergeOption google.protobuf.SourceCodeInfo.merge st.source_code_info value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.SourceCodeInfo.«_pb$decodeInto» options depth recordMsg 9 st.source_code_info
+        return ({ st with source_code_info := value }, seen)) unknown
     else if r.fieldNum == 12 then
       Protobuf.Encoding.Generated.orUnknown (do
         let value? ← Protobuf.Encoding.Message.getString? recordMsg 12
@@ -5858,6 +5831,9 @@ partial def google.protobuf.FileDescriptorProto.fromMessageWithOptions : Protobu
   let st := acc.1
   let seen := acc.2
   return st
+
+partial def google.protobuf.FileDescriptorProto.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FileDescriptorProto := fun options depth =>
+  google.protobuf.FileDescriptorProto.«_pb$decodeInto» options depth _root_.Option.none
 
 partial def google.protobuf.FileDescriptorProto.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FileDescriptorProto :=
   google.protobuf.FileDescriptorProto.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
@@ -5880,12 +5856,8 @@ partial def google.protobuf.FileDescriptorProto.merge : google.protobuf.FileDesc
     edition := b.edition <|> a.edition
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.FileDescriptorProto.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FileDescriptorProto) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.FileDescriptorProto.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.FileDescriptorProto.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.FileDescriptorProto.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FileDescriptorProto) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FileDescriptorProto.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.FileDescriptorProto.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FileDescriptorProto) :=
   google.protobuf.FileDescriptorProto.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -6015,8 +5987,8 @@ partial def google.protobuf.FileDescriptorSet.builder : google.protobuf.FileDesc
   let m ← google.protobuf.FileDescriptorSet.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.FileDescriptorSet.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FileDescriptorSet := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.FileDescriptorSet), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.FileDescriptorSet × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.FileDescriptorSet.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.FileDescriptorSet) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FileDescriptorSet := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.FileDescriptorSet × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -6032,6 +6004,9 @@ partial def google.protobuf.FileDescriptorSet.fromMessageWithOptions : Protobuf.
   let seen := acc.2
   return st
 
+partial def google.protobuf.FileDescriptorSet.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FileDescriptorSet := fun options depth =>
+  google.protobuf.FileDescriptorSet.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.FileDescriptorSet.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FileDescriptorSet :=
   google.protobuf.FileDescriptorSet.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -6040,12 +6015,8 @@ partial def google.protobuf.FileDescriptorSet.merge : google.protobuf.FileDescri
     file := a.file ++ b.file
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.FileDescriptorSet.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FileDescriptorSet) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.FileDescriptorSet.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.FileDescriptorSet.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.FileDescriptorSet.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FileDescriptorSet) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FileDescriptorSet.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.FileDescriptorSet.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FileDescriptorSet) :=
   google.protobuf.FileDescriptorSet.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -6121,8 +6092,8 @@ partial def google.protobuf.FeatureSet.VisibilityFeature.builder : google.protob
   let m ← google.protobuf.FeatureSet.VisibilityFeature.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.FeatureSet.VisibilityFeature.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FeatureSet.VisibilityFeature := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.FeatureSet.VisibilityFeature), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.FeatureSet.VisibilityFeature × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.FeatureSet.VisibilityFeature.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.FeatureSet.VisibilityFeature) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FeatureSet.VisibilityFeature := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.FeatureSet.VisibilityFeature × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -6133,6 +6104,9 @@ partial def google.protobuf.FeatureSet.VisibilityFeature.fromMessageWithOptions 
   let seen := acc.2
   return st
 
+partial def google.protobuf.FeatureSet.VisibilityFeature.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FeatureSet.VisibilityFeature := fun options depth =>
+  google.protobuf.FeatureSet.VisibilityFeature.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.FeatureSet.VisibilityFeature.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FeatureSet.VisibilityFeature :=
   google.protobuf.FeatureSet.VisibilityFeature.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -6140,12 +6114,8 @@ partial def google.protobuf.FeatureSet.VisibilityFeature.merge : google.protobuf
   {
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.FeatureSet.VisibilityFeature.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FeatureSet.VisibilityFeature) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.FeatureSet.VisibilityFeature.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.FeatureSet.VisibilityFeature.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.FeatureSet.VisibilityFeature.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FeatureSet.VisibilityFeature) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FeatureSet.VisibilityFeature.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.FeatureSet.VisibilityFeature.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FeatureSet.VisibilityFeature) :=
   google.protobuf.FeatureSet.VisibilityFeature.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -6225,8 +6195,8 @@ partial def google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.builder 
   let m ← google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -6238,17 +6208,20 @@ partial def google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.fromMess
         return ({ st with edition := value? }, seen)) unknown
     else if r.fieldNum == 4 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.FeatureSet.decoderWithOptions? options depth recordMsg 4
-        return ({ st with overridable_features := Protobuf.Encoding.Generated.mergeOption google.protobuf.FeatureSet.merge st.overridable_features value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FeatureSet.«_pb$decodeInto» options depth recordMsg 4 st.overridable_features
+        return ({ st with overridable_features := value }, seen)) unknown
     else if r.fieldNum == 5 then
       Protobuf.Encoding.Generated.orUnknown (do
-        let value ← google.protobuf.FeatureSet.decoderWithOptions? options depth recordMsg 5
-        return ({ st with fixed_features := Protobuf.Encoding.Generated.mergeOption google.protobuf.FeatureSet.merge st.fixed_features value }, seen)) unknown
+        let value ← Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FeatureSet.«_pb$decodeInto» options depth recordMsg 5 st.fixed_features
+        return ({ st with fixed_features := value }, seen)) unknown
     else
       _root_.Pure.pure (unknown ())
   let st := acc.1
   let seen := acc.2
   return st
+
+partial def google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault := fun options depth =>
+  google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.«_pb$decodeInto» options depth _root_.Option.none
 
 partial def google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault :=
   google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
@@ -6260,12 +6233,8 @@ partial def google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.merge : 
     fixed_features := Protobuf.Encoding.Generated.mergeOption google.protobuf.FeatureSet.merge a.fixed_features b.fixed_features
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault) :=
   google.protobuf.FeatureSetDefaults.FeatureSetEditionDefault.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -6359,8 +6328,8 @@ partial def google.protobuf.FeatureSetDefaults.builder : google.protobuf.Feature
   let m ← google.protobuf.FeatureSetDefaults.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.FeatureSetDefaults.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FeatureSetDefaults := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.FeatureSetDefaults), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.FeatureSetDefaults × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.FeatureSetDefaults.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.FeatureSetDefaults) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FeatureSetDefaults := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.FeatureSetDefaults × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -6384,6 +6353,9 @@ partial def google.protobuf.FeatureSetDefaults.fromMessageWithOptions : Protobuf
   let seen := acc.2
   return st
 
+partial def google.protobuf.FeatureSetDefaults.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FeatureSetDefaults := fun options depth =>
+  google.protobuf.FeatureSetDefaults.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.FeatureSetDefaults.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.FeatureSetDefaults :=
   google.protobuf.FeatureSetDefaults.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -6394,12 +6366,8 @@ partial def google.protobuf.FeatureSetDefaults.merge : google.protobuf.FeatureSe
     maximum_edition := b.maximum_edition <|> a.maximum_edition
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.FeatureSetDefaults.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FeatureSetDefaults) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.FeatureSetDefaults.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.FeatureSetDefaults.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.FeatureSetDefaults.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FeatureSetDefaults) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.FeatureSetDefaults.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.FeatureSetDefaults.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.FeatureSetDefaults) :=
   google.protobuf.FeatureSetDefaults.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -6496,8 +6464,8 @@ partial def google.protobuf.GeneratedCodeInfo.Annotation.builder : google.protob
   let m ← google.protobuf.GeneratedCodeInfo.Annotation.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.GeneratedCodeInfo.Annotation.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.GeneratedCodeInfo.Annotation := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.GeneratedCodeInfo.Annotation), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.GeneratedCodeInfo.Annotation × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.GeneratedCodeInfo.Annotation.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.GeneratedCodeInfo.Annotation) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.GeneratedCodeInfo.Annotation := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.GeneratedCodeInfo.Annotation × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -6529,6 +6497,9 @@ partial def google.protobuf.GeneratedCodeInfo.Annotation.fromMessageWithOptions 
   let seen := acc.2
   return st
 
+partial def google.protobuf.GeneratedCodeInfo.Annotation.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.GeneratedCodeInfo.Annotation := fun options depth =>
+  google.protobuf.GeneratedCodeInfo.Annotation.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.GeneratedCodeInfo.Annotation.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.GeneratedCodeInfo.Annotation :=
   google.protobuf.GeneratedCodeInfo.Annotation.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -6541,12 +6512,8 @@ partial def google.protobuf.GeneratedCodeInfo.Annotation.merge : google.protobuf
     semantic := b.semantic <|> a.semantic
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.GeneratedCodeInfo.Annotation.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.GeneratedCodeInfo.Annotation) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.GeneratedCodeInfo.Annotation.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.GeneratedCodeInfo.Annotation.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.GeneratedCodeInfo.Annotation.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.GeneratedCodeInfo.Annotation) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.GeneratedCodeInfo.Annotation.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.GeneratedCodeInfo.Annotation.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.GeneratedCodeInfo.Annotation) :=
   google.protobuf.GeneratedCodeInfo.Annotation.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0
@@ -6643,8 +6610,8 @@ partial def google.protobuf.GeneratedCodeInfo.builder : google.protobuf.Generate
   let m ← google.protobuf.GeneratedCodeInfo.toMessage val
   Protobuf.Encoding.ProtoVal.ofMessage m
 
-partial def google.protobuf.GeneratedCodeInfo.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.GeneratedCodeInfo := fun options depth msg => do
-  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : google.protobuf.GeneratedCodeInfo), _root_.Array.replicate 0 _root_.Bool.false) : (google.protobuf.GeneratedCodeInfo × _root_.Array _root_.Bool))) fun acc r => do
+partial def google.protobuf.GeneratedCodeInfo.«_pb$decodeInto» : Protobuf.Encoding.DecodeOptions → _root_.Nat → (_root_.Option google.protobuf.GeneratedCodeInfo) → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.GeneratedCodeInfo := fun options depth previous msg => do
+  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate 0 previous.isSome) : (google.protobuf.GeneratedCodeInfo × _root_.Array _root_.Bool))) fun acc r => do
     let st := acc.1
     let seen := acc.2
     let recordMsg := Protobuf.Encoding.Message.mk #[r]
@@ -6660,6 +6627,9 @@ partial def google.protobuf.GeneratedCodeInfo.fromMessageWithOptions : Protobuf.
   let seen := acc.2
   return st
 
+partial def google.protobuf.GeneratedCodeInfo.fromMessageWithOptions : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.GeneratedCodeInfo := fun options depth =>
+  google.protobuf.GeneratedCodeInfo.«_pb$decodeInto» options depth _root_.Option.none
+
 partial def google.protobuf.GeneratedCodeInfo.fromMessage : Protobuf.Encoding.Message → _root_.Except Protobuf.Encoding.ProtoError google.protobuf.GeneratedCodeInfo :=
   google.protobuf.GeneratedCodeInfo.fromMessageWithOptions Protobuf.Encoding.DecodeOptions.default 0
 
@@ -6668,12 +6638,8 @@ partial def google.protobuf.GeneratedCodeInfo.merge : google.protobuf.GeneratedC
     annotation := a.annotation ++ b.annotation
     «Unknown.Fields» := Protobuf.Encoding.merge_map a.«Unknown.Fields» b.«Unknown.Fields» }
 
-partial def google.protobuf.GeneratedCodeInfo.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.GeneratedCodeInfo) := fun options depth msg fieldNum => do
-  let parts ← Protobuf.Encoding.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
-  let values ← parts.mapM (google.protobuf.GeneratedCodeInfo.fromMessageWithOptions options (depth + 1))
-  match values.toList with
-  | first :: rest => return _root_.Option.some (rest.foldl (init := first) google.protobuf.GeneratedCodeInfo.merge)
-  | [] => return _root_.Option.none
+partial def google.protobuf.GeneratedCodeInfo.decoderWithOptions? : Protobuf.Encoding.DecodeOptions → _root_.Nat → Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.GeneratedCodeInfo) := fun options depth msg fieldNum =>
+  Protobuf.Encoding.Generated.decodeMessageField google.protobuf.GeneratedCodeInfo.«_pb$decodeInto» options depth msg fieldNum _root_.Option.none
 
 partial def google.protobuf.GeneratedCodeInfo.decoder? : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Option google.protobuf.GeneratedCodeInfo) :=
   google.protobuf.GeneratedCodeInfo.decoderWithOptions? Protobuf.Encoding.DecodeOptions.default 0

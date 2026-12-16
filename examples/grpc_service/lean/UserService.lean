@@ -36,8 +36,9 @@ def liftRepository (action : IO α) : Grpc.GrpcM α :=
   ExceptT.mk do
     try
       pure (.ok (← action))
-    catch e =>
-      pure (.error (Grpc.Status.ofIOError e))
+    catch
+      | .invalidArgument _ _ message => pure (.error (Grpc.Status.invalidArgument message))
+      | e => pure (.error (Grpc.Status.ofIOError e))
 
 def getUserWithEmailMatches (userId : UInt64) :
     IO GetUserWithEmailMatchesResponse := do

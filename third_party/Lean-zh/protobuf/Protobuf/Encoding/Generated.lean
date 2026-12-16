@@ -56,6 +56,24 @@ def oneofRecord (validated : Except ProtoError Bool) (state : α)
   | .error (.invalidWireType _) => pure (unknown ())
   | .error err => throw err
 
+/-- Decode a singular message field into its previous value. Applying records
+directly preserves the difference between an absent scalar and a wire value of
+zero, which is lost once a proto3 submessage has been decoded in isolation.
+Parse each length-delimited part independently so a truncated part cannot be
+completed by the bytes of the next one. -/
+def decodeMessageField (decodeInto : DecodeOptions → Nat → Option α → Message → Except ProtoError α)
+    (options : DecodeOptions) (depth : Nat) (msg : Message) (fieldNum : Nat)
+    (previous : Option α) : Except ProtoError (Option α) := do
+  let parts ← Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum
+  parts.foldlM (init := previous) fun current part => do
+    return some (← decodeInto options (depth + 1) current part)
+
+/-- Wrong-wire records inside a map entry are ignored. Merge all valid
+occurrences of its message-valued field in wire order. -/
+def mapMessageValue (decode : DecodeOptions → Nat → Message → Nat → Except ProtoError (Option α))
+    (options : DecodeOptions) (depth : Nat) (entry : Message) : Except ProtoError (Option α) :=
+  decode options depth ⟨entry.records.filter (·.value.isLEN)⟩ 2
+
 /-- Protobuf merge of an optional submessage: two present values merge, and a
 present value wins over an absent one. -/
 @[inline]

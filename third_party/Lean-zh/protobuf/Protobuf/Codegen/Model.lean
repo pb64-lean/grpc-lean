@@ -84,6 +84,7 @@ def isZero (s : Scalar) (e : String) : String :=
   match s with
   | .bool => s!"({e} == _root_.Bool.false)"
   | .string | .bytes => s!"{e}.isEmpty"
+  | .float | .double => s!"({e}.toBits == 0)"
   | _ => s!"({e} == 0)"
 
 def isMapKey : Scalar → Bool

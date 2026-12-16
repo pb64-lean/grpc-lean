@@ -1,15 +1,20 @@
 module
 
+public import Std.Data.ByteSlice
+
 public section
 
 namespace Protobuf.Encoding
+
+/-- Keep `.LEN bytes` available to callers building wire messages from owned bytes. -/
+scoped instance : Coe ByteArray ByteSlice := ⟨ByteSlice.ofByteArray⟩
 
 mutual
 
 inductive ProtoVal where
   | VARINT (val : Nat)      -- 0
   | I64 (val : BitVec 64)   -- 1
-  | LEN (data : ByteArray)  -- 2
+  | LEN (data : ByteSlice)  -- 2
   /-- `GROUPED` is not real wire type -/
   | GROUPED (subMessage : Message) -- 34
   | I32 (val : BitVec 32)   -- 5
@@ -55,9 +60,13 @@ def ProtoVal.isLEN : ProtoVal → Bool
   | _ => false
 
 @[always_inline]
-def ProtoVal.isLEN? : ProtoVal → Option ByteArray
+def ProtoVal.lenSlice? : ProtoVal → Option ByteSlice
   | .LEN d => some d
   | _ => none
+
+@[always_inline]
+def ProtoVal.isLEN? (v : ProtoVal) : Option ByteArray :=
+  v.lenSlice?.map ByteSlice.toByteArray
 
 @[always_inline]
 def ProtoVal.isI32 : ProtoVal → Bool
@@ -112,7 +121,7 @@ private unsafe instance instReprProtoValUnsafe : Repr ProtoVal where
       | ProtoVal.LEN a =>
         Repr.addAppParen
           (Std.Format.nest (if prec ≥ 1024 then 1 else 2)
-              (Std.Format.text "Protobuf.Encoding.ProtoVal.LEN" ++ Std.Format.line ++ reprArg a)).group
+              (Std.Format.text "Protobuf.Encoding.ProtoVal.LEN" ++ Std.Format.line ++ reprArg a.toByteArray)).group
           prec
       | ProtoVal.GROUPED a =>
         have := instReprMessageUnsafe

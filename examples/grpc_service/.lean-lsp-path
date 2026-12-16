@@ -6,15 +6,13 @@
 # resolution alongside lake's own computed paths and the stdlib.
 #
 # Populate these by running the appropriate Bazel targets, e.g.:
-#   bazel build //proto:user_grpc //proto:analytics_grpc \
+#   bazel build //proto:user_service_lean_proto //proto:analytics_service_lean_proto \
 #               //lean:user_handlers //lean:analytics_handlers \
 #               //lean:proof_transport
 
 # Generated proto + gRPC codegen outputs (from rules_lean).
-bazel-bin/proto/user_grpc_types.lib
-bazel-bin/proto/user_grpc_lean.clib
-bazel-bin/proto/analytics_grpc_types.lib
-bazel-bin/proto/analytics_grpc_lean.clib
+bazel-bin/proto/user_service_lean_proto.lib
+bazel-bin/proto/analytics_service_lean_proto.lib
 
 # Handwritten Lean sources compiled by rules_lean.
 bazel-bin/lean/user_handlers.lib

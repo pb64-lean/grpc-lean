@@ -1,4 +1,4 @@
-load("@rules_lean//lean:defs.bzl", "lean_binary")
+load("@rules_lean//lean:defs.bzl", "lean_binary", "lean_test")
 load("@rules_proto//proto:defs.bzl", "proto_library")
 load("//:defs.bzl", "lean_proto_library")
 
@@ -55,6 +55,19 @@ lean_proto_library(
         ":field_mask_lean_proto",
         ":struct_lean_proto",
         ":wrappers_lean_proto",
+    ],
+)
+
+lean_test(
+    name = "codec_regression_test",
+    size = "small",
+    srcs = ["CodecRegressionTest.lean"],
+    strip_module_prefix = "conformance",
+    deps = [
+        ":struct_lean_proto",
+        ":test_messages_proto3_lean_proto",
+        "@grpc_lean_protobuf//:protobuf",
+        "@grpc_lean_protobuf_binary//:binary",
     ],
 )
 

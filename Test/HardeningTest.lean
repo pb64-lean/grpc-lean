@@ -40,13 +40,16 @@ def echoRegistry : Registry :=
   Registry.empty.registerUnary echoMethod fun request => do
     pure { metadata := _root_.Http2.Headers.empty, data := request.data, status := Status.ok }
 
-def requestHeaders : _root_.Http2.Headers :=
+def requestHeadersForPath (path : String) : _root_.Http2.Headers :=
   _root_.Http2.Headers.empty
     |>.insert ":method" "POST"
     |>.insert ":scheme" "http"
-    |>.insert ":path" "/lean.example.proto.NoteService/Echo"
+    |>.insert ":path" path
     |>.insert "content-type" "application/grpc"
     |>.insert "te" "trailers"
+
+def requestHeaders : _root_.Http2.Headers :=
+  requestHeadersForPath "/lean.example.proto.NoteService/Echo"
 
 def clientSettingsWire : IO ByteArray := do
   let frame ← expectStatusOk (_root_.Http2.Settings.frame #[])
@@ -279,13 +282,7 @@ def testAggregateRequestLimitBeforeEndStream : IO Unit := do
     "oversized aggregate DATA must release its retained request body"
 
 def gzipRequestHeadersForPath (path : String) : _root_.Http2.Headers :=
-  _root_.Http2.Headers.empty
-    |>.insert ":method" "POST"
-    |>.insert ":scheme" "http"
-    |>.insert ":path" path
-    |>.insert "content-type" "application/grpc"
-    |>.insert "te" "trailers"
-    |>.insert "grpc-encoding" "gzip"
+  (requestHeadersForPath path).insert "grpc-encoding" "gzip"
 
 def compressedMessageWire (size : Nat) : IO ByteArray := do
   let message := Message.gzipped (repeatByte size 0x41)
@@ -387,10 +384,9 @@ def testStreamingDecodedRetentionBound : IO Unit := do
   expect state.activeDispatches.isEmpty
     "streaming gzip expansion must cancel and join its handler"
 
-/-- Concurrent handlers may enqueue their already-encoded response blocks in
-either order. Keeping the encoder table at zero makes every block independently
-decodable even after a peer advertises a nonzero table capacity. -/
-def testResponseHpackOrderIndependence : IO Unit := do
+/-- Even if a peer offers a larger table, individual response fields must
+remain independent of dynamic entries in previous header blocks. -/
+def testResponseHpackWithoutDynamicEntries : IO Unit := do
   let (stateMutex, emittedRef) ← sharedConnection
   let emit (frames : Array _root_.Http2.Frame) : IO Unit :=
     emittedRef.modify fun out => out.append frames
@@ -427,79 +423,6 @@ def testResponseHpackOrderIndependence : IO Unit := do
     "later concurrent HPACK block must decode before the earlier block"
   expectEq (_root_.Http2.Headers.get? decodedFirst.headers "x-response") (some "first")
     "earlier concurrent HPACK block must remain independently decodable"
-
-  -- Exercise the actual response path with the first encoded response parked
-  -- in its emitter while a second handler encodes and emits behind it.
-  emittedRef.set #[]
-  let firstParked ← IO.mkRef false
-  let releaseFirst ← IO.mkRef false
-  let secondEmitted ← IO.mkRef false
-  let reorderedRef ← IO.mkRef (#[] : Array _root_.Http2.Frame)
-  let reorderedEmit (frames : Array _root_.Http2.Frame) : IO Unit := do
-    if frames.any fun frame =>
-        frame.header.streamId == 1 && frame.header.frameType == .headers then
-      firstParked.set true
-      while !(← releaseFirst.get) do
-        IO.sleep 1
-    if frames.any fun frame =>
-        frame.header.streamId == 3 && frame.header.frameType == .headers then
-      secondEmitted.set true
-    reorderedRef.modify fun out => out.append frames
-  let registry := Registry.empty.registerUnary echoMethod fun request => do
-    let label := if request.data[0]? == some 1 then "first" else "second"
-    pure {
-      metadata := _root_.Http2.Headers.empty.insert "x-response" label
-      data := request.data
-      status := Status.ok
-    }
-  let (requestBlock1, requestEncoder) ← expectStatusOk <|
-    _root_.Http2.Hpack.encodeHeaderBlock {} requestHeaders
-  let (requestBlock3, _) ← expectStatusOk <|
-    _root_.Http2.Hpack.encodeHeaderBlock requestEncoder requestHeaders
-  let requestWire (streamId : Nat) (block : ByteArray) (value : UInt8) : IO ByteArray := do
-    let headers ← frameWire _root_.Http2.FrameType.headers
-      _root_.Http2.FrameFlag.endHeaders streamId block
-    let data ← frameWire _root_.Http2.FrameType.data
-      _root_.Http2.FrameFlag.endStream streamId (grpcMessageBytes (ByteArray.empty.push value))
-    pure (headers.append data)
-  match ← Std.Async.Async.block <| Grpc.Http2.Connection.processBytesSharedWithOwned
-      registry stateMutex (← requestWire 1 requestBlock1 1) reorderedEmit with
-  | .error error => throw (IO.userError error.message)
-  | .ok () => pure ()
-  expect (← awaitFlag firstParked 1000)
-    "first response did not reach the parked concurrent emitter"
-  match ← Std.Async.Async.block <| Grpc.Http2.Connection.processBytesSharedWithOwned
-      registry stateMutex (← requestWire 3 requestBlock3 2) reorderedEmit with
-  | .error error => throw (IO.userError error.message)
-  | .ok () => pure ()
-  expect (← awaitFlag secondEmitted 1000)
-    "second response did not overtake the parked first response"
-  releaseFirst.set true
-  expect (← awaitNoActiveDispatches stateMutex 1000)
-    "reordered response handlers did not retire"
-  let reordered ← reorderedRef.get
-  let blocks ← decodeServerHeaderBlocks reordered
-  let firstResponse := blocks.findSome? fun block =>
-    if block.streamId == 1 then
-      (_root_.Http2.Headers.get? block.headers "x-response").map fun value =>
-        (block.streamId, value)
-    else none
-  let secondResponse := blocks.findSome? fun block =>
-    if block.streamId == 3 then
-      (_root_.Http2.Headers.get? block.headers "x-response").map fun value =>
-        (block.streamId, value)
-    else none
-  expectEq firstResponse (some (1, "first"))
-    "parked first response must decode after reordered emission"
-  expectEq secondResponse (some (3, "second"))
-    "overtaking second response must decode without the first block"
-  let firstNamedBlock := blocks.findIdx? fun block =>
-    block.streamId == 1 && _root_.Http2.Headers.get? block.headers "x-response" == some "first"
-  let secondNamedBlock := blocks.findIdx? fun block =>
-    block.streamId == 3 && _root_.Http2.Headers.get? block.headers "x-response" == some "second"
-  expect (secondNamedBlock.isSome && firstNamedBlock.isSome &&
-      secondNamedBlock.getD 0 < firstNamedBlock.getD 0)
-    "test did not actually reverse the concurrently encoded response blocks"
 
 def streamEnded (streamId : Nat) (frames : Array _root_.Http2.Frame) : Bool :=
   frames.any fun frame =>
@@ -832,7 +755,455 @@ def testPeerRstCancelsDeadlineHandlerWithoutEchoReset : IO Unit := do
   expect (!sawRst)
     "peer RST should not provoke a second RST_STREAM from a deadline-wrapped dispatch"
 
+private def processShared (registry : Registry) (state : Std.Mutex Grpc.Http2.Connection.State)
+    (emit : Array _root_.Http2.Frame → IO Unit) (wire : ByteArray) : IO Unit := do
+  match ← Std.Async.Async.block <|
+      Grpc.Http2.Connection.processBytesSharedWithOwned registry state wire emit with
+  | .error error => throw (IO.userError error.message)
+  | .ok () => pure ()
+
+private def headersFor (streamId : Nat) (headers : _root_.Http2.Headers := requestHeaders) :
+    IO ByteArray := do
+  let (block, _) ← expectStatusOk <| _root_.Http2.Hpack.encodeHeaderBlock {} headers
+  frameWire .headers _root_.Http2.FrameFlag.endHeaders streamId block
+
+private def requestTrailers (streamId : Nat) : IO ByteArray :=
+  frameWire .headers (_root_.Http2.FrameFlag.endHeaders ||| _root_.Http2.FrameFlag.endStream)
+    streamId ByteArray.empty
+
+private def awaitConnection (state : Std.Mutex Grpc.Http2.Connection.State)
+    (ready : Grpc.Http2.Connection.State → Bool) (message : String) : IO Unit := do
+  for _ in [:5000] do
+    if ready (← state.atomically get) then return
+    IO.sleep 1
+  throw (IO.userError message)
+
+private def joinProcess (task : Task (Except IO.Error Unit)) : IO Unit := do
+  expect (← awaitTaskFinished task 5000) "frame processing did not finish after writer release"
+  if let .error error ← IO.wait task then throw error
+
+/-- Pause the first response after it consumed the mandatory table-size
+update. Both streams are dispatched from one chunk, so automatic request
+credit cannot get between the two handlers. Decode the actual FIFO with
+the client's acknowledged SETTINGS in force. -/
+private def testResponseHpackCommitOrder : IO Unit := do
+  let server := Grpc.Http2.Connection.initialState
+  let state ← Std.Mutex.new server
+  let output ← IO.mkRef (#[] : Array _root_.Http2.Frame)
+  let parked ← IO.Promise.new
+  let release ← IO.Promise.new
+  let emit (frames : Array _root_.Http2.Frame) : IO Unit := do
+    if frames.any fun f => f.header.streamId == 1 && f.header.frameType == .headers then
+      parked.resolve ()
+      discard <| IO.wait release.result?
+    output.modify (·.append frames)
+  let registry := Registry.empty.registerUnary echoMethod fun request => do
+    if request.data == "second".toUTF8 then discard <| IO.wait parked.result?
+    pure { data := request.data, status := Status.ok }
+  let process := processShared registry state emit
+  let client := _root_.Http2.Connection.initial .client { headerTableSize := 0 }
+  process (← expectStatusOk <| _root_.Http2.Connection.initialWireBytes client)
+  let ack ← output.swap #[]
+  expect (ack.size == 1 && _root_.Http2.Settings.isAck ack[0]!) "expected SETTINGS ACK"
+  let preface ← expectStatusOk <| _root_.Http2.Connection.initialWireBytes server.protocol
+  let peer ← expectStatusOk <| _root_.Http2.Connection.processBytes client
+    (preface.append (← expectStatusOk <| _root_.Http2.Frame.encodeBatch ack))
+  expect (peer.error?.isNone && peer.state.hpackDecode.requiredMinimumSizeUpdate == some 0)
+    "peer did not require the next header block to reduce the table to zero"
+  let mut client := peer.state
+  let mut requests := peer.outbound
+  for data in ["first", "second"] do
+    let (opened, id, headers) ← expectStatusOk <|
+      _root_.Http2.Connection.openStream client requestHeaders
+    let (sent, body) ← expectStatusOk <|
+      _root_.Http2.Connection.sendData opened id (grpcMessageBytes data.toUTF8) true
+    client := sent
+    requests := requests ++ headers ++ body
+  try
+    process (← expectStatusOk <| _root_.Http2.Frame.encodeBatch requests)
+    awaitConnection state (·.pendingWrites == 2) "stream 3 did not commit behind stream 1"
+    expect (!(← output.get).any (·.header.frameType == .headers))
+      "a response overtook the required HPACK size update"
+  finally
+    release.resolve ()
+  expect (← awaitNoActiveDispatches state 5000) "response handlers did not retire"
+  let frames ← output.get
+  let headers := frames.filter (·.header.frameType == .headers)
+  expectEq (headers.map (·.header.streamId)) #[1, 1, 3, 3] "HPACK commit order changed"
+  expectEq headers[0]!.payload[0]? (some 0x20) "missing leading zero table-size update"
+  -- Check that the old order really would violate this peer's SETTINGS.
+  let .error error := _root_.Http2.Hpack.decodeHeaderBlock client.hpackDecode headers[2]!.payload
+    | throw (IO.userError "peer accepted stream 3 before the required size update")
+  expectEq error.code .compressionError "expected a compression error in reversed order"
+  let decoded ← expectStatusOk <| _root_.Http2.Connection.processBytes client
+    (← expectStatusOk <| _root_.Http2.Frame.encodeBatch frames)
+  if let some error := decoded.error? then throw (IO.userError error.message)
+  expect (decoded.state.hpackDecode.requiredMinimumSizeUpdate.isNone &&
+      decoded.state.streams.all (·.phase == .closed) &&
+      decoded.outbound.all (·.header.frameType == .windowUpdate))
+    "peer rejected a response or missed its trailers"
+  expectEq (responseBodyForStream frames 1) (grpcMessageBytes "first".toUTF8) "lost stream 1"
+  expectEq (responseBodyForStream frames 3) (grpcMessageBytes "second".toUTF8) "lost stream 3"
+
+/-- Leave five bytes of a six-byte response queued and stop the first DATA
+byte just before writer admission. Trigger either an application abort by
+exhausting the pending budget or a protocol reset by a zero window increment. -/
+private def testResetAfterCommittedData (automatic : Bool) : IO Unit := do
+  let (state, output) ← sharedConnection
+  let producer ← expectStatusOk <| ← (MessageStream.pipe (α := ByteArray)).run
+  let registry := (Registry.empty.withMaxSendMessageSize 1).registerServerStreamingStream
+    echoMethod fun _ => pure { messages := producer.stream, status := Status.ok }
+  state.atomically do
+    modify fun s => { s with maxPendingResponseBytes := Message.prefixLength + 1 }
+  let parked ← IO.Promise.new
+  let release ← IO.Promise.new
+  let emit (frames : Array _root_.Http2.Frame) : IO Unit := do
+    if frames.any (·.header.frameType == .data) then
+      parked.resolve ()
+      discard <| IO.wait release.result?
+    output.modify (·.append frames)
+  let process := processShared registry state emit
+  let settings ← expectStatusOk <| _root_.Http2.Settings.frame #[{
+    id := .initialWindowSize, value := 0 }]
+  process (← expectStatusOk settings.encode)
+  let data ← frameWire .data _root_.Http2.FrameFlag.endStream 1 (grpcMessageBytes .empty)
+  process ((← headersFor 1).append data)
+  let send := do expectStatusOk (← (producer.send "x".toUTF8).run)
+  send
+  let queuedBytes (s : Grpc.Http2.Connection.State) :=
+    s.pendingResponses[0]?.bind (·.commands[0]?) |>.map (·.bufferedBytes)
+  awaitConnection state (fun s => queuedBytes s == some 6) "first message was not queued"
+  let some dispatch := (← state.atomically get).activeDispatches[0]?
+    | throw (IO.userError "missing streaming dispatch")
+  let update ← expectStatusOk <| _root_.Http2.WindowUpdate.frame 1 1
+  let writing ← IO.asTask (process (← expectStatusOk update.encode))
+  let reset ← try
+    expect (← awaitTaskFinished parked.result? 5000) "one byte of credit did not produce DATA"
+    expectEq (queuedBytes (← state.atomically get)) (some 5) "incorrect unsent DATA remainder"
+    let reset ← if automatic then
+        IO.asTask (process (← frameWire .windowUpdate 0 1 (u32be 0)))
+      else IO.asTask send
+    awaitConnection state (fun s => s.pendingWrites == 2 &&
+        (_root_.Http2.Connection.stream? s.protocol 1).any (·.locallyReset))
+      "reset did not commit behind the parked DATA"
+    expect (!(← output.get).any (·.header.frameType == .rstStream)) "RST_STREAM overtook DATA"
+    pure reset
+  finally
+    release.resolve ()
+  joinProcess writing
+  joinProcess reset
+  expect (← awaitTaskFinished dispatch.task 5000) "reset stranded the streaming dispatch"
+  let frames := (← output.get).filter (·.header.streamId == 1)
+  expectEq (frames.map (·.header.frameType)) #[.headers, .data, .rstStream]
+    "reset must follow the committed DATA exactly once"
+  expectEq frames[1]!.payload (ByteArray.empty.push 0) "unexpected first DATA byte"
+  expectEq (← expectStatusOk <| _root_.Http2.RstStream.decode frames[2]!)
+    (if automatic then .protocolError else .internalError) "wrong reset path"
+  let final ← state.atomically get
+  expect (final.pendingResponses.isEmpty && final.pendingWrites == 0)
+    "reset retained response bytes or pending writer admissions"
+
+/-- The peer reset removes pending output before calling the stream's cancel
+callback. Release an already prepared message at that exact point. -/
+private def testResetBeforeDataAdmission : IO Unit := do
+  let (state, output) ← sharedConnection
+  let ready ← IO.Promise.new
+  let release ← IO.Promise.new
+  let sent ← IO.mkRef false
+  let messages : MessageStream ByteArray := {
+    recv? := do
+      if ← sent.swap true then return none
+      let data := "late".toUTF8
+      ready.resolve ()
+      discard <| IO.wait release.result?
+      return some data
+    cancel := do release.resolve ()
+  }
+  let registry := Registry.empty.registerServerStreamingStream echoMethod fun _ =>
+    pure { messages, status := Status.ok }
+  let process := processShared registry state (fun frames => output.modify (·.append frames))
+  let settings ← expectStatusOk <| _root_.Http2.Settings.frame #[{
+    id := .initialWindowSize, value := 0 }]
+  process (← expectStatusOk settings.encode)
+  let data ← frameWire .data _root_.Http2.FrameFlag.endStream 1 (grpcMessageBytes .empty)
+  process ((← headersFor 1).append data)
+  expect (← awaitTaskFinished ready.result? 5000) "stream did not prepare DATA"
+  expectEq (_root_.Http2.Connection.outboundCredit? (← state.atomically get).protocol 1)
+    (some 0) "expected zero stream credit"
+  let reset ← expectStatusOk <| _root_.Http2.RstStream.frame 1 .cancel
+  process (← expectStatusOk reset.encode)
+  let final ← state.atomically get
+  expect final.pendingResponses.isEmpty "late DATA or trailers retained after peer reset"
+  let frames := (← output.get).filter (·.header.streamId == 1)
+  expectEq (frames.map (·.header.frameType)) #[.headers] "sent a frame after peer reset"
+  let (protocol, _) ← expectStatusOk <| _root_.Http2.Connection.beginGoAway final.protocol
+  expect (Grpc.Http2.Connection.isDrainedAfterOutboundGoAway { final with protocol })
+    "peer reset with late DATA prevented graceful drain"
+
+/-- Rejecting stream 3 flushes responses after HTTP/2 has committed the whole
+chunk, but before gRPC handles the reset event for stream 1. -/
+private def testResetInRejectionChunk : IO Unit := do
+  let (state, output) ← sharedConnection
+  let process := processShared echoRegistry state (fun frames => output.modify (·.append frames))
+  let settings ← expectStatusOk <| _root_.Http2.Settings.frame #[{
+    id := .initialWindowSize, value := 0 }]
+  process (← expectStatusOk settings.encode)
+  let body := grpcMessageBytes "echo".toUTF8
+  let data := fun id => frameWire .data _root_.Http2.FrameFlag.endStream id body
+  process ((← headersFor 1) ++ (← data 1))
+  expect (← awaitNoActiveDispatches state 5000) "first echo did not retire"
+  let parked ← state.atomically get
+  expectEq (_root_.Http2.Connection.outboundCredit? parked.protocol 1) (some 0)
+    "expected zero credit on stream 1"
+  expect (parked.pendingResponses.any fun q =>
+    q.streamId == 1 && q.commands[0]?.any (·.bufferedBytes == body.size))
+    "stream 1 did not park its response DATA"
+
+  let unknown ← headersFor 3 (requestHeadersForPath "/lean.example.proto.NoteService/Missing")
+  let update ← expectStatusOk <| _root_.Http2.WindowUpdate.frame 1 body.size
+  let reset ← expectStatusOk <| _root_.Http2.RstStream.frame 1 .cancel
+  process (unknown ++ (← expectStatusOk update.encode) ++ (← expectStatusOk reset.encode))
+  let frames ← output.get
+  expect (← state.atomically get).pendingResponses.isEmpty "reset retained queued output"
+  expect (responseBodyForStream frames 1).isEmpty "sent DATA after the reset"
+  expectEq (grpcStatusForStream? (← decodeServerHeaderBlocks frames) 3)
+    (some Code.unimplemented.toHeaderValue) "stream 3 did not receive UNIMPLEMENTED"
+  expect (streamEnded 3 frames) "stream 3 rejection omitted END_STREAM"
+
+  let credit ← expectStatusOk <| _root_.Http2.WindowUpdate.frame 5 body.size
+  process ((← headersFor 5) ++ (← expectStatusOk credit.encode) ++ (← data 5))
+  expect (← awaitNoActiveDispatches state 5000) "subsequent echo did not retire"
+  let frames ← output.get
+  expectEq (responseBodyForStream frames 5) body "subsequent echo lost its DATA"
+  expectEq (grpcStatusForStream? (← decodeServerHeaderBlocks frames) 5) (some "0")
+    "subsequent echo failed"
+  expect (streamEnded 5 frames) "subsequent echo omitted END_STREAM"
+
+/-- Stop at writer admission after the state machine has committed HEADERS.
+The reader must accept the new credit without sending any part of the response
+ahead of those headers. No further incoming frame may be needed to resume. -/
+private def testWindowUpdateDuringResponseAdmission : IO Unit := do
+  let (state, output) ← sharedConnection
+  let parked ← IO.mkRef false
+  let release ← IO.mkRef false
+  let emit (frames : Array _root_.Http2.Frame) : IO Unit := do
+    if frames.any fun frame => frame.header.streamId == 1 && frame.header.frameType == .headers
+        && !_root_.Http2.FrameFlag.has frame.header.flags _root_.Http2.FrameFlag.endStream then
+      parked.set true
+      while !(← release.get) do IO.sleep 1
+    output.modify (·.append frames)
+  let process := processShared echoRegistry state emit
+  let settings ← expectStatusOk <| _root_.Http2.Settings.frame #[{
+    id := .initialWindowSize, value := 0 }]
+  process (← expectStatusOk settings.encode)
+  let body := grpcMessageBytes "ordered".toUTF8
+  let data ← frameWire .data _root_.Http2.FrameFlag.endStream 1 body
+  let writing ← try
+    process ((← headersFor 1).append data)
+    expect (← awaitFlag parked 5000) "response headers did not reach admission"
+    expect (!(← state.atomically get).pendingResponses.isEmpty)
+      "zero credit must leave response DATA queued"
+    let update ← expectStatusOk <| _root_.Http2.WindowUpdate.frame 1 body.size
+    let writing ← IO.asTask (process (← expectStatusOk update.encode))
+    awaitConnection state (·.pendingWrites == 2) "WINDOW_UPDATE did not commit DATA"
+    expect (!(← output.get).any fun frame => frame.header.streamId == 1)
+      "WINDOW_UPDATE overtook parked response headers"
+    pure writing
+  finally
+    release.set true
+  joinProcess writing
+  expect (← awaitNoActiveDispatches state 5000) "ordered response did not retire"
+  let frames := (← output.get).filter (·.header.streamId == 1)
+  expectEq (frames.map (·.header.frameType)) #[.headers, .data, .headers]
+    "response must reach the writer in HEADERS, DATA, trailers order"
+  expectEq (responseBodyForStream frames 1) body "ordered response DATA was lost"
+  expect (streamEnded 1 frames) "ordered response omitted END_STREAM"
+  expectEq (grpcStatusForStream? (← decodeServerHeaderBlocks frames) 1) (some "0")
+    "ordered response lost its successful trailers"
+
+/-- Long deadlines keep stale callbacks observable until the test inspects
+the scheduler. Check that the callback exists first, then check each exit. -/
+private def testPendingBodyDeadlineRemoval : IO Unit := do
+  let (state, output) ← sharedConnection
+  let scheduler ← Grpc.Http2.Connection.DeadlineScheduler.new
+  state.atomically do modify fun state => { state with deadlineScheduler := some scheduler }
+  let process := processShared echoRegistry state (fun frames => output.modify (·.append frames))
+  let headers := requestHeaders.insert "grpc-timeout" "1H"
+  try
+    for streamId in [1, 3, 5, 7] do
+      process (← headersFor streamId headers)
+      expectEq (← scheduler.registrationCount) 1 "pending body deadline was not registered"
+      if streamId == 1 then
+        process (← frameWire .data _root_.Http2.FrameFlag.endStream streamId
+          (grpcMessageBytes "complete".toUTF8))
+      else if streamId == 3 then
+        let reset ← expectStatusOk <| _root_.Http2.RstStream.frame streamId .cancel
+        process (← expectStatusOk reset.encode)
+      else if streamId == 5 then
+        process (← frameWire .data 0 streamId (grpcMessageBytes "trailers".toUTF8))
+        process (← requestTrailers streamId)
+      else
+        -- A zero stream window increment causes a stream-scoped protocol error.
+        process (← frameWire .windowUpdate 0 streamId (u32be 0))
+      expect (← awaitNoActiveDispatches state 5000) "timed request did not retire"
+      expectEq (← scheduler.registrationCount) 0
+        s!"stream {streamId} retained a deadline registration"
+    let blocks ← decodeServerHeaderBlocks (← output.get)
+    for streamId in [1, 5] do
+      expectEq (grpcStatusForStream? blocks streamId) (some "0") "timed unary request failed"
+    expect ((← state.atomically get).streams.isEmpty) "pending stream retained after reset"
+  finally
+    discard <| Std.Async.Async.block <| Grpc.Http2.Connection.cancelActiveSharedOwned state
+
+private def testAuthorizationDeadlineFallback : IO Unit := do
+  let (state, output) ← sharedConnection
+  let entered ← IO.mkRef false
+  let release ← IO.mkRef false
+  let sawCancel ← IO.mkRef false
+  let registry := echoRegistry.withRequestHeaderAuthorizer fun entry _ => do
+    entered.set true
+    while !(← release.get) && !(← IO.checkCanceled) do IO.sleep 1
+    sawCancel.set (← IO.checkCanceled)
+    pure (.accept entry.handler)
+  let wire ← headersFor 1 (requestHeaders.insert "grpc-timeout" "250m")
+  let process := processShared registry state (fun frames => output.modify (·.append frames))
+  let task ← IO.asTask (process wire)
+  try
+    expect (← awaitFlag entered 5000) "fallback authorizer was never entered"
+    expect (← awaitTaskFinished task 5000) "unscheduled authorization never timed out"
+    if let .error error := task.get then throw error
+    expect (← sawCancel.get) "fallback timer did not cancel the exact authorization child"
+    expectEq (grpcStatusForStream? (← decodeServerHeaderBlocks (← output.get)) 1) (some "4")
+      "fallback authorization deadline must produce DEADLINE_EXCEEDED"
+    expect ((← state.atomically get).activeAuthorizations.isEmpty)
+      "fallback deadline retained its authorization"
+  finally
+    release.set true
+    discard <| IO.wait task
+    discard <| Std.Async.Async.block <| Grpc.Http2.Connection.cancelActiveSharedOwned state
+
+/-- Keep a streaming handler alive after cancelling only its own request
+input. A second, overlapping RPC must still accept DATA and finish normally. -/
+private def testRequestStreamCancellationIsolation : IO Unit := do
+  let (state, output) ← sharedConnection
+  let cancelled ← IO.mkRef false
+  let release ← IO.mkRef false
+  let method := { echoMethod with method := "Collect" }
+  let registry := echoRegistry.registerClientStreamingStream method fun request => do
+    request.messages.cancel
+    cancelled.set true
+    while !(← release.get) do IO.sleep 1
+    pure { metadata := {}, data := "done".toUTF8, status := Status.ok }
+  let process := processShared registry state (fun frames => output.modify (·.append frames))
+  let body := grpcMessageBytes "other stream".toUTF8
+  try
+    process (← headersFor 1 (gzipRequestHeadersForPath method.path))
+    process (← headersFor 3)
+    expect (← awaitFlag cancelled 5000) "streaming handler never cancelled request input"
+    process (← frameWire .data 0 1 (grpcMessageBytes "discard".toUTF8))
+    process (← frameWire .data _root_.Http2.FrameFlag.endStream 1
+      (grpcMessageBytes "discard again".toUTF8))
+    process (← frameWire .data _root_.Http2.FrameFlag.endStream 3 body)
+    for _ in [:5000] do
+      if streamEnded 3 (← output.get) then break
+      IO.sleep 1
+    let frames ← output.get
+    expect (streamEnded 3 frames) "unrelated unary response stalled behind cancelled input"
+    expectEq (responseBodyForStream frames 3) body "unrelated stream lost its response"
+    expectEq (grpcStatusForStream? (← decodeServerHeaderBlocks frames) 3) (some "0")
+      "cancelling input on stream 1 failed the RPC on stream 3"
+    expect (!(← state.atomically get).closing) "one cancelled input closed the connection"
+  finally
+    release.set true
+  expect (← awaitNoActiveDispatches state 5000) "input cancellation retained a dispatch"
+
+private def testStreamingRequestTrailers : IO Unit := do
+  let (state, output) ← sharedConnection
+  let registry := Registry.empty.registerClientStreamingStream echoMethod fun request => do
+    let messages ← request.messages.collect
+    pure { metadata := {}, data := (toString messages.size).toUTF8, status := Status.ok }
+  let process := processShared registry state (fun frames => output.modify (·.append frames))
+  for streamId in [1, 3] do
+    process (← headersFor streamId)
+    let body := if streamId == 1 then ByteArray.mk #[0, 0, 0, 0, 1]
+      else grpcMessageBytes "a".toUTF8
+    process (← frameWire .data 0 streamId body)
+    process (← requestTrailers streamId)
+    expect (← awaitNoActiveDispatches state 5000) "trailers did not settle streaming request"
+  let frames ← output.get
+  let blocks ← decodeServerHeaderBlocks frames
+  expectEq (grpcStatusForStream? blocks 1) (some Code.internal.toHeaderValue)
+    "request trailers masked a missing message byte"
+  expect (responseBodyForStream frames 1).isEmpty "truncated stream produced successful DATA"
+  expectEq (grpcStatusForStream? blocks 3) (some "0") "valid request trailers were rejected"
+  expectEq (responseBodyForStream frames 3) (grpcMessageBytes "1".toUTF8)
+    "valid streaming request did not deliver its complete message"
+
+/-- Exceed the h2c byte budget from a detached handler exactly while the
+connection loop is inside an untimed authorizer for another stream. -/
+private def testPlaintextWriterOverflow : IO Unit := do
+  let entered ← IO.mkRef false
+  let release ← IO.mkRef false
+  let sawCancel ← IO.mkRef false
+  let registry := (Registry.empty.registerUnary echoMethod fun _ => do
+      while !(← entered.get) && !(← release.get) do IO.sleep 1
+      pure { metadata := {}, data := repeatByte 4096 42, status := Status.ok })
+    |>.withRequestHeaderAuthorizer (fun entry metadata => do
+      if metadata.get? "authorization" == some "block" then
+        entered.set true
+        while !(← release.get) && !(← IO.checkCanceled) do IO.sleep 1
+        sawCancel.set (← IO.checkCanceled)
+      pure (.accept entry.handler))
+  let server ← Grpc.Server.serve registry {
+    address := Grpc.Server.loopback 0
+    writerLimits := { maxBytes := 512 }
+  }
+  let client ← Std.Async.TCP.Socket.Client.mk
+  try
+    (client.connect server.localAddress).block
+    let wire := _root_.Http2.connectionPreface
+      |>.append (← clientSettingsWire)
+      |>.append (← headersFor 1)
+      |>.append (← frameWire .data _root_.Http2.FrameFlag.endStream 1 (grpcMessageBytes "a".toUTF8))
+      |>.append (← headersFor 3 (requestHeaders.insert "authorization" "block"))
+    (client.send wire).block
+    expect (← awaitFlag entered 5000) "untimed authorizer did not enter before overflow"
+    expect (← awaitFlag sawCancel 5000) "writer overflow stranded the untimed authorizer"
+    for _ in [:5000] do
+      if !(← Grpc.Server.closedConnections server).isEmpty then break
+      IO.sleep 1
+    let [closed] := (← Grpc.Server.closedConnections server).toList
+      | throw (IO.userError "writer overflow failed to retire the connection")
+    let .transportError message := closed.cause
+      | throw (IO.userError s!"writer overflow misattributed to {closed.cause.describe}")
+    expect (message.contains "writer queue capacity exceeded")
+      "transport failure lost the queue admission cause"
+  finally
+    release.set true
+    try client.shutdown.block catch _ => pure ()
+    Grpc.Server.shutdown server
+    Grpc.Server.wait server
+
 def main : IO Unit := do
+  testWindowUpdateDuringResponseAdmission
+  IO.println "WINDOW_UPDATE respects response admission order"
+  testResetAfterCommittedData false
+  testResetAfterCommittedData true
+  IO.println "application abort and automatic resets follow committed DATA"
+  testResetBeforeDataAdmission
+  IO.println "peer reset discards late DATA and permits graceful drain"
+  testResetInRejectionChunk
+  IO.println "peer reset discards queued DATA during another stream's rejection"
+  testPendingBodyDeadlineRemoval
+  IO.println "pending deadlines removed on completion, trailers and resets"
+  testAuthorizationDeadlineFallback
+  IO.println "authorization uses the local timer without a scheduler"
+  testRequestStreamCancellationIsolation
+  IO.println "input cancellation preserves multiplexed streams"
+  testStreamingRequestTrailers
+  IO.println "request trailers detect truncated streaming messages"
+  testPlaintextWriterOverflow
+  IO.println "h2c writer overflow cancels authorization and records a transport failure"
   testHandlerCrashReturnsStatus
   IO.println "handler crash returns status ok"
   testAggregateRequestLimitBeforeEndStream
@@ -841,8 +1212,9 @@ def main : IO Unit := do
   IO.println "aggregate decoded retention bound rejects gzip expansion"
   testStreamingDecodedRetentionBound
   IO.println "streaming decoded retention bound rejects gzip expansion"
-  testResponseHpackOrderIndependence
-  IO.println "concurrent response HPACK blocks are order independent"
+  testResponseHpackWithoutDynamicEntries
+  testResponseHpackCommitOrder
+  IO.println "response HPACK updates reach the peer in commit order"
   testPendingBodyDeadlineIndependentOfBlockedAuthorization
   IO.println "pending-body deadline is independent of blocked cross-stream authorization"
   testPeerRstCancelsDispatchWithoutEchoReset

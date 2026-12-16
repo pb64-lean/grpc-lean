@@ -68,7 +68,8 @@ structure Config where
     port := 50051
   }
   authority : String := "localhost"
-  scheme : String := "http"
+  /-- Override the transport default (`http` for plaintext, `https` for TLS). -/
+  scheme : Option String := none
   readSize : UInt64 := 16384
   writerLimits : _root_.Http2.WriterLimits := {}
   /-- Maximum uncompressed bytes accepted by one `Call.send`. -/
@@ -129,6 +130,9 @@ polled by call handles under the connection mutex. -/
 structure CallRecord where
   streamId : Nat
   decode : Message.DecodeState := {}
+  /-- Enforced in the reader even while the sender is waiting on credit.
+  Consuming a message never restores the unary response allowance. -/
+  remainingResponses : Option Nat := none
   /-- Decoded (and decompressed) inbound messages awaiting `recv?`. -/
   inbound : Array ByteArray := #[]
   /-- Wire size of each inbound message; the stream WINDOW_UPDATE for a
@@ -422,7 +426,7 @@ private def requestMetadata (connection : Connection) (path : String)
     (options : CallOptions) : _root_.Http2.Headers :=
   let base := _root_.Http2.Headers.empty
     |>.insert ":method" "POST"
-    |>.insert ":scheme" connection.config.scheme
+    |>.insert ":scheme" (connection.config.scheme.getD (if connection.tls.isSome then "https" else "http"))
     |>.insert ":path" path
     |>.insert ":authority" connection.config.authority
     |>.insert "te" "trailers"
@@ -450,7 +454,12 @@ private def processCallData
   let mut pendingRecvCredits := call.pendingRecvCredits
   let mut pendingRecvDecodedBytes := call.pendingRecvDecodedBytes
   let mut retainedDecodedBytes := call.retainedDecodedBytes
+  let mut remainingResponses := call.remainingResponses
   for encoded in decoded.messages do
+    if let some remaining := remainingResponses then
+      if remaining == 0 then
+        throw (Status.internal "expected exactly one response message, got 2")
+      remainingResponses := some (remaining - 1)
     let wireCredit := Message.prefixLength + encoded.data.size
     let message ← Message.decompress call.responseGzip maxReceiveMessageSize encoded
     let decodedBytes := Message.prefixLength + message.data.size
@@ -464,6 +473,7 @@ private def processCallData
   pure {
     call with
     decode := { buffered := decoded.buffered },
+    remainingResponses,
     inbound := inbound,
     pendingRecvCredits := pendingRecvCredits,
     pendingRecvDecodedBytes := pendingRecvDecodedBytes,
@@ -512,24 +522,21 @@ private def informationalResponse (headers : _root_.Http2.Headers) : Bool :=
 
 private def resetProtocolStream (state : ConnState) (streamId : Nat)
     (code : _root_.Http2.ErrorCode) : Except Status (ConnState × Array _root_.Http2.Frame) := do
+  -- HTTP/2 commits the whole chunk first. Later trailers may already have
+  -- closed the stream and pruned its record before we handle a DATA error.
+  unless (_root_.Http2.Connection.stream? state.protocol streamId).any (·.phase != .closed) do
+    return (state, #[])
   let (protocol, reset?) ← ofHttp2 <|
     _root_.Http2.Connection.resetStream state.protocol streamId code
-  let frames := match reset? with
-    | some frame => #[frame]
-    | none => #[]
-  pure ({ state with protocol }, frames)
+  pure ({ state with protocol }, reset?.toArray)
 
 /-- Release the peer's stream slot even when an early OK still needs an ACK. -/
 private def closeRequestLocked (connection : Connection) (state : ConnState)
     (streamId : Nat) : IO ConnState := do
-  if state.dead.isSome then
-    pure state
-  else
-    match _root_.Http2.Connection.resetStream state.protocol streamId .cancel with
-    | .error _ => pure state
-    | .ok (protocol, reset?) =>
-        if let some reset := reset? then enqueueFrames connection #[reset]
-        pure { state with protocol }
+  if state.dead.isSome then return state
+  let .ok (state, frames) := resetProtocolStream state streamId .cancel | return state
+  enqueueFrames connection frames
+  pure state
 
 private def retireCallLocked (connection : Connection) (state : ConnState)
     (record : CallRecord) : IO ConnState := do
@@ -546,7 +553,11 @@ private def handleHeadersEvent (state : ConnState) (streamId : Nat)
         state
       else
         let call :=
-          if trailers || endStream then
+          if !call.seenHeaders && !(match headers.getAll "content-type" with
+              | #[value] => Headers.isGrpcContentType value
+              | _ => false) then
+            failCallRecord (Status.internal "missing or invalid gRPC response content-type") call
+          else if trailers || endStream then
             if call.decode.buffered.isEmpty then
               { call with trailers := some headers }
             else
@@ -1035,7 +1046,7 @@ def connect (config : Config := {}) : IO Connection :=
 private def transportConfig (config : Config) : _root_.Http2.Client.Config := {
   address := config.address
   authority := config.authority
-  scheme := config.scheme
+  scheme := config.scheme.getD "https"
   readSize := config.readSize
   writerLimits := config.writerLimits
   initialWindowSize := clientInitialStreamWindow config
@@ -1138,6 +1149,7 @@ def deadlineSelector (deadlineMs : Nat) : IO (Selector Unit) := do
   }
 
 private structure Admission where
+  unaryResponse : Bool := false
   deadlineMs : Option Nat := none
   cancellation : Option Grpc.Cancellation := none
   owner : Option Grpc.Cancellation := none
@@ -1196,7 +1208,8 @@ private def tryStart (connection : Connection) (path : String)
       if let .error status := requestWrite then
         ref.set (failStateLocked state status)
         return .failed (.failed status)
-      ref.set { state with protocol, calls := state.calls.push { streamId, requestWrite } }
+      let remainingResponses := if admission.unaryResponse then some 1 else none
+      ref.set { state with protocol, calls := state.calls.push { streamId, requestWrite, remainingResponses } }
       pure (.opened { connection, streamId })
 
 private partial def startLoop (connection : Connection) (path : String)
@@ -1218,17 +1231,22 @@ def startBefore (connection : Connection) (path : String) (deadlineMs : Nat)
     | some token, some signal => do
         if ← token.same signal then pure none else pure owner
     | _, _ => pure owner
-  startLoop connection path options { deadlineMs := some deadlineMs, cancellation, owner }
+  startLoop connection path options {
+    unaryResponse := true, deadlineMs := some deadlineMs, cancellation, owner }
+
+private def startCall (connection : Connection) (path : String) (options : CallOptions)
+    (unaryResponse : Bool) : Async (Except Status Call) := do
+  pure <| (← startLoop connection path (fun _ => options) { unaryResponse }).mapError fun
+    | .failed status => status
+    | .cancelled => Status.cancelled "stream admission cancelled"
+    | .deadlineExceeded => Deadline.exceededStatus
 
 /-- Open a stream: send request HEADERS and register the call. The request
 body is streamed afterwards with `Call.send` / `Call.closeSend`. When the peer
 advertises a concurrent-stream limit, opening waits for capacity. -/
 def start (connection : Connection) (path : String) (options : CallOptions := {}) :
-    Async (Except Status Call) := do
-  pure <| (← startLoop connection path (fun _ => options) {}).mapError fun
-    | .failed status => status
-    | .cancelled => Status.cancelled "stream admission cancelled"
-    | .deadlineExceeded => Deadline.exceededStatus
+    Async (Except Status Call) :=
+  startCall connection path options false
 
 namespace Call
 
@@ -1425,14 +1443,17 @@ Buffered messages are delivered before any failure is reported. -/
 def recv? (call : Call) : Async (Except Status (Option ByteArray)) :=
   recvLoop call
 
-/-- Only a valid OK is provisional, and only until the last request write
-settles. Check this under the call lock, including before finish starts. -/
-private def pendingOkWrite? (record : CallRecord) : BaseIO (Option OutboundTicket) := do
-  let some trailers := record.trailers | return none
+private def okTrailers (record : CallRecord) : Bool :=
+  record.trailers.any fun trailers => (Headers.statusFromTrailers trailers).toOption.any Status.isOk
+
+/-- Observe the latest request ticket under the call lock. -/
+private def pendingWrite? (record : CallRecord) : BaseIO (Option OutboundTicket) := do
   let .ok ticket := record.requestWrite | return none
   if ← ticket.completion.isResolved then return none
-  let .ok status := Headers.statusFromTrailers trailers | return none
-  return if status.isOk then some ticket else none
+  return some ticket
+
+private def pendingOkWrite? (record : CallRecord) : BaseIO (Option OutboundTicket) :=
+  if okTrailers record then pendingWrite? record else pure none
 
 private inductive FinishStep where
   | finished (headers : _root_.Http2.Headers) (trailers : _root_.Http2.Headers)
@@ -1517,16 +1538,52 @@ theorem cancelRecord?_committed {record next : CallRecord}
     cases Option.some.inj committed
     exact ⟨active.1, active.2, rfl, rfl⟩
 
+/-- The complete locked transition, given the pending-write observation.
+Only a successfully parsed OK can be provisional. -/
+def cancelActiveRecord? (record : CallRecord) (includePendingOk writePending : Bool) :
+    Option CallRecord :=
+  if includePendingOk && writePending && okTrailers record then
+    cancelRecord? { record with trailers := none }
+  else cancelRecord? record
+
+/-- Failure, malformed trailers, peer rejection and settled OK all preclude
+local cancellation, even before clearing any provisional trailers. -/
+theorem cancelActiveRecord?_committed {record next : CallRecord}
+    {includePendingOk writePending : Bool}
+    (committed : cancelActiveRecord? record includePendingOk writePending = some next) :
+    record.failure = none ∧
+      (record.trailers = none ∨
+        (includePendingOk = true ∧ writePending = true ∧
+         ∃ trailers status, record.trailers = some trailers ∧
+           Headers.statusFromTrailers trailers = .ok status ∧ status.isOk = true)) ∧
+      next.streamId = record.streamId ∧
+      next.failure = some (Status.cancelled "call cancelled locally") := by
+  unfold cancelActiveRecord? at committed
+  split at committed
+  · rename_i provisional
+    obtain ⟨hf, _, hid, hc⟩ := cancelRecord?_committed committed
+    simp only [Bool.and_eq_true] at provisional
+    refine ⟨hf, Or.inr ⟨provisional.1.1, provisional.1.2, ?_⟩, hid, hc⟩
+    have ok := provisional.2
+    unfold okTrailers at ok
+    cases ht : record.trailers with
+    | none => simp [ht] at ok
+    | some trailers =>
+      cases hs : Headers.statusFromTrailers trailers with
+      | error _ => simp [ht, hs, Except.toOption] at ok
+      | ok status =>
+        exact ⟨trailers, status, rfl, hs, by simpa [ht, hs, Except.toOption] using ok⟩
+  · obtain ⟨hf, ht, hid, hc⟩ := cancelRecord?_committed committed
+    exact ⟨hf, Or.inl ht, hid, hc⟩
+
 private def cancelActive (call : Call) (includePendingOk : Bool) : Async Bool := do
   let cancelled ← call.connection.state.atomically do
     let state ← get
     match findCall? state.calls call.streamId with
     | none => pure none
     | some record =>
-        let record := if includePendingOk && (← pendingOkWrite? record).isSome then
-            { record with trailers := none }
-          else record
-        match cancelRecord? record with
+        let writePending := (← pendingWrite? record).isSome
+        match cancelActiveRecord? record includePendingOk writePending with
         | none => pure none
         | some record => do
           let state := { state with calls := replaceCall state.calls record }
@@ -1558,8 +1615,8 @@ private partial def collectResponses (call : Call) (out : Array ByteArray) :
 /-- Keep transport failures typed until the public wrapper chooses how to
 report them. Converting a status to an IO user error loses its gRPC code. -/
 private def callRawResult (connection : Connection) (path : String) (requests : Array ByteArray)
-    (options : CallOptions) : Async (Except Status CallResult) := do
-  let call ← match ← start connection path options with
+    (options : CallOptions) (unaryResponse : Bool := false) : Async (Except Status CallResult) := do
+  let call ← match ← startCall connection path options unaryResponse with
     | .ok call => pure call
     | .error status => return .error status
   let mut sendFailure : Option Status := none
@@ -1596,7 +1653,7 @@ def callRaw (connection : Connection) (path : String) (requests : Array ByteArra
 def call (connection : Connection) (path : String) (request : ByteArray)
     (options : CallOptions := {}) : Async (Except Status (_root_.Http2.Headers × ByteArray)) := do
   try
-    let result ← match ← callRawResult connection path #[request] options with
+    let result ← match ← callRawResult connection path #[request] options (unaryResponse := true) with
       | .ok result => pure result
       | .error status => return .error status
     if result.status.code != Code.ok then

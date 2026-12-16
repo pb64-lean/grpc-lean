@@ -1158,6 +1158,12 @@ private def runHandler (action : GrpcM α) : IO (Except Status α) := do
   catch err =>
     pure (.error (Status.ofIOError err))
 
+private def finishHandler (result : Except Status α) (cancelOnDeadline : IO Unit) :
+    IO (Except Status α) := do
+  if let .error status := result then
+    if status.code == .deadlineExceeded then cancelOnDeadline
+  pure result
+
 /-
 `IO.waitAny` blocks a Lean scheduler worker and does not provision a replacement
 worker (unlike `Task.get`).  In the old implementation every timed RPC blocked
@@ -1166,15 +1172,12 @@ enough concurrent calls could therefore occupy the whole pool before any
 handler ran.  This race is continuation based: the dispatch task depends on a
 winner promise and returns its worker while the handler and libuv timer run.
 -/
-/-- Run one call phase against an absolute monotonic deadline without parking
-a scheduler worker.  Managed transports supply `runtime?` to retain the exact
-child across cancellation; callers that install custom authorization use the
-same primitive and join its retained child before returning. -/
-def runWithDeadlineUntilAsync (deadline? : Option Nat) (action : GrpcM α)
-    (runtime? : Option DeadlineRuntime := none) :
+private def runDeadlinePhaseAsync (deadline? : Option Nat) (action : GrpcM α)
+    (runtime? : Option DeadlineRuntime) (discardResult : α → IO Unit)
+    (cancelOnDeadline : IO Unit) :
     Std.Async.Async (Except Status α) := do
   match deadline? with
-  | none => runHandler action
+  | none => finishHandler (← runHandler action) cancelOnDeadline
   | some deadline => do
       let externalTimer := runtime?.any (fun runtime => runtime.externalTimer)
       -- A managed scheduler already owns the absolute instant.  Only the
@@ -1185,6 +1188,7 @@ def runWithDeadlineUntilAsync (deadline? : Option Nat) (action : GrpcM α)
         if externalTimer then pure 0
         else remainingUntilDeadlineMilliseconds deadline
       if !externalTimer && remainingMilliseconds == 0 then
+        cancelOnDeadline
         return .error Deadline.exceededStatus
       let winner ← IO.Promise.new
       -- Standalone calls get one native timer. Managed transports register
@@ -1222,18 +1226,20 @@ def runWithDeadlineUntilAsync (deadline? : Option Nat) (action : GrpcM α)
             winner.resolve (.expired : DeadlineResult α)
           else
             winner.resolve (.completed result)
+          -- Only this child can publish .completed. A timer or cancellation
+          -- can win even between the clock check and resolve. In that case
+          -- this child still owns any acquired stream until it is cancelled.
+          if let .ok value := result then
+            match winner.result?.get with
+            | some (.completed _) => pure ()
+            | _ => discardResult value
           pure ()
-      -- A managed transport retains this exact join through `runtime?` and
-      -- deliberately performs it only after publishing the terminal response.
-      -- Standalone callers have no later lifecycle owner, so they must finish
-      -- cancellation before this primitive returns instead of orphaning an
-      -- uncooperative handler/stream receive.
-      let joinHandlerIfUnmanaged : Std.Async.Async Unit := do
-        if runtime?.isNone then
-          try
-            discard <| Std.Async.Async.ofAsyncTask handlerTask
-          catch _ =>
-            pure ()
+      -- Managed transports retain this join until after the terminal response.
+      let join : Std.Async.Async Unit := do
+        try
+          discard <| Std.Async.Async.ofAsyncTask handlerTask
+        catch _ =>
+          pure ()
       try
         -- Resolve at the actual handler completion point.  A callback queued
         -- after the timer would otherwise turn a pre-deadline completion into
@@ -1247,11 +1253,6 @@ def runWithDeadlineUntilAsync (deadline? : Option Nat) (action : GrpcM α)
               let expire : IO Unit := do
                 winner.resolve (.expired : DeadlineResult α)
                 IO.cancel handlerTask
-              let join : Std.Async.Async Unit := do
-                try
-                  discard <| Std.Async.Async.ofAsyncTask handlerTask
-                catch _ =>
-                  pure ()
               runtime.registerTask deadline cancel expire join
         let selected ← Std.Async.Async.ofAsyncTask
           (Std.Async.AsyncTask.ofPurePromise winner
@@ -1262,29 +1263,49 @@ def runWithDeadlineUntilAsync (deadline? : Option Nat) (action : GrpcM α)
         match selected with
         | .completed result =>
             unregister
-            pure result
+            finishHandler result cancelOnDeadline
         | .expired =>
             IO.cancel handlerTask
-            joinHandlerIfUnmanaged
+            -- Task cancellation alone cannot wake a channel receive. Close
+            -- its stream before waiting for the standalone child to finish.
+            cancelOnDeadline
+            if runtime?.isNone then join
             pure (.error Deadline.exceededStatus)
         | .failed error =>
             IO.cancel handlerTask
-            joinHandlerIfUnmanaged
+            if runtime?.isNone then
+              cancelOnDeadline
+              join
             pure (.error (Status.ofIOError error))
       catch error =>
+        winner.resolve (.failed error)
         IO.cancel handlerTask
-        try
-          discard <| Std.Async.Async.ofAsyncTask handlerTask
-        catch _ =>
-          pure ()
+        cancelOnDeadline
+        join
         stopDeadlineTimer
+        -- Registration or release can itself fail after the child transferred
+        -- ownership to the dispatcher.
+        if let some (.completed (.ok value)) := winner.result?.get then
+          discardResult value
         pure (.error (Status.ofIOError error))
 
-private def runWithDeadlineUntil (deadline? : Option Nat) (action : GrpcM α) : GrpcM α :=
+/-- Run one call phase against an absolute monotonic deadline without parking
+a scheduler worker.  Managed transports supply `runtime?` to retain the exact
+child across cancellation; callers that install custom authorization use the
+same primitive and join its retained child before returning. -/
+def runWithDeadlineUntilAsync (deadline? : Option Nat) (action : GrpcM α)
+    (runtime? : Option DeadlineRuntime := none) (discardResult : α → IO Unit := fun _ => pure ()) :
+    Std.Async.Async (Except Status α) :=
+  runDeadlinePhaseAsync deadline? action runtime? discardResult (pure ())
+
+private def runWithDeadlineUntil (deadline? : Option Nat) (action : GrpcM α)
+    (discardResult : α → IO Unit := fun _ => pure ()) (cancelOnDeadline : IO Unit := pure ()) :
+    GrpcM α :=
   match deadline? with
-  | none => ExceptT.mk (runHandler action)
+  | none => ExceptT.mk do finishHandler (← runHandler action) cancelOnDeadline
   | some deadline => ExceptT.mk <|
-      Std.Async.Async.block (runWithDeadlineUntilAsync (some deadline) action)
+      Std.Async.Async.block (runDeadlinePhaseAsync (some deadline) action none discardResult
+        cancelOnDeadline)
 
 private def checkSendDataSize (registry : Registry) (data : ByteArray) : GrpcM Unit := do
   match registry.maxSendMessageSize with
@@ -1319,11 +1340,21 @@ private def validateServerStreamingResponse (registry : Registry)
     checkSendDataSize registry message
   pure response
 
+private def cancelStream (stream : MessageStream α) : IO Unit := do
+  try
+    discard <| stream.cancel.run
+  catch _ =>
+    pure ()
+
 private def validateServerStreamingStreamResponse (registry : Registry)
     (response : ServerStreamingStreamResponse) : GrpcM ServerStreamingStreamResponse := do
-  GrpcM.ofExcept (Headers.validateResponseMetadata response.metadata)
-  GrpcM.ofExcept (Headers.validateResponseTrailers response.trailers)
-  validateStatusDetailsTrailer response.status response.trailers
+  try
+    GrpcM.ofExcept (Headers.validateResponseMetadata response.metadata)
+    GrpcM.ofExcept (Headers.validateResponseTrailers response.trailers)
+    validateStatusDetailsTrailer response.status response.trailers
+  catch status =>
+    cancelStream response.messages
+    throw status
   let messages := response.messages.mapM fun message => do
     checkSendDataSize registry message
     pure message
@@ -1349,26 +1380,12 @@ private def collectServerStreamingStreamResponse (response : ServerStreamingStre
     trailers := response.trailers
   }
 
-private def cancelAfterDeadline (stream : MessageStream α) : IO Unit := do
-  try
-    discard <| stream.cancel.run
-  catch _ =>
-    pure ()
-
 private def withDeadlineUntil (deadline? : Option Nat) (stream : MessageStream α) :
     MessageStream α :=
-  {
-    recv? := ExceptT.mk do
-      match ← (runWithDeadlineUntil deadline? stream.recv?).run with
-      | .ok value => pure (.ok value)
-      | .error status =>
-          if status.code == Code.deadlineExceeded then
-            cancelAfterDeadline stream
-          pure (.error status),
-    cancel := stream.cancel
-  }
+  { stream with
+    recv? := runWithDeadlineUntil deadline? stream.recv? (cancelOnDeadline := cancelStream stream) }
 
-private def decodeUnaryRequestHeaders (metadata : _root_.Http2.Headers) (bodySize : Nat)
+private def decodeAggregateRequestHeaders (metadata : _root_.Http2.Headers) (bodySize : Nat)
     (headerDeadline : Option Nat)
     (trustedPreflight? : Option Headers.RequestPreflight) :
     GrpcM (MethodName × Option Timeout × Option Nat) := do
@@ -1398,56 +1415,44 @@ private def unaryRequestFromIdentityMessages (metadata : _root_.Http2.Headers)
     data := message.data
   }
 
-private def decodeUnaryRequestFromIdentityMessages (metadata : _root_.Http2.Headers)
-    (bodySize : Nat) (messages : Array Message)
-    (headerDeadline : Option Nat := none)
-    (trustedPreflight? : Option Headers.RequestPreflight := none) :
-    GrpcM UnaryRequest := do
-  let (method, timeout, deadline?) ←
-    decodeUnaryRequestHeaders metadata bodySize headerDeadline trustedPreflight?
-  unaryRequestFromIdentityMessages metadata method timeout deadline? messages
-
 private def decodeUnaryRequest (registry : Registry) (metadata : _root_.Http2.Headers) (body : ByteArray)
     (headerDeadline : Option Nat := none)
     (trustedPreflight? : Option Headers.RequestPreflight := none) :
     GrpcM UnaryRequest := do
   let (method, timeout, deadline?) ←
-    decodeUnaryRequestHeaders metadata body.size headerDeadline trustedPreflight?
+    decodeAggregateRequestHeaders metadata body.size headerDeadline trustedPreflight?
   let messages : Array Message ←
     GrpcM.ofExcept (Message.decodeAllWithLimit registry.maxReceiveMessageSize body)
   unaryRequestFromIdentityMessages metadata method timeout deadline? messages
 
-/-- Validate/decompress one transport aggregate and consume its first framing
-pass directly when it is already entirely identity-framed. Compressed bodies
-retain the established normalize/re-encode/body-decode path. -/
+/-- Decode a transport aggregate, retaining the first framing pass for identity
+messages. HTTP Content-Length always describes the original wire body. -/
+private def decodeTransportMessages (registry : Registry) (usesGzip : Bool) (body : ByteArray) :
+    GrpcM (Array Message) := do
+  match ← GrpcM.ofExcept (Message.prepareBody usesGzip registry.maxReceiveMessageSize body) with
+  | .identity messages => pure messages
+  | .rewritten normalized =>
+      GrpcM.ofExcept (Message.decodeAllWithLimit registry.maxReceiveMessageSize normalized)
+
 private def decodeUnaryTransportBody (registry : Registry) (metadata : _root_.Http2.Headers)
     (usesGzip : Bool) (body : ByteArray)
     (headerDeadline : Option Nat := none)
     (trustedPreflight? : Option Headers.RequestPreflight := none) :
     GrpcM UnaryRequest := do
-  let prepared ← GrpcM.ofExcept <|
-    Message.prepareBody usesGzip registry.maxReceiveMessageSize body
-  match prepared with
-  | .identity messages =>
-      decodeUnaryRequestFromIdentityMessages metadata body.size messages
-        headerDeadline trustedPreflight?
-  | .rewritten normalized =>
-      decodeUnaryRequest registry metadata normalized headerDeadline trustedPreflight?
+  let (method, timeout, deadline?) ←
+    decodeAggregateRequestHeaders metadata body.size headerDeadline trustedPreflight?
+  let messages ← decodeTransportMessages registry usesGzip body
+  unaryRequestFromIdentityMessages metadata method timeout deadline? messages
 
 private def decodeClientStreamingRequest (registry : Registry) (metadata : _root_.Http2.Headers)
     (body : ByteArray) (headerDeadline : Option Nat := none)
     (trustedPreflight? : Option Headers.RequestPreflight := none) :
     GrpcM ClientStreamingRequest := do
-  let (method, timeout, deadline?) ← match trustedPreflight? with
-    | none => do
-        let method ← GrpcM.ofExcept (Headers.validateUnaryRequestHeaders metadata)
-        let timeout ← GrpcM.ofExcept (Headers.timeout? metadata)
-        GrpcM.ofExcept (Headers.validateContentLength metadata body.size)
-        pure (method, timeout, ← deadlineForTimeout timeout headerDeadline)
-    | some preflight => do
-        GrpcM.ofExcept (Headers.validateContentLengthValue preflight.contentLength body.size)
-        pure (preflight.method, preflight.timeout, headerDeadline)
-  let messages : Array Message ← GrpcM.ofExcept (Message.decodeAllWithLimit registry.maxReceiveMessageSize body)
+  let (method, timeout, deadline?) ←
+    decodeAggregateRequestHeaders metadata body.size headerDeadline trustedPreflight?
+  let messages ← match trustedPreflight? with
+    | some preflight => decodeTransportMessages registry preflight.requestUsesGzip body
+    | none => GrpcM.ofExcept (Message.decodeAllWithLimit registry.maxReceiveMessageSize body)
   for message in messages do
     if message.compressed != CompressionFlag.identity then
       throw (Status.unimplemented "compressed requests are not supported")
@@ -1509,28 +1514,17 @@ def streamHandlerOfBidirectionalStreaming (handler : BidirectionalStreamingHandl
 private structure PreparedDispatch (α : Type) where
   deadline : Option Nat
   action : GrpcM α
+  discardResult : α → IO Unit := fun _ => pure ()
 
 private def runPreparedDispatchAsync (prepared : PreparedDispatch α)
     (cancelOnDeadline : IO Unit := pure ()) (runtime? : Option DeadlineRuntime := none) :
-    Std.Async.Async (Except Status α) := do
-  let result ← runWithDeadlineUntilAsync prepared.deadline prepared.action runtime?
-  match result with
-  | .error status =>
-      if status.code == Code.deadlineExceeded then
-        cancelOnDeadline
-      pure (.error status)
-  | .ok value => pure (.ok value)
+    Std.Async.Async (Except Status α) :=
+  runDeadlinePhaseAsync prepared.deadline prepared.action runtime? prepared.discardResult
+    cancelOnDeadline
 
 private def runPreparedDispatch (prepared : PreparedDispatch α)
     (cancelOnDeadline : IO Unit := pure ()) : GrpcM α :=
-  ExceptT.mk do
-    let result ← (runWithDeadlineUntil prepared.deadline prepared.action).run
-    match result with
-    | .error status =>
-        if status.code == Code.deadlineExceeded then
-          cancelOnDeadline
-        pure (.error status)
-    | .ok value => pure (.ok value)
+  runWithDeadlineUntil prepared.deadline prepared.action prepared.discardResult cancelOnDeadline
 
 private def prepareUnaryRequestDispatch (registry : Registry) (request : UnaryRequest)
     (handler? : Option UnaryHandler) : GrpcM (PreparedDispatch UnaryResponse) := do
@@ -1568,7 +1562,11 @@ private def prepareServerStreamingStreamDispatch (registry : Registry) (metadata
     (headerDeadline : Option Nat)
     (trustedPreflight? : Option Headers.RequestPreflight := none) :
     GrpcM (PreparedDispatch ServerStreamingStreamResponse) := do
-  let request ← decodeUnaryRequest registry metadata body headerDeadline trustedPreflight?
+  let request ← match trustedPreflight? with
+    | some preflight =>
+      decodeUnaryTransportBody registry metadata preflight.requestUsesGzip body
+        headerDeadline trustedPreflight?
+    | none => decodeUnaryRequest registry metadata body headerDeadline
   let handler ← match handler? with
     | some handler => pure handler
     | none =>
@@ -1583,6 +1581,7 @@ private def prepareServerStreamingStreamDispatch (registry : Registry) (metadata
     action := do
       let response ← handler request
       validateServerStreamingStreamResponse registry response
+    discardResult := fun response => cancelStream response.messages
   }
 
 private def prepareClientStreamingDispatch (registry : Registry) (metadata : _root_.Http2.Headers)
@@ -1629,6 +1628,7 @@ private def prepareBidirectionalStreamingDispatch (registry : Registry) (metadat
     action := do
       let response ← handler request
       validateServerStreamingStreamResponse registry response
+    discardResult := fun response => cancelStream response.messages
   }
 
 def dispatchUnary (registry : Registry) (metadata : _root_.Http2.Headers) (body : ByteArray)
@@ -1803,7 +1803,7 @@ def dispatchClientStreamingMessageStream (registry : Registry) (metadata : _root
     GrpcM UnaryResponse := do
   let prepared ←
     prepareClientStreamingDispatch registry metadata messages handler? headerDeadline
-  runPreparedDispatch prepared (cancelAfterDeadline messages)
+  runPreparedDispatch prepared (cancelStream messages)
 
 def dispatchClientStreamingMessageStreamAsync (registry : Registry) (metadata : _root_.Http2.Headers)
     (messages : MessageStream ByteArray)
@@ -1814,7 +1814,7 @@ def dispatchClientStreamingMessageStreamAsync (registry : Registry) (metadata : 
       prepareClientStreamingDispatch registry metadata messages handler? headerDeadline with
   | .error status => pure (.error status)
   | .ok prepared =>
-      runPreparedDispatchAsync prepared (cancelAfterDeadline messages) runtime?
+      runPreparedDispatchAsync prepared (cancelStream messages) runtime?
 
 def dispatchManagedClientStreamingMessageStreamAsync (registry : Registry)
     (metadata : _root_.Http2.Headers) (messages : MessageStream ByteArray)
@@ -1826,7 +1826,7 @@ def dispatchManagedClientStreamingMessageStreamAsync (registry : Registry)
         (some preflight) with
   | .error status => pure (.error status)
   | .ok prepared =>
-      runPreparedDispatchAsync prepared (cancelAfterDeadline messages) runtime?
+      runPreparedDispatchAsync prepared (cancelStream messages) runtime?
 
 def dispatchClientStreaming (registry : Registry) (metadata : _root_.Http2.Headers) (body : ByteArray)
     (handler? : Option ClientStreamingStreamHandler := none)
@@ -1871,7 +1871,7 @@ def dispatchBidirectionalStreamingMessageStream (registry : Registry) (metadata 
     GrpcM ServerStreamingStreamResponse := do
   let prepared ←
     prepareBidirectionalStreamingDispatch registry metadata messages handler? headerDeadline
-  let response ← runPreparedDispatch prepared (cancelAfterDeadline messages)
+  let response ← runPreparedDispatch prepared (cancelStream messages)
   let combinedMessages : MessageStream ByteArray := {
     recv? := response.messages.recv?,
     cancel := do
@@ -1893,7 +1893,7 @@ def dispatchBidirectionalStreamingMessageStreamAsync (registry : Registry)
       prepareBidirectionalStreamingDispatch registry metadata messages handler? headerDeadline with
   | .error status => pure (.error status)
   | .ok prepared =>
-      match ← runPreparedDispatchAsync prepared (cancelAfterDeadline messages) runtime? with
+      match ← runPreparedDispatchAsync prepared (cancelStream messages) runtime? with
       | .error status => pure (.error status)
       | .ok response =>
           let response := {
@@ -1917,7 +1917,7 @@ def dispatchManagedBidirectionalStreamingMessageStreamAsync (registry : Registry
         (some preflight) with
   | .error status => pure (.error status)
   | .ok prepared =>
-      match ← runPreparedDispatchAsync prepared (cancelAfterDeadline messages) runtime? with
+      match ← runPreparedDispatchAsync prepared (cancelStream messages) runtime? with
       | .error status => pure (.error status)
       | .ok response =>
           let response := {
@@ -1976,15 +1976,13 @@ def dispatchBidirectionalStreaming (registry : Registry) (metadata : _root_.Http
     registry.dispatchBidirectionalStreamingStream metadata body handler? headerDeadline
   collectServerStreamingStreamResponse response
 
-/-- Await one stream element without parking the managed server's dispatch
-worker.  Expiry is reported immediately: the owner that turns this status into
-a terminal response must publish that response before running arbitrary stream
-cleanup.  The synchronous Registry streaming API retains its existing
-cancel-before-return behavior through `withDeadlineUntil`. -/
+/-- Managed owners publish the terminal response before stream cleanup.
+Standalone receives cancel the stream and join the child before returning. -/
 def recvWithDeadlineUntilAsync (deadline? : Option Nat) (stream : MessageStream α)
     (runtime? : Option DeadlineRuntime := none) :
     Std.Async.Async (Except Status (Option α)) :=
-  runWithDeadlineUntilAsync deadline? stream.recv? runtime?
+  runDeadlinePhaseAsync deadline? stream.recv? runtime? (fun _ => pure ())
+    (if runtime?.isNone then cancelStream stream else pure ())
 
 /-! ## Registry well-formedness -/
 

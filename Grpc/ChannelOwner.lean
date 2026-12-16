@@ -31,7 +31,7 @@ structure Hooks (Resource : Type) where
 inductive UseError where
   | unavailable (cause : AcquireError)
   | action (cause : IO.Error)
-  /-- The exact call could not prove terminal cleanup; the channel was closed. -/
+  /-- The exact call could not prove terminal cleanup and triggered close. -/
   | cleanupUncertain
   | supervisorInvariant
 
@@ -294,13 +294,11 @@ inductive CheckedResult (α : Type) where
   | cleanupUncertain
 
 /--
-Run an action whose cleanup acknowledgement is part of its result.
-
-An uncertain result poisons the whole shared transport: no later action can be
-admitted, all already-admitted leases drain, and this call does not return
-until the exactly-once connection close has completed or failed.
+Poison atomically on uncertain cleanup and leave the close driver in owner
+custody. A managed caller can be nested inside another lease on this owner,
+so it must defer joining that driver until all of the leases have drained.
 -/
-def withResourceChecked
+def withResourceCheckedDeferred
     (owner : Owner Resource)
     (action : Resource → IO (CheckedResult α)) :
     IO (Except UseError α) := do
@@ -328,9 +326,23 @@ def withResourceChecked
       | .ok .cleanupUncertain =>
           match ← owner.poisonAndReleaseLease lease with
           | .error () => pure (.error .supervisorInvariant)
-          | .ok _ =>
-              discard <| owner.awaitCompletion
-              pure (.error .cleanupUncertain)
+          | .ok _ => pure (.error .cleanupUncertain)
+
+/--
+Run an action whose cleanup acknowledgement is part of its result.
+
+An uncertain result poisons the whole shared transport: no later action can be
+admitted, all already-admitted leases drain, and this call does not return
+until the exactly-once connection close has completed or failed.
+-/
+def withResourceChecked
+    (owner : Owner Resource)
+    (action : Resource → IO (CheckedResult α)) :
+    IO (Except UseError α) := do
+  let result ← owner.withResourceCheckedDeferred action
+  if let .error .cleanupUncertain := result then
+    discard <| owner.awaitCompletion
+  pure result
 
 end Owner
 

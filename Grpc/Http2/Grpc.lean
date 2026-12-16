@@ -16,6 +16,7 @@ authorization have already completed. -/
 structure ManagedRequest where
   streamId : Nat
   metadata : _root_.Http2.Headers
+  /-- Original DATA octets, including the gRPC frame prefixes, before decompression. -/
   body : ByteArray
   deadline : Option Nat
 
@@ -63,32 +64,20 @@ def dispatchManagedRequestWithAsync (registry : Registry) (request : ManagedRequ
       | .ok response => pure (.ok (.unary response))
       | .error status => pure (.ok (unaryError status))
   | .serverStreaming handler =>
-      match Message.decompressBody preflight.requestUsesGzip
-          registry.maxReceiveMessageSize request.body with
-      | .error status => pure (.ok (unaryError status))
-      | .ok body =>
-          match ← registry.dispatchManagedServerStreamingStreamAsync
-              request.metadata body preflight handler request.deadline runtime? with
-          | .ok (response, deadline) => pure (.ok (.streaming response deadline))
-          | .error status => pure (.ok (emptyStreaming status))
+      match ← registry.dispatchManagedServerStreamingStreamAsync
+          request.metadata request.body preflight handler request.deadline runtime? with
+      | .ok (response, deadline) => pure (.ok (.streaming response deadline))
+      | .error status => pure (.ok (emptyStreaming status))
   | .clientStreaming handler =>
-      match Message.decompressBody preflight.requestUsesGzip
-          registry.maxReceiveMessageSize request.body with
+      match ← registry.dispatchManagedClientStreamingAsync request.metadata request.body
+          preflight handler request.deadline runtime? with
+      | .ok response => pure (.ok (.unary response))
       | .error status => pure (.ok (unaryError status))
-      | .ok body =>
-          match ← registry.dispatchManagedClientStreamingAsync request.metadata body
-              preflight handler request.deadline runtime? with
-          | .ok response => pure (.ok (.unary response))
-          | .error status => pure (.ok (unaryError status))
   | .bidirectionalStreaming handler =>
-      match Message.decompressBody preflight.requestUsesGzip
-          registry.maxReceiveMessageSize request.body with
-      | .error status => pure (.ok (unaryError status))
-      | .ok body =>
-          match ← registry.dispatchManagedBidirectionalStreamingStreamAsync
-              request.metadata body preflight handler request.deadline runtime? with
-          | .ok (response, deadline) => pure (.ok (.streaming response deadline))
-          | .error status => pure (.ok (emptyStreaming status))
+      match ← registry.dispatchManagedBidirectionalStreamingStreamAsync
+          request.metadata request.body preflight handler request.deadline runtime? with
+      | .ok (response, deadline) => pure (.ok (.streaming response deadline))
+      | .error status => pure (.ok (emptyStreaming status))
 
 end Transport
 end Http2

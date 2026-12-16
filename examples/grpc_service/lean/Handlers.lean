@@ -20,7 +20,7 @@ private structure DecodeState where
 private abbrev DecodeM := StateT DecodeState (Except String)
 
 @[extern "user_repository_create_user"]
-private opaque userRepositoryCreateUserRaw : String -> String -> IO String
+private opaque userRepositoryCreateUserRaw (username email : @& String) : IO String
 
 @[extern "user_repository_get_user"]
 private opaque userRepositoryGetUserRaw : UInt64 -> IO String
@@ -29,8 +29,9 @@ private opaque userRepositoryGetUserRaw : UInt64 -> IO String
 private opaque userRepositoryGetUserWithEmailMatchesRaw : UInt64 -> IO String
 
 @[extern "user_repository_update_user"]
-private opaque userRepositoryUpdateUserRaw :
-  UInt64 -> Bool -> String -> Bool -> String -> Bool -> UInt32 -> IO String
+private opaque userRepositoryUpdateUserRaw (id : UInt64)
+  (hasUsername : Bool) (username : @& String) (hasEmail : Bool) (email : @& String)
+  (hasStatus : Bool) (status : UInt32) : IO String
 
 @[extern "user_repository_delete_user"]
 private opaque userRepositoryDeleteUserRaw : UInt64 -> IO String

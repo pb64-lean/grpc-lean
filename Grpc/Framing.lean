@@ -634,11 +634,9 @@ keep the identity flag, so negotiated compression never expands the retained
 or transmitted message. -/
 def gzipped (data : ByteArray) : Message :=
   if data.size >= gzipCompressThreshold then
-    let compressed := Zlib.Gzip.compress data
-    if compressed.size < data.size then
-      { compressed := .compressed, data := compressed }
-    else
-      { data := data }
+    match Zlib.Gzip.compress data (clampUInt32 (data.size - 1)) with
+    | some compressed => { compressed := .compressed, data := compressed }
+    | none => { data := data }
   else
     { data := data }
 

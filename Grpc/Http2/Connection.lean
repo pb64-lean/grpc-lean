@@ -221,11 +221,18 @@ def register (scheduler : DeadlineScheduler) (deadline : Nat)
             state with registrations := state.registrations.erase id
           }
 
+/-- Counts live callbacks, including those holding incomplete request bodies. -/
+def registrationCount (scheduler : DeadlineScheduler) : IO Nat :=
+  scheduler.state.atomically do
+    let state ← get
+    pure (state.registrations.size + state.pendingBodies.size)
+
 /-- Reconcile the one timer registration owned by an incomplete request body.
 Unchanged DATA frames are a no-op; completion/reset erases by stream id, and a
-newly authorized body installs exactly one callback on the connection timer. -/
+newly authorized body installs exactly one callback on the connection timer.
+Return the notification to run after releasing the connection mutex. -/
 private def reconcilePendingBody (scheduler : DeadlineScheduler) (streamId : Nat)
-    (deadline? : Option Nat) (expire fail : Nat → IO Unit) : IO Unit := do
+    (deadline? : Option Nat) (expire fail : Nat → IO Unit) : IO (IO Unit) := do
   let (failedDeadline?, shouldWake) ← scheduler.state.atomically do
     let state ← get
     match deadline? with
@@ -264,12 +271,13 @@ private def reconcilePendingBody (scheduler : DeadlineScheduler) (streamId : Nat
                 }
               }
               pure (none, shouldWake)
-  match failedDeadline? with
-  | some deadline =>
-      try fail deadline catch _ => pure ()
-  | none =>
-      if shouldWake then
-        discard <| scheduler.wake.trySend ()
+  pure do
+    match failedDeadline? with
+    | some deadline =>
+        try fail deadline catch _ => pure ()
+    | none =>
+        if shouldWake then
+          discard <| scheduler.wake.trySend ()
 
 /-- Stop and join the exact scheduler task. -/
 def shutdown (scheduler : DeadlineScheduler) : Std.Async.Async Unit := do
@@ -581,15 +589,16 @@ control remain exclusively in `Http2.Connection.State`. -/
 inductive OutboundCommand where
   | headers (streamId : Nat) (fields : _root_.Http2.Headers) (endStream : Bool)
   | data (streamId : Nat) (bytes : ByteArray) (endStream : Bool)
+  | reset (streamId : Nat) (code : _root_.Http2.ErrorCode)
   deriving Inhabited
 
 namespace OutboundCommand
 
 def streamId : OutboundCommand → Nat
-  | .headers streamId _ _ | .data streamId _ _ => streamId
+  | .headers streamId _ _ | .data streamId _ _ | .reset streamId _ => streamId
 
 def bufferedBytes : OutboundCommand → Nat
-  | .headers _ _ _ => 0
+  | .headers _ _ _ | .reset _ _ => 0
   | .data _ bytes _ => bytes.size
 
 end OutboundCommand
@@ -622,6 +631,10 @@ structure State where
   /-- Per-stream ordered gRPC response operations not yet admitted by peer
   flow-control. These are semantic operations rather than pre-encoded frames. -/
   pendingResponses : Array PendingResponseQueue := #[]
+  /-- Each nonempty batch reserves the next writer position when the
+  protocol transition that generated it is committed. -/
+  writerTail : Task (Option (Except Status Unit)) := Task.pure (some (.ok ()))
+  pendingWrites : Nat := 0
   /-- Connection-wide retained DATA budget, normally one configured maximum
   response message plus its gRPC prefix. -/
   maxPendingResponseBytes : Nat := maxPendingOutboundBytes
@@ -670,6 +683,7 @@ def isDrainedAfterOutboundGoAway (state : State) : Bool :=
         && state.activeAuthorizations.isEmpty
         && state.pendingDispatchPublications.isEmpty
         && state.pendingResponses.isEmpty
+        && state.pendingWrites == 0
 
 private def findStream? (streams : Array StreamState) (streamId : Nat) : Option StreamState :=
   streams.find? (fun stream => stream.streamId == streamId)
@@ -753,10 +767,22 @@ private def replaceActiveRequestStream (streams : Array ActiveRequestStream)
     (stream : ActiveRequestStream) : Array ActiveRequestStream :=
   (removeActiveRequestStream streams stream.streamId).push stream
 
-private def pendingResponseBytes (queues : Array PendingResponseQueue) : Nat :=
-  queues.foldl (fun total queue =>
-    total + queue.commands.foldl (fun subtotal command =>
-      subtotal + command.bufferedBytes) 0) 0
+/-- HTTP/2 commits a whole chunk before gRPC handles its events. A later reset
+can invalidate a queue before an earlier event checks the budget or flushes it. -/
+private def nextResponse? (state : State) (queue : PendingResponseQueue) :
+    Option OutboundCommand := do
+  let command ← queue.commands[0]?
+  let stream ← _root_.Http2.Connection.stream? state.protocol queue.streamId
+  match command with
+  -- A rejection can still reset an unfinished upload after sending END_STREAM.
+  | .reset .. => guard (stream.phase.localOpen || stream.phase.remoteOpen)
+  | _ => guard stream.phase.localOpen
+  return command
+
+private def pendingResponseBytes (state : State) : Nat :=
+  state.pendingResponses.foldl (fun total queue =>
+    if (nextResponse? state queue).isNone then total else
+      queue.commands.foldl (fun n command => n + command.bufferedBytes) total) 0
 
 private def removePendingResponsesForStream (queues : Array PendingResponseQueue)
     (streamId : Nat) : Array PendingResponseQueue :=
@@ -787,71 +813,106 @@ private def rotateResponseQueue (queues : Array PendingResponseQueue)
   let rest := queues.extract 1 queues.size
   if queue.commands.isEmpty then rest else rest.push queue
 
-/-- Commit queued output in round-robin order. A DATA command without credit
-rotates behind other streams, so it cannot block their headers or writable
-DATA. Commands within each stream retain their original order. -/
+/-- Rotate flow-controlled DATA behind other streams. All frames committed
+here, including complete header blocks, enter the writer as one batch. -/
 private partial def flushResponses (state : State)
     (emitted : Array _root_.Http2.Frame := #[]) (blocked : Nat := 0) :
     Except Status (State × Array _root_.Http2.Frame) := do
-  match (state.pendingResponses[0]? : Option PendingResponseQueue) with
-  | none => pure (state, emitted)
-  | some queue =>
-    match (queue.commands[0]? : Option OutboundCommand) with
-    | none =>
-        flushResponses { state with pendingResponses :=
-          state.pendingResponses.extract 1 state.pendingResponses.size } emitted 0
-    | some (OutboundCommand.headers streamId fields endStream) =>
+  let some queue := state.pendingResponses[0]? | return (state, emitted)
+  let some command := nextResponse? state queue |
+    return ← flushResponses { state with
+      pendingResponses := state.pendingResponses.extract 1 state.pendingResponses.size } emitted 0
+  let credit := if command.bufferedBytes == 0 then 0 else
+    (_root_.Http2.Connection.outboundCredit? state.protocol queue.streamId).getD 0
+  if command.bufferedBytes > 0 && credit == 0 then
+    let state := { state with pendingResponses := rotateResponseQueue state.pendingResponses queue }
+    if blocked + 1 >= state.pendingResponses.size then
+      return (state, emitted)
+    return ← flushResponses state emitted (blocked + 1)
+  let (protocol, frames, remainder) ← match command with
+    | .headers streamId fields endStream => do
         let (protocol, frames) ← ofHttp2 <|
           _root_.Http2.Connection.sendHeaders state.protocol streamId fields endStream
-        let queue := replaceQueueHead queue none
-        flushResponses {
-          state with
-          protocol := protocol
-          pendingResponses := rotateResponseQueue state.pendingResponses queue
-        } (emitted.append frames) 0
-    | some (OutboundCommand.data streamId bytes endStream) =>
-        let credit := (_root_.Http2.Connection.outboundCredit? state.protocol streamId).getD 0
-        if !bytes.isEmpty && credit == 0 then
-          let pendingResponses := rotateResponseQueue state.pendingResponses queue
-          if blocked + 1 >= state.pendingResponses.size then
-            pure ({ state with pendingResponses := pendingResponses }, emitted)
-          else
-            flushResponses { state with pendingResponses := pendingResponses }
-              emitted (blocked + 1)
-        else
-          let sendSize := Nat.min bytes.size credit
-          let chunk := if sendSize == bytes.size then bytes else bytes.extract 0 sendSize
-          let final := sendSize == bytes.size
-          let (protocol, frames) ← ofHttp2 <|
-            _root_.Http2.Connection.sendData state.protocol streamId chunk (endStream && final)
-          let command? := if final then none else
-            some (.data streamId (bytes.extract sendSize bytes.size) endStream)
-          let queue := replaceQueueHead queue command?
-          flushResponses {
-            state with
-            protocol := protocol
-            pendingResponses := rotateResponseQueue state.pendingResponses queue
-          } (emitted.append frames) 0
+        pure (protocol, frames, none)
+    | .data streamId bytes endStream => do
+        let sendSize := Nat.min bytes.size credit
+        let final := sendSize == bytes.size
+        let chunk := if final then bytes else bytes.extract 0 sendSize
+        let (protocol, frames) ← ofHttp2 <|
+          _root_.Http2.Connection.sendData state.protocol streamId chunk (endStream && final)
+        let remainder := if final then none else
+          some (OutboundCommand.data streamId (bytes.extract sendSize bytes.size) endStream)
+        pure (protocol, frames, remainder)
+    | .reset streamId code => do
+        let (protocol, reset?) ← ofHttp2 <|
+          _root_.Http2.Connection.resetStream state.protocol streamId code
+        pure (protocol, reset?.toArray, none)
+  let queue := replaceQueueHead queue remainder
+  flushResponses {
+    state with
+    protocol := protocol
+    pendingResponses := rotateResponseQueue state.pendingResponses queue
+  } (emitted.append frames) 0
 
 private def queueResponses (state : State) (commands : Array OutboundCommand) :
     Except Status (State × Array _root_.Http2.Frame) := do
   let commandBytes := commands.foldl (fun total command => total + command.bufferedBytes) 0
-  if pendingResponseBytes state.pendingResponses + commandBytes >
+  if pendingResponseBytes state + commandBytes >
       state.maxPendingResponseBytes then
     throw (Status.resourceExhausted
       "HTTP/2 outbound buffer limit exceeded: peer is not consuming flow-controlled data")
   flushResponses { state with pendingResponses := enqueueResponses state.pendingResponses commands }
 
-private def emitFrameBatch (emit : Array _root_.Http2.Frame -> IO Unit) (frames : Array _root_.Http2.Frame) :
+/-- Commit a transition and reserve its writer position under the same lock.
+Only the producer at the head calls the transport, outside the state mutex
+because a failed enqueue can synchronously cancel the connection. Each producer
+waits for its own admission, so there is no unbounded intermediate byte queue.
+A lost batch invalidates the HPACK and flow-control state of every successor. -/
+private def commitWithFrames {ε α : Type} (stateMutex : Std.Mutex State)
+    (emit : Array _root_.Http2.Frame → IO Unit) (frames : α → Array _root_.Http2.Frame)
+    (commit : Std.AtomicT State IO (Except ε α)) :
+    IO (Except ε (α × Except Status Unit)) := do
+  let prepared ← stateMutex.atomically do
+    match ← commit with
+    | .error error => pure (Except.error error)
+    | .ok value =>
+        let batch := frames value
+        if batch.isEmpty then return Except.ok (value, none)
+        let state ← get
+        let admitted ← IO.Promise.new
+        set { state with writerTail := admitted.result?, pendingWrites := state.pendingWrites + 1 }
+        pure (Except.ok (value, some (batch, state.writerTail, admitted)))
+  match prepared with
+  | .error error => pure (.error error)
+  | .ok (value, none) => pure (.ok (value, .ok ()))
+  | .ok (value, some (batch, previous, admitted)) =>
+      let outcome : Except Status Unit ← match ← IO.wait previous with
+        | none => pure (.error (Status.internal "HTTP/2 writer admission abandoned"))
+        | some (.error status) => pure (.error status)
+        | some (.ok ()) =>
+            try
+              emit batch
+              pure (.ok ())
+            catch err =>
+              pure (.error (Status.ofIOError err))
+      stateMutex.atomically do
+        modify fun state =>
+          let state := { state with pendingWrites := state.pendingWrites - 1 }
+          match outcome with
+          | .ok () => state
+          | .error _ => { state with closing := true, pendingResponses := #[] }
+      admitted.resolve outcome
+      pure (.ok (value, outcome))
+
+/-- Send a batch produced by a connection-state transition in commit order.
+The emitter admits to the transport FIFO and does not wait on socket IO. -/
+def commitFrames (stateMutex : Std.Mutex State)
+    (emit : Array _root_.Http2.Frame → IO Unit)
+    (commit : Std.AtomicT State IO (Except Status (Array _root_.Http2.Frame))) :
     IO (Except Status Unit) := do
-  if frames.isEmpty then
-    pure (.ok ())
-  else
-    try
-      emit frames
-      pure (.ok ())
-    catch err =>
-      pure (.error (Status.ofIOError err))
+  match ← commitWithFrames stateMutex emit id commit with
+  | .error status => pure (.error status)
+  | .ok (_, outcome) => pure outcome
 
 structure DetachedDispatch where
   request : Transport.ManagedRequest
@@ -1048,19 +1109,21 @@ private def httpStatusCommands (streamId : Nat) (statusCode : String) : Array Ou
 private def queueResponsesShared (stateMutex : Std.Mutex State)
     (emit : Array _root_.Http2.Frame -> IO Unit) (commands : Array OutboundCommand) :
     IO (Except Status Unit) := do
-  let emitted? ← stateMutex.atomically do
+  commitFrames stateMutex emit do
     let state ← get
     if state.closing then
-      pure (Except.error (Status.cancelled "HTTP/2 connection is closing"))
-    else
-      match queueResponses state commands with
-      | .error status => pure (.error status)
-      | .ok (state, emitted) =>
-          set state
-          pure (.ok emitted)
-  match emitted? with
-  | .error status => pure (.error status)
-  | .ok emitted => emitFrameBatch emit emitted
+      return .error (Status.cancelled "HTTP/2 connection is closing")
+    -- A reset can race response production. With zero credit, DATA would
+    -- otherwise be parked before sendData could check the stream phase.
+    for command in commands do
+      let stream := _root_.Http2.Connection.stream? state.protocol command.streamId
+      unless stream.any (·.phase.localOpen) do
+        return .error (Status.cancelled "HTTP/2 response stream is closed")
+    match queueResponses state commands with
+    | .error status => pure (.error status)
+    | .ok (state, emitted) =>
+        set state
+        pure (.ok emitted)
 
 private def emitUnaryResponseShared (stateMutex : Std.Mutex State)
     (emit : Array _root_.Http2.Frame -> IO Unit) (streamId : Nat)
@@ -1253,7 +1316,7 @@ private def terminatePendingDeadlineSharedWith (stateMutex : Std.Mutex State)
     (emit : Array _root_.Http2.Frame → IO Unit) (streamId expectedDeadline : Nat)
     (status : Status) (requireDue : Bool) : IO (Except Status Unit) := do
   let now ← IO.monoNanosNow
-  let prepared : Except Status (Array _root_.Http2.Frame) ← stateMutex.atomically do
+  commitFrames stateMutex emit do
     let state ← get
     if state.closing then
       pure (Except.ok #[])
@@ -1271,13 +1334,10 @@ private def terminatePendingDeadlineSharedWith (stateMutex : Std.Mutex State)
             | .ok (state, frames) =>
                 set state
                 pure (.ok frames)
-  match prepared with
-  | .error status => pure (.error status)
-  | .ok frames => emitFrameBatch emit frames
 
 private def reconcilePendingBodyDeadline (scheduler : DeadlineScheduler)
     (stateMutex : Std.Mutex State) (emit : Array _root_.Http2.Frame → IO Unit)
-    (streamId : Nat) (deadline? : Option Nat) : IO Unit := do
+    (streamId : Nat) (deadline? : Option Nat) : IO (IO Unit) := do
   scheduler.reconcilePendingBody streamId deadline?
     (fun deadline => do
       discard <| terminatePendingDeadlineSharedWith stateMutex emit streamId deadline
@@ -1290,15 +1350,16 @@ private def reconcilePendingBodyDeadline (scheduler : DeadlineScheduler)
 
 private def reconcileCurrentPendingBodyDeadline (stateMutex : Std.Mutex State)
     (emit : Array _root_.Http2.Frame → IO Unit) (streamId : Nat) : IO Unit := do
-  let target ← stateMutex.atomically do
+  -- Reconcile under the same lock as the observation. A concurrent reset
+  -- must not erase a deadline only for a stale observation to reinstall it.
+  let notify ← stateMutex.atomically do
     let state ← get
-    pure (state.deadlineScheduler.bind fun scheduler =>
-      (pendingDeadlineForStream? state streamId).map fun deadline =>
-        (scheduler, deadline))
-  match target with
-  | none => pure ()
-  | some (scheduler, deadline) =>
-      reconcilePendingBodyDeadline scheduler stateMutex emit streamId (some deadline)
+    match state.deadlineScheduler with
+    | none => pure (pure ())
+    | some scheduler =>
+        reconcilePendingBodyDeadline scheduler stateMutex emit streamId
+          (pendingDeadlineForStream? state streamId)
+  notify
 
 /-- Expire every header-authorized request whose peer has not completed its
 body.  A trailers-only DEADLINE_EXCEEDED response closes the local half while
@@ -1307,7 +1368,7 @@ flow-control and concurrent-stream accounting. -/
 def expirePendingDeadlinesSharedWith (stateMutex : Std.Mutex State)
     (emit : Array _root_.Http2.Frame -> IO Unit) : IO (Except Status Unit) := do
   let now ← IO.monoNanosNow
-  let prepared ← stateMutex.atomically do
+  commitFrames stateMutex emit do
     let state ← get
     if state.closing then
       pure (Except.ok #[])
@@ -1325,9 +1386,6 @@ def expirePendingDeadlinesSharedWith (stateMutex : Std.Mutex State)
       | .ok (state, frames) =>
           set state
           pure (Except.ok frames)
-  match prepared with
-  | .error status => pure (.error status)
-  | .ok frames => emitFrameBatch emit frames
 
 private def cancelStreamRef (streamCancel : IO.Ref (Option (IO Unit))) : IO Unit := do
   -- Taking the callback before invoking arbitrary user IO gives cancellation
@@ -1369,7 +1427,7 @@ private def runPendingAuthorization (registry : Registry)
     let result ← match authorization.deadline with
       | some _ =>
           let runtime : DeadlineRuntime := {
-            externalTimer := true,
+            externalTimer := authorization.scheduler.isSome,
             registerTask := fun deadline cancel expire join => do
               let unregister ← registerDeadlineChild
                 authorization.active.deadlineChild authorization.scheduler
@@ -1474,11 +1532,12 @@ private def prepareProtocolAuthorization (registry : Registry) (state : State)
       }, { pendingAuthorization := some authorization }))
 
 private def commitProtocolAuthorization (stateMutex : Std.Mutex State)
+    (emit : Array _root_.Http2.Frame → IO Unit)
     (authorization : PendingAuthorization) {registry : Registry}
     (decision : Except Status
       (Registry.Authorization.Acceptance registry authorization.entry authorization.metadata)) :
-    IO (Except Status SharedFrameResult) := do
-  stateMutex.atomically do
+    IO (Except Status (SharedFrameResult × Except Status Unit)) := do
+  commitWithFrames stateMutex emit SharedFrameResult.emitted do
     let state ← get
     let owned := state.activeAuthorizations.any fun active =>
       active.streamId == authorization.streamId && active.ticket == authorization.active.ticket
@@ -1593,7 +1652,11 @@ private def feedRequestStream (feed : RequestStreamFeed) : IO (Except Status Uni
   for message in feed.messages do
     match ← (feed.producer.send message).run with
     | .ok () => pure ()
-    | .error status => return .error status
+    | .error status =>
+        -- This feed may have been prepared before the handler withdrew its
+        -- input stream. A closed pipe discards this stream's remaining batch.
+        if status.code == .cancelled then return .ok ()
+        return .error status
   match feed.error with
   | some status =>
       -- Reset and stream-error handling first cancels and joins the dispatch
@@ -1609,15 +1672,24 @@ private def feedRequestStream (feed : RequestStreamFeed) : IO (Except Status Uni
       else
         pure (.ok ())
 
+/-- HTTP/2 commits the whole chunk before returning events. A later frame
+may already have closed the stream and pruned its protocol record. -/
+private def protocolStreamClosed (state : State) (streamId : Nat) : Bool :=
+  match _root_.Http2.Connection.stream? state.protocol streamId with
+  | some stream => stream.phase == .closed
+  | none => true
+
 private def abortStreamShared (stateMutex : Std.Mutex State) (emit : Array _root_.Http2.Frame -> IO Unit)
     (streamId : Nat) (code : _root_.Http2.ErrorCode) : IO Unit := do
-  let reset? ← stateMutex.atomically do
+  discard <| commitFrames stateMutex emit do
     let state ← get
-    -- A failed transport owns teardown even if cancellation raced the
-    -- dispatch's final check. No stream reset can repair a lost frame batch.
-    if state.closing then return none
-    match _root_.Http2.Connection.resetStream state.protocol streamId code with
-    | .error _ => pure none
+    if state.closing then return .ok #[]
+    let reset := if protocolStreamClosed state streamId then
+        Except.ok (state.protocol, none)
+      else
+        _root_.Http2.Connection.resetStream state.protocol streamId code
+    match reset with
+    | .error error => pure (.error (Status.ofHttp2Error error))
     | .ok (protocol, reset?) =>
         set {
           state with
@@ -1626,14 +1698,7 @@ private def abortStreamShared (stateMutex : Std.Mutex State) (emit : Array _root
           activeRequestStreams := removeActiveRequestStream state.activeRequestStreams streamId,
           pendingResponses := removePendingResponsesForStream state.pendingResponses streamId
         }
-        pure reset?
-  match reset? with
-  | none => pure ()
-  | some rst =>
-      try
-        emit #[rst]
-      catch _ =>
-        pure ()
+        pure (.ok reset?.toArray)
 
 /-- A deliberate connection/stream teardown has already selected the wire-level
 error (or received one from the peer). In that case task cancellation performs
@@ -1806,7 +1871,7 @@ and put exactly that many bytes back into the stream's receive window.  The
 returned amount is what the peer's WINDOW_UPDATE must carry. -/
 private def grantProtocolRequestStreamCredit (stateMutex : Std.Mutex State)
     (emit : Array _root_.Http2.Frame -> IO Unit) (streamId : Nat) : IO (Except Status Unit) := do
-  let prepared : Except Status (Array _root_.Http2.Frame) ← stateMutex.atomically do
+  commitFrames stateMutex emit do
     let state ← get
     match findActiveRequestStream? state.activeRequestStreams streamId with
     | none => pure (Except.ok #[])
@@ -1834,9 +1899,6 @@ private def grantProtocolRequestStreamCredit (stateMutex : Std.Mutex State)
                     state.activeRequestStreams active
                 }
                 pure (Except.ok frames)
-  match prepared with
-  | .error status => pure (.error status)
-  | .ok frames => emitFrameBatch emit frames
 
 /-- Wrap a streaming request body so each consumed message grants its deferred
 stream flow-control credit back to the peer. -/
@@ -1881,6 +1943,11 @@ private def spawnRequestStreamingDispatch (_registry : Registry) (stateMutex : S
   let requestStream : MessageStream ByteArray := {
     rawRequestStream with
     cancel := ExceptT.mk do
+      -- Stop decoding and retaining DATA before closing the pipe. HTTP/2
+      -- continues to account for the discarded bytes and the remote half.
+      stateMutex.atomically do
+        modify fun state => { state with
+          activeRequestStreams := removeActiveRequestStream state.activeRequestStreams dispatch.streamId }
       cancelRequestStreamRef requestStreamCancel
       pure (.ok ())
   }
@@ -2111,18 +2178,13 @@ def cancelActiveSharedOwned (stateMutex : Std.Mutex State) : Std.Async.Async Sta
   pure state
 
 private def finishSharedFrameResult (registry : Registry) (stateMutex : Std.Mutex State)
-    (emit : Array _root_.Http2.Frame -> IO Unit) (result : SharedFrameResult) :
+    (emit : Array _root_.Http2.Frame -> IO Unit) (result : SharedFrameResult)
+    (emitResult : Except Status Unit := .ok ()) :
     Std.Async.Async (Except Status Unit) := do
-  -- Select and signal a stream error first, then publish its wire frame.  User
-  -- cleanup cannot suppress the peer-visible RST_STREAM; cleanup is still
-  -- joined even when emission reports a transport error.
-  for dispatch in result.cancelDispatches do
-    dispatch.cancelled.set true
-  for authorization in result.cancelAuthorizations do
-    authorization.cancelled.set true
+  -- Always join cleanup, even if the transport failed while publishing
+  -- the rejection. Cancellation flags were set under the state mutex.
   signalAuthorizations result.cancelAuthorizations
   signalDispatches result.cancelDispatches
-  let emitResult ← emitFrameBatch emit result.emitted
   finishDispatchCancellationOwned result.cancelDispatches
   -- Authorization retains a single original owner from prepare through
   -- retire. A concurrent reset only signals that owner: stealing its join
@@ -2163,15 +2225,10 @@ private def rejectAggregateRequest (state : State) (streamId : Nat) (status : St
     status := status
     data := ByteArray.empty
   }
-  let (state, responseFrames) ← queueResponses
-    { state with streams := removeStream state.streams streamId } commands
-  let (protocol, reset?) ← ofHttp2 <|
-    _root_.Http2.Connection.resetStream state.protocol streamId .enhanceYourCalm
-  pure ({ state with protocol := protocol }, {
-    emitted := match reset? with
-      | none => responseFrames
-      | some reset => responseFrames.push reset
-  })
+  let (state, emitted) ← queueResponses
+    { state with streams := removeStream state.streams streamId }
+    (commands.push (.reset streamId .enhanceYourCalm))
+  pure (state, { emitted })
 
 private def rejectActiveRequest (state : State) (streamId : Nat) (status : Status) :
     Except Status (State × SharedFrameResult) := do
@@ -2192,15 +2249,10 @@ private def rejectActiveRequest (state : State) (streamId : Nat) (status : Statu
     pendingDispatchPublications := removeStreamId state.pendingDispatchPublications streamId,
     pendingResponses := removePendingResponsesForStream state.pendingResponses streamId
   }
-  let (state, responseFrames) ← queueResponses base commands
-  let (protocol, reset?) ← ofHttp2 <|
-    _root_.Http2.Connection.resetStream state.protocol streamId .enhanceYourCalm
-  pure ({ state with protocol := protocol }, {
-    emitted := match reset? with
-      | none => responseFrames
-      | some reset => responseFrames.push reset
-    cancelDispatches := dispatches
-  })
+  -- A reset must follow the rejection even if an earlier response batch is
+  -- still awaiting writer admission.
+  let (state, emitted) ← queueResponses base (commands.push (.reset streamId .enhanceYourCalm))
+  pure (state, { emitted, cancelDispatches := dispatches })
 
 private def completeProtocolRequest (state : State) (streamId : Nat) :
     Except Status (State × SharedFrameResult) := do
@@ -2210,7 +2262,9 @@ private def completeProtocolRequest (state : State) (streamId : Nat) :
         state with
         activeRequestStreams := removeActiveRequestStream state.activeRequestStreams streamId
       }
-      pure (state, { requestFeeds := #[{ producer := active.producer, close := true }] })
+      let error := if active.decodeState.buffered.isEmpty then none
+        else some (Status.internal "incomplete gRPC message")
+      pure (state, { requestFeeds := #[{ producer := active.producer, error, close := true }] })
   | none =>
       match findStream? state.streams streamId with
       | none => pure (state, {})
@@ -2317,20 +2371,11 @@ private def cancelProtocolStream (state : State) (streamId : Nat) (message : Str
     cancelAuthorizations := authorizations
   })
 
-/-- `Http2.Connection.processBytes` commits every complete frame in a chunk
-before returning its ordered events.  If a later frame in that same chunk
-closed a stream, no earlier application event for that stream may start or
-resume gRPC work against the already-closed protocol state. -/
-private def protocolStreamClosed (state : State) (streamId : Nat) : Bool :=
-  match _root_.Http2.Connection.stream? state.protocol streamId with
-  | some stream => stream.phase == .closed
-  | none => true
-
 private def processProtocolHeaderEvent (registry : Registry) (stateMutex : Std.Mutex State)
     (emit : Array _root_.Http2.Frame -> IO Unit) (streamId : Nat)
     (metadata : _root_.Http2.Headers) (endStream trailers : Bool) (receivedAt : Nat) :
     Std.Async.Async (Except Status Unit) := do
-  let prepared : Except Status SharedFrameResult ← stateMutex.atomically do
+  let prepared ← commitWithFrames stateMutex emit SharedFrameResult.emitted do
     let state ← get
     if state.closing || protocolStreamClosed state streamId then
       pure (Except.ok ({} : SharedFrameResult))
@@ -2348,17 +2393,19 @@ private def processProtocolHeaderEvent (registry : Registry) (stateMutex : Std.M
           pure (Except.ok result)
   match prepared with
   | .error status => pure (.error status)
-  | .ok result =>
+  | .ok (result, outcome) =>
       match result.pendingAuthorization with
-      | none => finishSharedFrameResult registry stateMutex emit result
+      | none =>
+          if trailers then reconcileCurrentPendingBodyDeadline stateMutex emit streamId
+          finishSharedFrameResult registry stateMutex emit result outcome
       | some authorization =>
           let outcome ← try
             let decision ← runPendingAuthorization registry authorization
-            match ← commitProtocolAuthorization stateMutex authorization decision with
+            match ← commitProtocolAuthorization stateMutex emit authorization decision with
             | .error status => pure (.error status)
-            | .ok resolved =>
+            | .ok (resolved, sent) =>
                 reconcileCurrentPendingBodyDeadline stateMutex emit authorization.streamId
-                finishSharedFrameResult registry stateMutex emit resolved
+                finishSharedFrameResult registry stateMutex emit resolved sent
           catch error =>
             cancelDeadlineChildRef authorization.active.deadlineChild
             pure (.error (Status.ofIOError error))
@@ -2372,7 +2419,7 @@ private def processProtocolEventShared (registry : Registry) (stateMutex : Std.M
   | .headers streamId metadata endStream trailers =>
       processProtocolHeaderEvent registry stateMutex emit streamId metadata endStream trailers receivedAt
   | .data streamId bytes endStream => do
-      let result : Except Status SharedFrameResult ← stateMutex.atomically do
+      let result ← commitWithFrames stateMutex emit SharedFrameResult.emitted do
         let state ← get
         if state.closing || protocolStreamClosed state streamId then
           pure (Except.ok ({} : SharedFrameResult))
@@ -2380,14 +2427,14 @@ private def processProtocolEventShared (registry : Registry) (stateMutex : Std.M
           match processProtocolDataEvent registry state streamId bytes endStream with
           | .error status => pure (Except.error status)
           | .ok (state, result) =>
+              for dispatch in result.cancelDispatches do dispatch.cancelled.set true
               set state
               pure (Except.ok result)
       match result with
       | .error status => pure (.error status)
-      | .ok result => do
-          let outcome ← finishSharedFrameResult registry stateMutex emit result
+      | .ok (result, outcome) => do
           reconcileCurrentPendingBodyDeadline stateMutex emit streamId
-          pure outcome
+          finishSharedFrameResult registry stateMutex emit result outcome
   | .reset streamId _ => do
       let result ← stateMutex.atomically do
         let state ← get
@@ -2396,6 +2443,7 @@ private def processProtocolEventShared (registry : Registry) (stateMutex : Std.M
         for authorization in result.cancelAuthorizations do authorization.cancelled.set true
         set state
         pure result
+      reconcileCurrentPendingBodyDeadline stateMutex emit streamId
       finishSharedFrameResult registry stateMutex emit result
   | .streamError streamId _ message => do
       let result ← stateMutex.atomically do
@@ -2405,6 +2453,7 @@ private def processProtocolEventShared (registry : Registry) (stateMutex : Std.M
         for authorization in result.cancelAuthorizations do authorization.cancelled.set true
         set state
         pure result
+      reconcileCurrentPendingBodyDeadline stateMutex emit streamId
       finishSharedFrameResult registry stateMutex emit result
   | .pingAcknowledged payload => do
       stateMutex.atomically do
@@ -2414,23 +2463,13 @@ private def processProtocolEventShared (registry : Registry) (stateMutex : Std.M
           else
             state
       pure (.ok ())
-  | .settingsChanged settings => do
-      stateMutex.atomically do
-        modify fun state => {
-          state with
-          protocol := {
-            state.protocol with
-            hpackEncode := _root_.Http2.Hpack.setMaxAllowedSizeWithoutDynamicTable
-              state.protocol.hpackEncode settings.headerTableSize
-          }
-        }
-      pure (.ok ())
-  | .settingsAcknowledged | .goAway _ _ _ | .priority _ =>
+  -- SETTINGS, including the HPACK limit, was applied when its ACK was queued.
+  | .settingsChanged _ | .settingsAcknowledged | .goAway _ _ _ | .priority _ =>
       pure (.ok ())
 
 private def flushProtocolResponsesShared (stateMutex : Std.Mutex State)
     (emit : Array _root_.Http2.Frame -> IO Unit) : IO (Except Status Unit) := do
-  let result : Except Status (Array _root_.Http2.Frame) ← stateMutex.atomically do
+  commitFrames stateMutex emit do
     let state ← get
     if state.closing then return .ok #[]
     match flushResponses state with
@@ -2438,24 +2477,18 @@ private def flushProtocolResponsesShared (stateMutex : Std.Mutex State)
     | .ok (state, frames) =>
         set state
         pure (Except.ok frames)
-  match result with
-  | .error status => pure (.error status)
-  | .ok frames => emitFrameBatch emit frames
 
 def processBytesSharedWithOwned (registry : Registry) (stateMutex : Std.Mutex State)
     (chunk : ByteArray)
     (emit : Array _root_.Http2.Frame -> IO Unit) : Std.Async.Async (Except ProcessError Unit) := do
   let receivedAt ← IO.monoNanosNow
-  let processed : Except ProcessError
-      (Array _root_.Http2.Frame × Array _root_.Http2.Connection.Event ×
-        Option _root_.Http2.Error) ←
-    stateMutex.atomically do
+  let processed ← commitWithFrames stateMutex emit Prod.fst do
     let state ← get
     if state.closing then
       pure (Except.ok (#[], #[], none))
     else
       match _root_.Http2.Connection.processBytes state.protocol chunk with
-      | .error error => pure (Except.error (.http2 error))
+      | .error error => pure (Except.error (ProcessError.http2 error))
       | .ok result =>
           -- Publish peer SETTINGS and the zero-table concurrency policy in
           -- the same critical section. A response task must never observe the
@@ -2470,8 +2503,8 @@ def processBytesSharedWithOwned (registry : Registry) (stateMutex : Std.Mutex St
           pure (Except.ok (result.outbound, result.events, result.error?))
   match processed with
   | .error error => pure (.error error)
-  | .ok (automatic, events, terminalError?) =>
-      let mut applicationError? := match ← emitFrameBatch emit automatic with
+  | .ok ((_, events, terminalError?), outcome) =>
+      let mut applicationError? := match outcome with
         | .error status => some status
         | .ok () => none
       -- A later frame in this chunk may already have selected a connection
@@ -2492,22 +2525,20 @@ def processBytesSharedWithOwned (registry : Registry) (stateMutex : Std.Mutex St
       | none, some status => pure (.error (.application status))
       | none, none => pure (.ok ())
 
+/-- Encode a complete batch at its reserved writer position. -/
+def emitEncoded (emit : ByteArray → IO Unit) (frames : Array _root_.Http2.Frame) : IO Unit := do
+  match ofHttp2 <| _root_.Http2.Frame.encodeBatch frames with
+  | .ok bytes => unless bytes.isEmpty do emit bytes
+  | .error status => throw (IO.userError status.messageD)
+
 def expirePendingDeadlinesEncodedSharedWith (stateMutex : Std.Mutex State)
     (emit : ByteArray -> IO Unit) : IO (Except Status Unit) :=
-  expirePendingDeadlinesSharedWith stateMutex fun frames => do
-    match ofHttp2 <| _root_.Http2.Frame.encodeBatch frames with
-    | .ok bytes =>
-        if bytes.isEmpty then pure () else emit bytes
-    | .error status => throw (IO.userError status.messageD)
+  expirePendingDeadlinesSharedWith stateMutex (emitEncoded emit)
 
 def processBytesEncodedSharedWithOwned (registry : Registry) (stateMutex : Std.Mutex State)
     (chunk : ByteArray) (emit : ByteArray -> IO Unit) :
-    Std.Async.Async (Except ProcessError Unit) := do
-  processBytesSharedWithOwned registry stateMutex chunk fun frames => do
-    match ofHttp2 <| _root_.Http2.Frame.encodeBatch frames with
-    | .ok bytes =>
-        if bytes.isEmpty then pure () else emit bytes
-    | .error status => throw (IO.userError status.messageD)
+    Std.Async.Async (Except ProcessError Unit) :=
+  processBytesSharedWithOwned registry stateMutex chunk (emitEncoded emit)
 
 theorem defaultStreamWindow_admits_max_message :
     Message.prefixLength + Message.defaultMaxDecompressedSize ≤ defaultStreamWindow := by

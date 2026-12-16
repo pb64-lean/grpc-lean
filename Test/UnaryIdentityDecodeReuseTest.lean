@@ -57,12 +57,15 @@ private def encodeMessage (message : Message) : IO ByteArray :=
 
 private def runReference (registry : Registry) (preflight : Headers.RequestPreflight)
     (handler : UnaryHandler) (body : ByteArray) : IO (Except Status UnaryResponse) := do
+  if let .error status := Headers.validateContentLengthValue preflight.contentLength body.size then
+    return .error status
   match Message.decompressBody preflight.requestUsesGzip
       registry.maxReceiveMessageSize body with
   | .error status => pure (.error status)
   | .ok normalized =>
       Std.Async.Async.block <|
-        registry.dispatchManagedUnaryAsync metadata normalized preflight handler none
+        registry.dispatchManagedUnaryAsync metadata normalized
+          { preflight with contentLength := none } handler none
 
 private def runCandidate (registry : Registry) (preflight : Headers.RequestPreflight)
     (handler : UnaryHandler) (body : ByteArray) : IO (Except Status UnaryResponse) := do
@@ -110,6 +113,35 @@ private def validateCase (label : String) (body : ByteArray)
     s!"{label}: reference handler call count changed"
   expect ((← candidateCalls.get) == expectedHandlerCalls)
     s!"{label}: candidate handler call count changed"
+
+private def validateCompressedAggregates (headers : _root_.Http2.Headers)
+    (wire data : ByteArray) : IO Unit := do
+  -- All four managed handlers receive wire bodies via the same HTTP/2 adapter.
+  let registries := [
+    Registry.empty.registerUnary method fun request => pure { data := request.data },
+    Registry.empty.registerServerStreamingStream method fun request => do
+      pure { messages := ← MessageStream.ofArray #[request.data] },
+    Registry.empty.registerClientStreamingStream method fun request => do
+      let some data ← request.messages.recv? | throw (Status.internal "missing request")
+      pure { data },
+    Registry.empty.registerBidirectionalStreamingStream method fun request =>
+      pure { messages := request.messages }]
+  for registry in registries do
+    let .accept entry checked := Grpc.Http2.Transport.preflightRequest registry headers
+      | fail "compressed request preflight failed"
+    let request : Grpc.Http2.Transport.ManagedRequest := {
+      metadata := headers, body := wire, streamId := 1, deadline := none
+    }
+    let result ← Std.Async.Async.block <|
+      Grpc.Http2.Transport.dispatchManagedRequestWithAsync registry request entry checked
+    match ← expectOk result "compressed aggregate dispatch" with
+    | .unary response =>
+        expect (response.status.isOk && response.data == data)
+          "compressed aggregate returned incorrect unary result"
+    | .streaming response _ =>
+        let messages ← expectOk (← response.messages.collect.run) "collect aggregate result"
+        expect (response.status.isOk && messages == #[data])
+          "compressed aggregate returned incorrect streaming result"
 
 private def validateDispatchCorpus : IO Nat := do
   let mut cases := 0
@@ -190,17 +222,33 @@ private def validateDispatchCorpus : IO Nat := do
     (.error (Status.invalidArgument "unary request expected one message, got 2")) 0
   cases := cases + 1
 
-  -- Preserve the current normalized-body content-length contract for gzip.
+  -- HTTP counts the wire bytes, including the 5-byte gRPC prefix.
+  expect (compressedMessage.compressed == .compressed) "expected gzip fixture"
   let normalized ← expectOk (Message.decompressBody true none compressedWire)
     "normalize gzip content-length fixture"
+  expect (compressedWire.size != normalized.size) "wire length must distinguish the two paths"
+  validateCase "gzip-wire-content-length" compressedWire
+    (preflight true (some compressedWire.size)) none (.ok large) 1
+  cases := cases + 1
   validateCase "gzip-normalized-content-length" compressedWire
-    (preflight true (some normalized.size)) none (.ok large) 1
-  cases := cases + 1
-  validateCase "gzip-wire-content-length-control" compressedWire
-    (preflight true (some compressedWire.size)) none
+    (preflight true (some normalized.size)) none
     (.error (Status.invalidArgument
-      s!"content-length {compressedWire.size} does not match request body size {normalized.size}")) 0
+      s!"content-length {normalized.size} does not match request body size {compressedWire.size}")) 0
   cases := cases + 1
+  let headers := _root_.Http2.Headers.empty
+    |>.insert ":method" "POST"
+    |>.insert ":scheme" "https"
+    |>.insert ":path" method.path
+    |>.insert "te" "trailers"
+    |>.insert "content-type" "application/grpc"
+    |>.insert "grpc-encoding" "gzip"
+    |>.insert "content-length" (toString compressedWire.size)
+  validateCompressedAggregates headers compressedWire large
+  let response ← Std.Async.Async.block <|
+    Registry.empty.dispatchUnaryTransportBodyAsync headers compressedWire
+      (some fun request => pure { data := request.data })
+  expect ((← expectOk response "compressed HTTP request").data == large)
+    "raw metadata dispatch lost the gzip payload"
   pure cases
 
 private def scriptedClock (samples : Array Nat) : IO (BaseIO Nat × IO (Array Nat)) := do

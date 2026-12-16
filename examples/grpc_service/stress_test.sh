@@ -24,44 +24,43 @@ fi
 
 # Function to run requests in a loop
 run_worker() {
-    local worker_id=$1
-    local end_time=$2
+    local end_time=$1
     local count=0
     local errors=0
 
-    while [ $(date +%s) -lt $end_time ]; do
+    while [ "$(date +%s)" -lt "$end_time" ]; do
         # Mix of different RPC calls
         case $((count % 4)) in
             0)
                 # GetUser
                 if grpcurl -plaintext "${PROTO_ARGS[@]}" -d '{"user_id": 1}' $HOST userservice.UserService/GetUser > /dev/null 2>&1; then
-                    ((count++))
+                    ((++count))
                 else
-                    ((errors++))
+                    ((++errors))
                 fi
                 ;;
             1)
                 # ListUsers
                 if grpcurl -plaintext "${PROTO_ARGS[@]}" -d '{"limit": 10}' $HOST userservice.UserService/ListUsers > /dev/null 2>&1; then
-                    ((count++))
+                    ((++count))
                 else
-                    ((errors++))
+                    ((++errors))
                 fi
                 ;;
             2)
                 # GetUser (different user)
                 if grpcurl -plaintext "${PROTO_ARGS[@]}" -d '{"user_id": 2}' $HOST userservice.UserService/GetUser > /dev/null 2>&1; then
-                    ((count++))
+                    ((++count))
                 else
-                    ((errors++))
+                    ((++errors))
                 fi
                 ;;
             3)
                 # GetUser (non-existent)
                 if grpcurl -plaintext "${PROTO_ARGS[@]}" -d '{"user_id": 9999}' $HOST userservice.UserService/GetUser > /dev/null 2>&1; then
-                    ((count++))
+                    ((++count))
                 else
-                    ((errors++))
+                    ((++errors))
                 fi
                 ;;
         esac
@@ -81,13 +80,13 @@ end_time=$((start_time + DURATION))
 pids=()
 tmpdir=$(mktemp -d)
 for i in $(seq 1 $CONCURRENCY); do
-    run_worker $i $end_time > "$tmpdir/worker_$i.txt" &
+    run_worker "$end_time" > "$tmpdir/worker_$i.txt" &
     pids+=($!)
 done
 
 # Wait for all workers
 for pid in "${pids[@]}"; do
-    wait $pid
+    wait "$pid"
 done
 
 # Calculate elapsed time
@@ -98,9 +97,7 @@ elapsed=$((actual_end - start_time))
 total_requests=0
 total_errors=0
 for i in $(seq 1 $CONCURRENCY); do
-    result=$(cat "$tmpdir/worker_$i.txt")
-    requests=$(echo $result | cut -d' ' -f1)
-    errors=$(echo $result | cut -d' ' -f2)
+    read -r requests errors < "$tmpdir/worker_$i.txt"
     total_requests=$((total_requests + requests))
     total_errors=$((total_errors + errors))
 done

@@ -17,7 +17,7 @@ extern "C" {
  * protobuf records.
  */
 
-lean_object* user_repository_create_user(lean_object* username, lean_object* email);
+lean_object* user_repository_create_user(b_lean_obj_arg username, b_lean_obj_arg email);
 
 lean_object* user_repository_get_user(uint64_t user_id);
 
@@ -25,8 +25,8 @@ lean_object* user_repository_get_user_with_email_matches(uint64_t user_id);
 
 lean_object* user_repository_update_user(
     uint64_t user_id,
-    uint8_t has_username, lean_object* username,
-    uint8_t has_email, lean_object* email,
+    uint8_t has_username, b_lean_obj_arg username,
+    uint8_t has_email, b_lean_obj_arg email,
     uint8_t has_status, uint32_t status);
 
 lean_object* user_repository_delete_user(uint64_t user_id);

@@ -82,20 +82,20 @@ def protoDecodeParseResultExcept : Except Binary.DecodeError α → Except Proto
         throwUserError! s!"error occured when parsing protobuf data: {e}"
 
 @[always_inline]
-private def decodePackedVarints (data : ByteArray) : Except ProtoError (Array Nat) := do
-  protoDecodeParseResultExcept (Binary.Get.run getPackedVarintValues data).toExcept
+private def decodePackedVarints (data : ByteSlice) : Except ProtoError (Array Nat) := do
+  protoDecodeParseResultExcept (Binary.Get.runSlice getPackedVarintValues data).toExcept
 
 @[always_inline]
-private def decodePackedI32 (data : ByteArray) : Except ProtoError (Array (BitVec 32)) := do
-  protoDecodeParseResultExcept (Binary.Get.run getPackedI32Values data).toExcept
+private def decodePackedI32 (data : ByteSlice) : Except ProtoError (Array (BitVec 32)) := do
+  protoDecodeParseResultExcept (Binary.Get.runSlice getPackedI32Values data).toExcept
 
 @[always_inline]
-private def decodePackedI64 (data : ByteArray) : Except ProtoError (Array (BitVec 64)) := do
-  protoDecodeParseResultExcept (Binary.Get.run getPackedI64Values data).toExcept
+private def decodePackedI64 (data : ByteSlice) : Except ProtoError (Array (BitVec 64)) := do
+  protoDecodeParseResultExcept (Binary.Get.runSlice getPackedI64Values data).toExcept
 
 @[always_inline]
 private def Message.concatPackedWith {α : Type} (msg : Message) (fieldNum : Nat)
-    (decode : ByteArray → Except ProtoError (Array α)) : Except ProtoError (Array α) := do
+    (decode : ByteSlice → Except ProtoError (Array α)) : Except ProtoError (Array α) := do
   let xs := msg.getValuesOf fieldNum
   if xs.any (fun x => !x.isLEN) then
     throwWireType! "packed data must be LEN"
@@ -124,36 +124,24 @@ def Message.getBytes? (msg : Message) (fieldNum : Nat) : Except ProtoError (Opti
 
 @[always_inline]
 private def decodeMessageWithOptions (options : DecodeOptions) (depth : Nat)
-    (data : ByteArray) : Except ProtoError Message := do
+    (data : ByteSlice) : Except ProtoError Message := do
   options.checkMessageSize data.size
   options.checkRecursionDepth depth
-  let r := Binary.Get.run (getMessageWithOptions options depth) data
+  let r := Binary.Get.runSlice (getMessageWithOptions options depth) data
   protoDecodeParseResultExcept r.toExcept
 
-@[always_inline]
-private def decodeMessage (data : ByteArray) : Except ProtoError Message :=
-  decodeMessageWithOptions DecodeOptions.default 0 data
-
+/-- Embedded message fields use LEN. A group with the same field number is
+an unknown field, even though the wire parser has read its inner records. -/
 @[always_inline]
 def Message.getMessageWithOptions? (options : DecodeOptions) (depth : Nat)
     (msg : Message) (fieldNum : Nat) : Except ProtoError (Option Message) := do
-  let r := msg.getLastValueOf? fieldNum
-  r.mapM fun x => do
-    match x with
-    | .LEN data => decodeMessageWithOptions options depth data
-    | .GROUPED sub =>
-        options.checkRecursionDepth depth
-        return sub
-    | _ => throwWireType! "expected LEN or GROUPED"
+  (msg.getLastValueOf? fieldNum).mapM fun value => do
+    let some data := value.lenSlice? | throwWireType! "expected LEN"
+    decodeMessageWithOptions options depth data
 
 @[always_inline]
-def Message.getMessage? (msg : Message) (fieldNum : Nat) : Except ProtoError (Option Message) := do
-  let r := msg.getLastValueOf? fieldNum
-  r.mapM fun x => do
-    match x with
-    | .LEN data => decodeMessage data
-    | .GROUPED sub => return sub
-    | _ => throwWireType! "expected LEN or GROUPED"
+def Message.getMessage? (msg : Message) (fieldNum : Nat) : Except ProtoError (Option Message) :=
+  getMessageWithOptions? DecodeOptions.default 0 msg fieldNum
 
 @[always_inline]
 def Message.getLastValidWith? (msg : Message) (fieldNum : Nat)
@@ -404,42 +392,31 @@ private def Message.getExpandedI32 (msg : Message) (fieldNum : Nat) : Except Pro
     | none => throwWireType! "expected I32"
 
 @[always_inline]
-private def Message.getExpandedLen (msg : Message) (fieldNum : Nat) : Except ProtoError (Array ByteArray) := do
+private def Message.getExpandedLen (msg : Message) (fieldNum : Nat) : Except ProtoError (Array ByteSlice) := do
   let xs := msg.getValuesOf fieldNum
   xs.mapM fun x =>
-    match x.isLEN? with
+    match x.lenSlice? with
     | some v => return v
     | none => throwWireType! "expected LEN"
 
 @[always_inline]
 def Message.getExpandedString (msg : Message) (fieldNum : Nat) : Except ProtoError (Array String) := do
   let xs ← msg.getExpandedLen fieldNum
-  xs.mapM fun x => (String.fromUTF8? x).getDM (throwInvalidBuffer! "invalid UTF-8 data")
+  xs.mapM fun x => (String.fromUTF8? x.toByteArray).getDM (throwInvalidBuffer! "invalid UTF-8 data")
 
 @[always_inline]
 def Message.getExpandedBytes (msg : Message) (fieldNum : Nat) : Except ProtoError (Array ByteArray) := do
-  msg.getExpandedLen fieldNum
-
-@[always_inline]
-def Message.getExpandedMessage (msg : Message) (fieldNum : Nat) : Except ProtoError (Array Message) := do
-  let xs := msg.getValuesOf fieldNum
-  xs.mapM fun x => do
-    match x with
-    | .LEN data => decodeMessage data
-    | .GROUPED sub => return sub
-    | _ => throwWireType! "expected LEN or GROUPED"
+  return (← msg.getExpandedLen fieldNum).map ByteSlice.toByteArray
 
 @[always_inline]
 def Message.getExpandedMessageWithOptions (options : DecodeOptions) (depth : Nat)
     (msg : Message) (fieldNum : Nat) : Except ProtoError (Array Message) := do
-  let xs := msg.getValuesOf fieldNum
-  xs.mapM fun x => do
-    match x with
-    | .LEN data => decodeMessageWithOptions options depth data
-    | .GROUPED sub =>
-        options.checkRecursionDepth depth
-        return sub
-    | _ => throwWireType! "expected LEN or GROUPED"
+  let parts ← msg.getExpandedLen fieldNum
+  parts.mapM (decodeMessageWithOptions options depth)
+
+@[always_inline]
+def Message.getExpandedMessage (msg : Message) (fieldNum : Nat) : Except ProtoError (Array Message) :=
+  getExpandedMessageWithOptions DecodeOptions.default 0 msg fieldNum
 
 @[always_inline]
 def Message.getExpandedBool (msg : Message) (fieldNum : Nat) : Except ProtoError (Array Bool) := do

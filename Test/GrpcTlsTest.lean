@@ -11,6 +11,9 @@ def failMethod : MethodName := { service := "grpc.tls.test.EchoService", method 
 def registry : Registry :=
   Registry.empty
     |>.registerUnary echoMethod (fun request => do
+        let expected := (request.metadata.get? "expected-scheme").getD "https"
+        unless request.metadata.get? ":scheme" == some expected do
+          throw (Status.invalidArgument s!"wrong TLS :scheme, expected {expected}")
         pure { metadata := _root_.Http2.Headers.empty.insert "served-over" "tls", data := request.data, status := Status.ok })
     |>.registerUnary failMethod (fun _ => do
         throw (Status.invalidArgument "denied over TLS"))
@@ -71,6 +74,17 @@ def clientWork (port : UInt16) (certPem : String) : IO Unit := do
   IO.println "gRPC-over-TLS large message ok"
 
   Async.block (Client.close client)
+
+  let overridden ← Client.connectTls
+    { address := Http2.Server.loopback port, scheme := some "http" }
+    { serverName := some "localhost", trustAnchorsPEM := some certPem }
+  try
+    let .ok (_, echoed) ← Async.block (Client.call overridden echoMethod.path payload
+      { metadata := _root_.Http2.Headers.empty.insert "expected-scheme" "http" })
+      | throw (IO.userError "TLS client ignored explicit scheme override")
+    unless echoed == payload do throw (IO.userError "TLS override echo mismatch")
+  finally
+    Async.block (Client.close overridden)
 
   -- Development-only insecure transport requires an explicit policy opt-in.
   let insecureClient ← Client.connectTls

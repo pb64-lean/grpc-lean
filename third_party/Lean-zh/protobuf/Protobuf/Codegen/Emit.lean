@@ -159,24 +159,17 @@ def oneofFunctions (o : Oneof) : Array String :=
   let ctor (member : OneofMember) : String := s!"{ref}.{member.ident}"
   let toAlts := o.members.map fun member =>
     s!"  | {ctor member} x => {gen}.memberMessage {member.number} ({member.type.builder} x)"
-  let validateCases := o.members.map fun member =>
-    let read := match member.type with
-      | .message mref _ => s!"{mref}.decoderWithOptions? options depth recordMsg {member.number}"
-      | type => s!"{type.decoder?} recordMsg {member.number}"
-    (member.number, s!"let _ ← {read}\nreturn {boolT}.true")
   let decodeCases := o.members.map fun member =>
-    let missing := s!"{throwT} ({enc}.ProtoError.userError \"\")"
     let body := match member.type with
       | .message mref _ => joinLines #[
-          s!"let {someT} value ← {mref}.decoderWithOptions? options depth recordMsg {member.number}",
-          s!"  | {missing}",
-          "match st with",
-          s!"| {someT} ({ctor member} old) => return {someT} ({ctor member} ({mref}.merge old value))",
-          s!"| _ => return {someT} ({ctor member} value)"]
+          "let previous := match st with",
+          s!"  | {someT} ({ctor member} old) => {someT} old",
+          s!"  | _ => {noneT}",
+          s!"let value ← {gen}.decodeMessageField {mref}.«_pb$decodeInto» options depth recordMsg {member.number} previous",
+          s!"return value.map {ctor member}"]
       | type => joinLines #[
-          s!"let {someT} value ← {type.decoder?} recordMsg {member.number}",
-          s!"  | {missing}",
-          s!"return {someT} ({ctor member} value)"]
+          s!"let value ← {type.decoder?} recordMsg {member.number}",
+          s!"return value.map {ctor member}"]
     (member.number, body)
   let mergeAlts := o.members.map fun member =>
     match member.type with
@@ -191,21 +184,23 @@ def oneofFunctions (o : Oneof) : Array String :=
     joinLines #[
       s!"partial def {decl}.toMessage : {ref} → {exceptOf messageT} :=",
       s!"  {ref}.toMessageWithOptions {enc}.EncodeOptions.default"],
+    -- Decode directly into the active member. Only another occurrence of
+    -- the same message-valued member inherits the previous submessage.
+    joinLines #[
+      s!"partial def {decl}.«_pb$decodeRecord?» : {enc}.DecodeOptions → {natT} → {optionOf ref} → {enc}.Record → {exceptOf (optionOf ref)} := fun options depth st record => do",
+      s!"  let recordMsg := {enc}.Message.mk #[record]",
+      indent 2 (dispatch "record" decodeCases s!"return {noneT}")],
     joinLines #[
       s!"partial def {decl}.validateRecordWithOptions : {enc}.DecodeOptions → {natT} → {enc}.Record → {exceptOf boolT} := fun options depth record => do",
-      s!"  let recordMsg := {enc}.Message.mk #[record]",
-      indent 2 (dispatch "record" validateCases s!"return {boolT}.false")],
+      s!"  return (← {ref}.«_pb$decodeRecord?» options depth {noneT} record).isSome"],
     joinLines #[
       s!"partial def {decl}.validateRecord : {enc}.Record → {exceptOf boolT} :=",
       s!"  {ref}.validateRecordWithOptions {enc}.DecodeOptions.default 0"],
-    -- Records are read in wire order: a later member replaces an earlier one,
-    -- and repeated occurrences of one message-valued member merge.
     joinLines #[
       s!"partial def {decl}.fromMessageWithOptions? : {enc}.DecodeOptions → {natT} → {messageT} → {exceptOf (optionOf ref)} := fun options depth msg =>",
       s!"  msg.records.foldlM (init := ({noneT} : _root_.Option {ref})) fun st r => do",
-      s!"    let recordMsg := {enc}.Message.mk #[r]",
-      s!"    {gen}.orUnknown (do",
-      indent 6 (dispatch "r" decodeCases "return st") ++ ") (fun _ => st)"],
+      s!"    let value ← {gen}.orUnknown ({ref}.«_pb$decodeRecord?» options depth st r) (fun _ => {noneT})",
+      "    return value <|> st"],
     joinLines #[
       s!"partial def {decl}.fromMessage? : {messageT} → {exceptOf (optionOf ref)} :=",
       s!"  {ref}.fromMessageWithOptions? {enc}.DecodeOptions.default 0"],
@@ -281,8 +276,8 @@ private def decodeField (m : Message) (field : Field) : Option (Nat × String) :
   | .singular presence type =>
       match type with
       | .message ref _ => some (number, joinLines #[
-          s!"let value ← {ref}.decoderWithOptions? options depth recordMsg {number}",
-          s!"return ({withField s!"{gen}.mergeOption {ref}.merge {current} value"}, seen)"])
+          s!"let value ← {gen}.decodeMessageField {ref}.«_pb$decodeInto» options depth recordMsg {number} {current}",
+          s!"return ({withField "value"}, seen)"])
       | _ =>
           if presence == .explicit then some (number, joinLines #[
             s!"let value? ← {type.decoder?} recordMsg {number}",
@@ -303,7 +298,7 @@ private def decodeField (m : Message) (field : Field) : Option (Nat × String) :
   | .map key valueType _ =>
       let readValue := match valueType with
         | .message ref _ =>
-            s!"{enc}.Message.getMergedValidWith? entry 2 (fun entryMsg fieldNum => {ref}.decoderWithOptions? options (depth + 1) entryMsg fieldNum) {ref}.merge"
+            s!"{gen}.mapMessageValue {ref}.decoderWithOptions? options (depth + 1) entry"
         | _ => s!"{enc}.Message.getLastValidWith? entry 2 {valueType.decoder?}"
       some (number, joinLines #[
         s!"let entries ← {enc}.Message.getExpandedMessageWithOptions options (depth + 1) recordMsg {number}",
@@ -327,10 +322,14 @@ private def decodeFunction (m : Message) : String :=
   let cases := m.fields.filterMap fun field =>
     (decodeField m field).map fun (number, body) =>
       (number, s!"{gen}.orUnknown (do\n{indent 2 body}) unknown")
-  -- A record no ordinary field claims is offered to each oneof, which decodes
-  -- its own members afterwards in wire order.
-  let fallback := (oneofRefs m).foldr (init := s!"{pureT} (unknown ())") fun (_, oneofRef) rest =>
-    s!"{gen}.oneofRecord ({oneofRef}.validateRecordWithOptions options depth r) (st, seen) (fun _ =>\n{indent 2 rest}) unknown"
+  -- A successful oneof decode updates the state immediately. Validating
+  -- recursively and then constructing each value in a second pass doubles
+  -- the work at every level of a recursive oneof.
+  let oneofs := (oneofRefs m).map fun (field, oneofRef) => joinLines #[
+    s!"  if let {someT} value ← {oneofRef}.«_pb$decodeRecord?» options depth st.{field.ident} r then",
+    s!"    return ({structUpdate "st" field.ident (someT ++ " value")}, seen)"]
+  let fallback := if oneofs.isEmpty then s!"{pureT} (unknown ())" else
+    joinLines (#[s!"{gen}.orUnknown (do"] ++ oneofs ++ #["  return unknown ()) unknown"])
   let requiredChecks := (required.mapIdx fun index field => joinLines #[
       s!"  if !seen[{index}]! then",
       s!"    {requiredMessage m field "decoding"}"]) ++
@@ -340,11 +339,9 @@ private def decodeFunction (m : Message) : String :=
           s!"  if st.{field.ident}.isNone then",
           s!"    {requiredMessage m field "decoding"}"])
       | _ => none
-  let oneofDecodes := (oneofRefs m).map fun (field, oneofRef) =>
-    "  let st := " ++ structUpdate "st" field.ident s!"(← {oneofRef}.fromMessageWithOptions? options depth msg)"
   joinLines (#[
-    s!"partial def {decl}.fromMessageWithOptions : {enc}.DecodeOptions → {natT} → {enc}.Message → {exceptOf ref} := fun options depth msg => do",
-    s!"  let acc ← msg.records.foldlM (init := (((_root_.Inhabited.default : {ref}), _root_.Array.replicate {required.size} {boolT}.false) : {stateT})) fun acc r => do",
+    s!"partial def {decl}.«_pb$decodeInto» : {enc}.DecodeOptions → {natT} → {optionOf ref} → {enc}.Message → {exceptOf ref} := fun options depth previous msg => do",
+    s!"  let acc ← msg.records.foldlM (init := ((previous.getD _root_.Inhabited.default, _root_.Array.replicate {required.size} previous.isSome) : {stateT})) fun acc r => do",
     "    let st := acc.1",
     "    let seen := acc.2",
     s!"    let recordMsg := {enc}.Message.mk #[r]",
@@ -352,7 +349,7 @@ private def decodeFunction (m : Message) : String :=
     "      (" ++ structUpdate "st" "«Unknown.Fields»" s!"{gen}.keepUnknown st.«Unknown.Fields» r" ++ ", seen)",
     indent 4 (dispatch "r" cases fallback),
     "  let st := acc.1",
-    "  let seen := acc.2"] ++ requiredChecks ++ oneofDecodes ++ #["  return st"])
+    "  let seen := acc.2"] ++ requiredChecks ++ #["  return st"])
 
 private def mergeField (field : Field) : String :=
   let a := s!"a.{field.ident}"
@@ -462,20 +459,18 @@ def messageFunctions (m : Message) (useDirect : Bool) : Array String :=
       s!"  {enc}.ProtoVal.ofMessage m"],
     decodeFunction m,
     joinLines #[
+      s!"partial def {decl}.fromMessageWithOptions : {enc}.DecodeOptions → {natT} → {messageT} → {exceptOf ref} := fun options depth =>",
+      s!"  {ref}.«_pb$decodeInto» options depth {noneT}"],
+    joinLines #[
       s!"partial def {decl}.fromMessage : {messageT} → {exceptOf ref} :=",
       s!"  {ref}.fromMessageWithOptions {enc}.DecodeOptions.default 0"],
     joinLines (#[
       s!"partial def {decl}.merge : {ref} → {ref} → {ref} := fun a b =>",
       "  {"] ++ mergeFields ++ #[
       s!"    «Unknown.Fields» := {enc}.merge_map a.«Unknown.Fields» b.«Unknown.Fields» " ++ "}"]),
-    -- Repeated occurrences of a singular submessage merge in wire order.
     joinLines #[
-      s!"partial def {decl}.decoderWithOptions? : {enc}.DecodeOptions → {natT} → {messageT} → {natT} → {exceptOf (optionOf ref)} := fun options depth msg fieldNum => do",
-      s!"  let parts ← {enc}.Message.getExpandedMessageWithOptions options (depth + 1) msg fieldNum",
-      s!"  let values ← parts.mapM ({ref}.fromMessageWithOptions options (depth + 1))",
-      "  match values.toList with",
-      s!"  | first :: rest => return {someT} (rest.foldl (init := first) {ref}.merge)",
-      s!"  | [] => return {noneT}"],
+      s!"partial def {decl}.decoderWithOptions? : {enc}.DecodeOptions → {natT} → {messageT} → {natT} → {exceptOf (optionOf ref)} := fun options depth msg fieldNum =>",
+      s!"  {gen}.decodeMessageField {ref}.«_pb$decodeInto» options depth msg fieldNum {noneT}"],
     joinLines #[
       s!"partial def {decl}.decoder? : {messageT} → {natT} → {exceptOf (optionOf ref)} :=",
       s!"  {ref}.decoderWithOptions? {enc}.DecodeOptions.default 0"],
@@ -529,6 +524,7 @@ private def presenceTest (field : Field) : Option String :=
   | .repeated .. | .map .. => some s!"!m.{field.ident}.isEmpty"
   | .singular presence type =>
       if presence == Presence.explicit || type.isMessage then some s!"m.{field.ident}.isSome"
+      else if presence == .implicit then some s!"!{type.isZero s!"m.{field.ident}"}"
       else some s!"m.{field.ident} != _root_.Inhabited.default"
 
 /-- Readers and presence predicates. These are not recursive, so they follow

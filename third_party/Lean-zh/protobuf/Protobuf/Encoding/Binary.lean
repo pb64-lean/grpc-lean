@@ -143,8 +143,8 @@ private def checkRecursionDepthInGet (options : DecodeOptions) (depth : Nat) : G
 @[always_inline]
 partial def get_varint : Get Nat := fun d =>
   let rec go (acc : UInt64) (shift count cursor : Nat) : DecodeResult Nat :=
-    if h : cursor < d.data.size then
-      let b := d.data.get cursor
+    if h : cursor < d.stop then
+      let b := d.getByte cursor
       let next := cursor + 1
       let k := { d with offset := next }
       if count == 9 then
@@ -203,7 +203,7 @@ partial instance : Encode Record where
         | .GROUPED _ => unreachable!
         | .LEN data =>
           put_varint data.size
-          put_bytes data
+          put_slice data
     go x
 
 open Primitive.LE in
@@ -224,7 +224,7 @@ partial def getRecordWithOptions (options : DecodeOptions) (depth : Nat) : Get R
         return some ⟨num, .I64 v.toBitVec⟩
       | 2 =>
         let size ← get_varint
-        let bytes ← get_bytes size
+        let bytes ← get_slice size
         return some ⟨num, .LEN bytes⟩
       | 3 =>
         let groupDepth := depth + 1

@@ -183,6 +183,18 @@ private def testRequestHead : IO Unit := do
     | throw (IO.userError "REST failed to parse Content-Length without a space")
   unless offset + 3 == head.utf8ByteSize && request.headers.contains ("X-Data", "a:b:c") do
     throw (IO.userError "REST misplaced the body or split a colon in a header value")
+  let base := echoRequest "X-Large:" ""
+  let padding := String.ofList (List.replicate (Rest.maxRequestHeadBytes - base.utf8ByteSize) 'a')
+  let exact := (echoRequest ("X-Large:" ++ padding) "").toUTF8
+  for n in [1, 2, 3] do
+    let cut := exact.size - n
+    let .ok none := Rest.parseHead (exact.extract 0 cut)
+      | throw (IO.userError "REST rejected a split terminator")
+    let .ok (some (_, _, offset)) := Rest.parseHead (exact ++ "body".toUTF8) (cut - 3)
+      | throw (IO.userError "REST counted coalesced body bytes against the head limit")
+    unless offset == Rest.maxRequestHeadBytes do throw (IO.userError "wrong REST head bound")
+  let .error .headTooLarge := Rest.parseHead (echoRequest ("X-Large:x" ++ padding) "").toUTF8
+    | throw (IO.userError "REST accepted an oversized complete head")
   let maxHead := echoRequest s!"Content-Length:000{Rest.maxRequestBodyBytes}" ""
   let .ok (some (_, length, _)) := Rest.parseHead maxHead.toUTF8
     | throw (IO.userError "REST rejected the maximum Content-Length")
@@ -202,6 +214,14 @@ private def testRequestFraming (config : Rest.Config) : IO Unit := do
   let send := fun headers => do
     httpsRequest (serverPort server) (← freshClientConfig) (echoRequest headers)
   try
+    let missingVersion := "POST /echo\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+    expectResponse (← httpsRequest (serverPort server) (← freshClientConfig) missingVersion)
+      "400 Bad Request" "{\"error\":\"bad request\"}"
+    -- No terminator or EOF. The server must reply once the head budget is spent.
+    let oversized := "POST /echo HTTP/1.1\r\nX-Large: " ++
+      String.ofList (List.replicate Rest.maxRequestHeadBytes 'a')
+    expectResponse (← httpsRequest (serverPort server) (← freshClientConfig) oversized)
+      "431 Request Header Fields Too Large" "{\"error\":\"request head too large\"}"
     for headers in ["Content-Length:", "Content-Length: XYZ", "Content-Length: -1",
         "Content-Length:0_3", "Content-Length : 3", "Content-Length 3",
         "Content-Length:3\r\ncOnTeNt-LeNgTh: 100", "Content-Length: 100, 3",
@@ -483,14 +503,46 @@ def testStalledResponseObservable (config : Rest.Config) : IO Unit := do
     Async.block session.close
     awaitServerWait server "REST server did not retire the stalled response"
 
-/-- The forced timeout path transfers ownership out of the registry, cancels and
-boundedly joins exact owners, and returns with no retained accepted clients. -/
+/-- Socket FIN proves the first waiter has started forced retirement, while
+the handler is deliberately unable to return until we release it. -/
+private def testConcurrentWait (config : Rest.Config) : IO Unit := do
+  let started ← IO.mkRef false
+  let release ← IO.Promise.new
+  let server ← Rest.serve (fun _ => do
+    started.set true
+    discard <| IO.wait release.result?
+    pure { json := "{}" }) config loopbackEphemeral
+  let session ← establishHttp1 (← connectRaw server) (← freshClientConfig)
+  try
+    session.send "GET /owned HTTP/1.1\r\nHost: localhost\r\n\r\n".toUTF8
+    waitUntil "handler did not start" observeTimeoutMs started.get
+    let forced ← IO.asTask (Rest.wait server (some 0))
+    expectPeerClosed session.socket "first waiter did not force the socket closed"
+    let second ← IO.asTask (Rest.wait server none)
+    unless (← Rest.activeConnectionCount server) == 1 do
+      throw (IO.userError "forced retirement hid an active handler")
+    waitUntil "forced waiter did not finish" observeTimeoutMs (IO.hasFinished forced)
+    let .error err := forced.get | throw (IO.userError "forced wait reported false success")
+    unless (toString err).contains "could not join" do throw err
+    if ← IO.hasFinished second then
+      throw (IO.userError "second waiter returned while handler was still alive")
+    release.resolve ()
+    unless (← awaitTaskWithin second observeTimeoutMs).isSome do
+      throw (IO.userError "second waiter did not join released handler")
+    unless (← Rest.activeConnectionCount server) == 0 do
+      throw (IO.userError "second waiter retained the released owner")
+  finally
+    release.resolve ()
+    try Async.block session.close catch _ => pure ()
+    awaitServerWait server "could not drain concurrent wait test"
+
+/-- Forced shutdown joins exact owners and releases all accepted clients. -/
 def testForcedWaitClearsOwnership (config : Rest.Config) : IO Unit := do
   let started ← IO.mkRef false
   let blockedHandler : Rest.Handler := fun _ => do
     started.set true
     -- Longer than the zero graceful-drain deadline but shorter than the bounded
-    -- forced-owner join, so this exercises forced transfer without manufacturing
+    -- forced-owner join, so this exercises forced retirement without manufacturing
     -- an uncooperative user task that cannot be killed by Lean's cooperative
     -- `IO.cancel`.
     IO.sleep 50
@@ -543,5 +595,6 @@ public def main : IO Unit := do
   testHandlerFailureObservable config
   testLateWriterFailureObservable config
   testStalledResponseObservable config
+  testConcurrentWait config
   testForcedWaitClearsOwnership config
   IO.println "all REST/TLS assertions passed"

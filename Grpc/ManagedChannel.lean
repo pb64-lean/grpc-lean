@@ -1146,6 +1146,23 @@ private def mapCallError : UnaryCall.Error → CallError
 
 namespace Subchannel
 
+private def unaryWithDeferred
+    (channel : Subchannel Resource)
+    (action :
+      Resource → ManagedChannel.Config →
+        IO (Except UnaryCall.Error Response)) :
+    IO (Except CallError Response) := do
+  match ← channel.owner.withResourceCheckedDeferred fun resource => do
+      let result ← action resource channel.configuration
+      match result with
+      | .error .cleanupUncertain =>
+          pure .cleanupUncertain
+      | result =>
+          pure (.release result) with
+  | .error error => pure (.error (mapUseError error))
+  | .ok (.error error) => pure (.error (mapCallError error))
+  | .ok (.ok response) => pure (.ok response)
+
 /--
 Trusted injectable seam used by deterministic lifecycle tests. The exact
 shared-owner lease surrounds the whole action, including its local
@@ -1160,16 +1177,10 @@ def unaryWith
       Resource → ManagedChannel.Config →
         IO (Except UnaryCall.Error Response)) :
     IO (Except CallError Response) := do
-  match ← channel.owner.withResourceChecked fun resource => do
-      let result ← action resource channel.configuration
-      match result with
-      | .error .cleanupUncertain =>
-          pure .cleanupUncertain
-      | result =>
-          pure (.release result) with
-  | .error error => pure (.error (mapUseError error))
-  | .ok (.error error) => pure (.error (mapCallError error))
-  | .ok (.ok response) => pure (.ok response)
+  let result ← channel.unaryWithDeferred action
+  if let .error .cleanupUncertain := result then
+    discard <| channel.owner.awaitClose
+  pure result
 
 /-- Run a generated typed unary RPC with an explicit fresh relative deadline. -/
 def unaryWithDeadline
@@ -2745,13 +2756,6 @@ structure ManagedChannel (Resource : Type) where
   private configuration : ManagedChannel.Config
   private state : Std.Mutex (SharedState Resource)
   private drained : IO.Promise Unit
-  /--
-  Post-construction callback used by an initializer task to hand off a close
-  claim. Its joining fallback first removes only an authoritative terminal
-  task handle before any inline close, so the initializer cannot self-join.
-  -/
-  private closeHandoff : IO.Ref
-    (Option Cancellation → IO Unit)
   /-- Authoritative terminal close result, independent of state-mutex writes. -/
   private closeCompletion : IO.Promise (Except CloseError Unit)
   /--
@@ -3037,101 +3041,6 @@ private def transferOwnedInitializationFailure
               set next
               pure (.cleanupUncertain (some claim))
 
-private def claimInitialization
-    (channel : ManagedChannel Resource) :
-    IO (InitializationClaim Resource) :=
-  channel.state.atomically do
-    let current ← get
-    match noCurrent : current.current with
-    | some generation => pure (.ready generation)
-    | none =>
-        match idle : current.initialization with
-        | .pending initialization => pure (.pending initialization)
-        | .failed failure _ =>
-            pure (.failed
-              (failedInitializationOpeningFailure current failure))
-        | .idle =>
-            if !current.quarantinedInitializationOwners.isEmpty ||
-                current.quarantinedInitializationUncertainty then
-              -- Quarantine is terminal cleanup custody even when another
-              -- generation subsequently settled owner-free. An already
-              -- admitted lease must not use the empty primary slot to start
-              -- more network work after containment began.
-              return .failed (.cleanupUncertain none)
-            let accepting ← match current.initializationAdmission with
-              | .ok proof => pure proof
-              | .error unavailable => return .unavailable unavailable
-            let generation := current.nextGeneration
-            let action :
-                IO (Except (OwnedOpenFailure Resource) (Subchannel Resource)) := do
-              try
-                channel.dependencies.beforeInitializationOpen
-              catch _ =>
-                return Except.error localOpenFailure
-              Subchannel.openWith channel.dependencies channel.configuration
-            let spawned : Except IO.Error
-                (InitializationTask Resource ×
-                  Cancellation ×
-                  Cancellation) ← try
-              channel.dependencies.beforeInitializationTaskAllocation
-              let completion ← Cancellation.create
-              let published ← Cancellation.create
-              let taskAction :
-                  IO (Except OpenFailure (Subchannel Resource)) := do
-                -- No opening effect may begin until the exact task handle is
-                -- installed in `SharedState.initialization` below.
-                published.wait
-                channel.dependencies.beforeInitializationTaskBody
-                match ← action with
-                | .ok connected => pure (.ok connected)
-                | .error owned =>
-                    let diagnostic := owned.failure
-                    -- Install exact cleanup authority and terminal/retry state
-                    -- before this data-only diagnostic becomes task-visible.
-                    let opening ←
-                      channel.transferOwnedInitializationFailure
-                        generation (some completion) owned
-                    match opening.closeClaim? with
-                    | some claim =>
-                        if claim.decision == .claimed && claim.drained then
-                          channel.drained.resolve ()
-                    | none => pure ()
-                    if !opening.cancellationMayMask then
-                      -- Terminal publication always helps an existing close
-                      -- claim. `beginClose` may have joined an earlier
-                      -- transition whose detached allocation restored
-                      -- `needsOwner`; gating this handoff on `.claimed` would
-                      -- strand that exact custody. The joining fallback may
-                      -- run inline only after atomically dropping this now
-                      -- data-only terminal task handle, so it cannot self-join.
-                      try
-                        channel.dependencies.beforeInitializationCloseHandoff
-                      catch _ =>
-                        pure ()
-                      (← channel.closeHandoff.get) (some completion)
-                    pure (.error diagnostic)
-              let task ← IO.asTask
-                (try taskAction finally completion.cancel)
-                Task.Priority.dedicated
-              pure (Except.ok (task, completion, published))
-            catch error =>
-              pure (Except.error error)
-            match spawned with
-            | Except.error _ =>
-                pure (.failed .retryableLocal)
-            | Except.ok (task, completion, published) =>
-                try
-                  channel.dependencies.beforeInitializationTaskPublication
-                catch _ =>
-                  pure ()
-                let initialization := { generation, task, completion }
-                set (current.allocatePendingInitialization initialization
-                  rfl noCurrent idle accepting.down)
-                -- `set` is nonthrowing. Release only after supervisor custody
-                -- exists; callbacks wake outside the signal's token mutex.
-                published.cancel
-                pure (.pending initialization)
-
 private def sameInitialization
     (left right : PendingInitialization Resource) :
     BaseIO (Option (PLift (left.generation = right.generation))) := do
@@ -3223,6 +3132,27 @@ private def observeInitializationFailure
           -- cleanup custody to supervisor state.
           pure (openingFailureFromDiagnosticWithoutClaim failure)
 
+/--
+Another waiter already published and retired this successful initialization.
+Its result aliases the old owner and confers no fresh cleanup authority.
+Terminal evidence still wins. While accepting, reuse any replacement or
+report a retryable transport opening failure, which cancellation may mask.
+-/
+private def staleInitializationResult
+    (current : SharedState Resource) :
+    Except ConnectedError (ConnectedGeneration Resource) :=
+  if !current.quarantinedInitializationOwners.isEmpty ||
+      current.quarantinedInitializationUncertainty then
+    .error (.opening (.cleanupUncertain (pendingFailureCloseClaim? current)))
+  else
+    match current.model.phase with
+    | .draining => .error (.unavailable .draining)
+    | .closed => .error (.unavailable .closed)
+    | .accepting =>
+        match current.current with
+        | some replacement => .ok replacement
+        | none => .error (.opening .retryableTransport)
+
 private def publishInitialization
     (shared : ManagedChannel Resource)
     (initialization : PendingInitialization Resource)
@@ -3262,20 +3192,7 @@ private def publishInitialization
                 pure (.error (.unavailable
                   (if current.model.phase == .closed then .closed
                     else .draining)))
-        | none =>
-          -- The private task handle proves this is a copied result from an
-          -- older generation, not a newly acquired channel owner. Classify
-          -- the stale observation without mutating supervisor custody.
-          if !current.quarantinedInitializationOwners.isEmpty ||
-              current.quarantinedInitializationUncertainty then
-            pure (.error (.opening (.cleanupUncertain
-              (pendingFailureCloseClaim? current))))
-          else
-            match current.model.phase with
-            | .draining => pure (.error (.unavailable .draining))
-            | .closed => pure (.error (.unavailable .closed))
-            | .accepting =>
-                pure (.error (.opening (.supervisorInvariant none)))
+        | none => pure (staleInitializationResult current)
     | .failed authoritative (some pending) =>
         match ← sameInitialization pending initialization with
         | some sameGeneration =>
@@ -3289,17 +3206,7 @@ private def publishInitialization
     | .failed authoritative none =>
         pure (.error (.opening
           (failedInitializationOpeningFailure current authoritative)))
-    | .idle =>
-        if !current.quarantinedInitializationOwners.isEmpty ||
-            current.quarantinedInitializationUncertainty then
-          pure (.error (.opening (.cleanupUncertain
-            (pendingFailureCloseClaim? current))))
-        else
-          match current.model.phase with
-          | .draining => pure (.error (.unavailable .draining))
-          | .closed => pure (.error (.unavailable .closed))
-          | .accepting =>
-              pure (.error (.opening (.supervisorInvariant none)))
+    | .idle => pure (staleInitializationResult current)
 
 private def settleInitializationResult
     (channel : ManagedChannel Resource)
@@ -3385,44 +3292,6 @@ private def awaitInitializationWithCancellation
         | .ok _ => pure (.error .ownerCancelled)
       else
         pure (.error .ownerCancelled)
-
-private def connected
-    (channel : ManagedChannel Resource) :
-    IO (Except ConnectedError (ConnectedGeneration Resource)) := do
-  match ← channel.claimInitialization with
-  | .ready generation => pure (.ok generation)
-  | .pending initialization =>
-      channel.awaitInitialization initialization
-  | .failed failure => pure (.error (.opening failure))
-  | .unavailable failure => pure (.error (.unavailable failure))
-
-private def connectedWithCancellation
-    (channel : ManagedChannel Resource)
-    (cancellation : Cancellation) :
-    IO (Except ConnectedError (ConnectedGeneration Resource)) := do
-  -- An already-cancelled request must not start otherwise-lazy network work.
-  if ← cancellation.isCancelled then
-    return .error .ownerCancelled
-  try
-    channel.dependencies.beforeCancelledInitializationClaim
-  catch _ =>
-    pure ()
-  let result ← match ← channel.claimInitialization with
-    | .ready generation => pure (.ok generation)
-    | .pending initialization =>
-        channel.awaitInitializationWithCancellation initialization cancellation
-    | .failed failure => pure (.error (.opening failure))
-    | .unavailable failure => pure (.error (.unavailable failure))
-  match result with
-  | .error error => pure (.error error)
-  | .ok generation =>
-      -- Covers both a cached ready generation and cancellation concurrent
-      -- with publishing a newly completed generation. The inner RPC performs
-      -- its own immediate recheck after this boundary as well.
-      if ← cancellation.isCancelled then
-        pure (.error .ownerCancelled)
-      else
-        pure (.ok generation)
 
 /-!
 `Grpc.Client` records a dead connection using the status that caused its reader or
@@ -4175,7 +4044,7 @@ private def startClaimedClose
           | .inline | .inlineTerminal => pure false
         if restored then pure .needsDriver else pure .retry
       else
-        -- `retire` and most failed-initialization callers run under an admitted
+        -- Retirement and most failed-initialization callers run under an admitted
         -- outer lease. They cannot synchronously wait for `drained`, because
         -- that lease is released only after they return. If leases remain,
         -- transfer fallback custody to the unique last releaser. With no
@@ -4272,6 +4141,139 @@ private def startStagedClaimedClose
     (shared : ManagedChannel Resource) : IO Unit := do
   discard <| shared.ensureClaimedCloseOwner true
 
+private def claimInitialization
+    (channel : ManagedChannel Resource) :
+    IO (InitializationClaim Resource) :=
+  channel.state.atomically do
+    let current ← get
+    match noCurrent : current.current with
+    | some generation => pure (.ready generation)
+    | none =>
+        match idle : current.initialization with
+        | .pending initialization => pure (.pending initialization)
+        | .failed failure _ =>
+            pure (.failed
+              (failedInitializationOpeningFailure current failure))
+        | .idle =>
+            if !current.quarantinedInitializationOwners.isEmpty ||
+                current.quarantinedInitializationUncertainty then
+              -- Quarantine is terminal cleanup custody even when another
+              -- generation subsequently settled owner-free. An already
+              -- admitted lease must not use the empty primary slot to start
+              -- more network work after containment began.
+              return .failed (.cleanupUncertain none)
+            let accepting ← match current.initializationAdmission with
+              | .ok proof => pure proof
+              | .error unavailable => return .unavailable unavailable
+            let generation := current.nextGeneration
+            let action :
+                IO (Except (OwnedOpenFailure Resource) (Subchannel Resource)) := do
+              try
+                channel.dependencies.beforeInitializationOpen
+              catch _ =>
+                return Except.error localOpenFailure
+              Subchannel.openWith channel.dependencies channel.configuration
+            let spawned : Except IO.Error
+                (InitializationTask Resource ×
+                  Cancellation ×
+                  Cancellation) ← try
+              channel.dependencies.beforeInitializationTaskAllocation
+              let completion ← Cancellation.create
+              let published ← Cancellation.create
+              let taskAction :
+                  IO (Except OpenFailure (Subchannel Resource)) := do
+                -- No opening effect may begin until the exact task handle is
+                -- installed in `SharedState.initialization` below.
+                published.wait
+                channel.dependencies.beforeInitializationTaskBody
+                match ← action with
+                | .ok connected => pure (.ok connected)
+                | .error owned =>
+                    let diagnostic := owned.failure
+                    -- Install exact cleanup authority and terminal/retry state
+                    -- before this data-only diagnostic becomes task-visible.
+                    let opening ←
+                      channel.transferOwnedInitializationFailure
+                        generation (some completion) owned
+                    match opening.closeClaim? with
+                    | some claim =>
+                        if claim.decision == .claimed && claim.drained then
+                          channel.drained.resolve ()
+                    | none => pure ()
+                    if !opening.cancellationMayMask then
+                      -- Terminal publication always helps an existing close
+                      -- claim. `beginClose` may have joined an earlier
+                      -- transition whose detached allocation restored
+                      -- `needsOwner`; gating this handoff on `.claimed` would
+                      -- strand that exact custody. The joining fallback may
+                      -- run inline only after atomically dropping this now
+                      -- data-only terminal task handle, so it cannot self-join.
+                      try
+                        channel.dependencies.beforeInitializationCloseHandoff
+                      catch _ =>
+                        pure ()
+                      discard <| channel.ensureClaimedCloseOwner true (some completion)
+                    pure (.error diagnostic)
+              let task ← IO.asTask
+                (try taskAction finally completion.cancel)
+                Task.Priority.dedicated
+              pure (Except.ok (task, completion, published))
+            catch error =>
+              pure (Except.error error)
+            match spawned with
+            | Except.error _ =>
+                pure (.failed .retryableLocal)
+            | Except.ok (task, completion, published) =>
+                try
+                  channel.dependencies.beforeInitializationTaskPublication
+                catch _ =>
+                  pure ()
+                let initialization := { generation, task, completion }
+                set (current.allocatePendingInitialization initialization
+                  rfl noCurrent idle accepting.down)
+                -- `set` is nonthrowing. Release only after supervisor custody
+                -- exists; callbacks wake outside the signal's token mutex.
+                published.cancel
+                pure (.pending initialization)
+
+private def connected
+    (channel : ManagedChannel Resource) :
+    IO (Except ConnectedError (ConnectedGeneration Resource)) := do
+  match ← channel.claimInitialization with
+  | .ready generation => pure (.ok generation)
+  | .pending initialization =>
+      channel.awaitInitialization initialization
+  | .failed failure => pure (.error (.opening failure))
+  | .unavailable failure => pure (.error (.unavailable failure))
+
+private def connectedWithCancellation
+    (channel : ManagedChannel Resource)
+    (cancellation : Cancellation) :
+    IO (Except ConnectedError (ConnectedGeneration Resource)) := do
+  -- An already-cancelled request must not start otherwise-lazy network work.
+  if ← cancellation.isCancelled then
+    return .error .ownerCancelled
+  try
+    channel.dependencies.beforeCancelledInitializationClaim
+  catch _ =>
+    pure ()
+  let result ← match ← channel.claimInitialization with
+    | .ready generation => pure (.ok generation)
+    | .pending initialization =>
+        channel.awaitInitializationWithCancellation initialization cancellation
+    | .failed failure => pure (.error (.opening failure))
+    | .unavailable failure => pure (.error (.unavailable failure))
+  match result with
+  | .error error => pure (.error error)
+  | .ok generation =>
+      -- Covers both a cached ready generation and cancellation concurrent
+      -- with publishing a newly completed generation. The inner RPC performs
+      -- its own immediate recheck after this boundary as well.
+      if ← cancellation.isCancelled then
+        pure (.error .ownerCancelled)
+      else
+        pure (.ok generation)
+
 def createWith
     (dependencies : ManagedChannel.Dependencies Resource)
     (configuration : ManagedChannel.Config) :
@@ -4282,18 +4284,11 @@ def createWith
     dependencies with
     loadTrust := trustPreparation.load
   }
-  let closeHandoff ← IO.mkRef
-    (fun _ : Option Cancellation => pure ())
-  let shared : ManagedChannel Resource :=
-    .mk sharedDependencies configuration
-      (← Std.Mutex.new SharedState.initial)
-      (← IO.Promise.new)
-      closeHandoff
-      (← IO.Promise.new)
-      (← Cancellation.create)
-  closeHandoff.set fun initializationOwner? => do
-    discard <| shared.ensureClaimedCloseOwner true initializationOwner?
-  pure shared
+  pure <| .mk sharedDependencies configuration
+    (← Std.Mutex.new SharedState.initial)
+    (← IO.Promise.new)
+    (← IO.Promise.new)
+    (← Cancellation.create)
 
 /--
 Create the production owner without performing DNS, trust-store, or network
@@ -4304,30 +4299,35 @@ def create
     IO (ManagedChannel Grpc.Client.Connection) :=
   createWith ManagedChannel.Dependencies.production configuration
 
-private def retire
+/--
+Stage the generation before asking its retained owner to drain. An RPC can
+run inside another lease on this same generation, so joining while any lease
+is outstanding could wait for our own caller. Every managed use checks after
+releasing its inner lease. Either the requester observes zero leases or the
+last releaser observes the request. Once draining, admission stays closed
+and the exact owner completion can safely be joined. Concurrent observers
+share that result and only the first can consume the staged entry.
+-/
+private def settleRetirement
     (shared : ManagedChannel Resource)
-    (generation : ConnectedGeneration Resource) : IO Bool := do
-  match ← shared.takeGeneration generation with
-  | none => pure true
-  | some staged =>
-      let closed ← try
-        Subchannel.close staged.channel
-      catch _ =>
-        pure (.error .transport)
-      match closed with
-      | .ok () =>
-          discard <| shared.settleStagedClose staged false
-          pure true
-      | .error _ =>
-          let claim? ← shared.settleStagedClose staged true
-          match claim? with
-          | some claim =>
-              if claim.decision == .claimed && claim.drained then
-                shared.drained.resolve ()
-              if claim.decision == .claimed then
-                shared.startStagedClaimedClose
-          | none => pure ()
-          pure false
+    (generation : ConnectedGeneration Resource)
+    (request : Bool) : IO Bool := do
+  if request then
+    if let some staged ← shared.takeGeneration generation then
+      discard <| staged.channel.owner.requestClose
+  let owner := generation.channel.owner
+  let snapshot ← owner.snapshot
+  if snapshot.phase == .accepting || snapshot.activeCount != 0 then
+    return false
+  let failed ← try
+    pure (!(← owner.awaitClose).isOk)
+  catch _ =>
+    pure true
+  if let some claim ← shared.settleStagedClose generation failed then
+    if claim.decision == .claimed then
+      if claim.drained then shared.drained.resolve ()
+      shared.startStagedClaimedClose
+  pure failed
 
 private def useGeneration
     (shared : ManagedChannel Resource)
@@ -4351,23 +4351,22 @@ private def useGeneration
         shared.startStagedClaimedClose
       pure (.error failure.callError)
   | .ok generation =>
-      let result ← action generation.channel
+      let result ← try
+        action generation.channel
+      catch _ =>
+        pure (.error .actionFailed)
+      let retiring := match result with
+        | .ok _ => false
+        | .error error => requiresGenerationRetirement error
+      let retirementFailed ← shared.settleRetirement generation retiring
       match result with
-      | .ok response => pure (.ok response)
-      | .error error =>
-          if requiresGenerationRetirement error then
-            if ← shared.retire generation then
-              pure (.error error)
-            else
-              match error with
-              | .rpc _ _ =>
-                  -- The admitted call has already settled with this exact
-                  -- peer status. Failed retirement is retained by the shared
-                  -- close owner, but must not overwrite the caller's result.
-                  pure (.error error)
-              | _ => pure (.error .cleanupUncertain)
-          else
-            pure (.error error)
+      | .error (.rpc _ _) =>
+          -- A failed retirement remains visible to the shared close owner.
+          -- Preserve the exact peer outcome of this already-settled RPC.
+          pure result
+      | _ =>
+          if retiring && retirementFailed then pure (.error .cleanupUncertain)
+          else pure result
 
 private def mapAcquireError :
     ChannelLease.AcquireError → CallError
@@ -4706,7 +4705,7 @@ private def unaryWithBudget
     (decode : ByteArray → Except δ Response)
     (request : Request) :
     IO (Except CallError Response) :=
-  Subchannel.unaryWith channel fun connection configuration =>
+  Subchannel.unaryWithDeferred channel fun connection configuration =>
     (UnaryCall.unaryCancellableWithPermit connection
       { configuration with deadline } budget.signal budget.claimStart
       method encode decode request (some budget.gate.absoluteDeadline)
@@ -5085,7 +5084,7 @@ private def withGenerationUsingPolicy
   let result ← shared.withLease do
     let result ←
     shared.useGeneration (cancellation := some budget.signal) fun connected => do
-      match ← connected.owner.withResourceChecked fun resource => do
+      match ← connected.owner.withResourceCheckedDeferred fun resource => do
           let scope ← GenerationScope.create
           let admission ← Std.Mutex.new ()
           let generation := Generation.mk resource connected.configuration
@@ -5767,7 +5766,7 @@ def unaryWithInitializationCancellation
     IO (Except CallError Response) :=
   shared.withLease <|
     shared.useGeneration (cancellation := some cancellation) fun generation =>
-      Subchannel.unaryWith generation action
+      Subchannel.unaryWithDeferred generation action
 
 /-- Exercise the production absolute budget across generic lazy setup. -/
 def unaryWithInvocationDeadline
@@ -5778,7 +5777,7 @@ def unaryWithInvocationDeadline
         IO (Except UnaryCall.Error Response)) :
     IO (Except CallError Response) :=
   shared.withInvocationDeadline deadline none fun generation _ =>
-    Subchannel.unaryWith generation action
+    Subchannel.unaryWithDeferred generation action
 
 /--
 Deterministic seam exposing only the atomic transport-start permit.  It cannot
@@ -5793,7 +5792,7 @@ def unaryWithInvocationPermit
         IO (Except UnaryCall.Error Response)) :
     IO (Except CallError Response) :=
   shared.withInvocationDeadline deadline none fun generation budget =>
-    Subchannel.unaryWith generation fun resource configuration =>
+    Subchannel.unaryWithDeferred generation fun resource configuration =>
       action resource configuration budget.claimStart
 
 /-- Exercise owner cancellation combined with the production absolute budget. -/
@@ -5807,7 +5806,7 @@ def unaryWithInvocationDeadlineAndCancellation
     IO (Except CallError Response) :=
   shared.withInvocationDeadline deadline (some cancellation)
     fun generation _ =>
-      Subchannel.unaryWith generation action
+      Subchannel.unaryWithDeferred generation action
 
 /-- Revocable generic invoker for deterministic lifecycle tests. -/
 structure GenerationInvoker (Resource InvocationResponse : Type) where
@@ -5865,8 +5864,8 @@ end TestSupport
 
 /--
 Trusted generic seam used by deterministic lazy/reconnection tests. The outer
-lease covers initialization, the exact inner call lease, and any retirement
-close. Production callers use the typed functions below.
+lease covers initialization, the exact inner call lease, and staging retirement.
+The last generation user joins cleanup. Production callers use the typed functions below.
 -/
 def unaryWith
     (shared : ManagedChannel Resource)
@@ -5875,7 +5874,7 @@ def unaryWith
         IO (Except UnaryCall.Error Response)) :
     IO (Except CallError Response) :=
   shared.withLease <| shared.useGeneration fun generation =>
-    Subchannel.unaryWith generation action
+    Subchannel.unaryWithDeferred generation action
 
 def unaryWithDeadline
     (shared : ManagedChannel Grpc.Client.Connection)
