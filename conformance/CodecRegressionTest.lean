@@ -1,13 +1,35 @@
+module
+
 import Binary.Hex
 import ConformanceProto.struct
 import ConformanceProto.test_messages_proto3
 
 /-!
-Byte-level checks for the same generated messages used by the conformance
-runner, including cases where numeric or semantic equality masks data loss.
+Kernel reduction and byte-level checks for the generated types used by the
+conformance runner, including cases where semantic equality masks data loss.
 -/
 
 open Protobuf.Encoding protobuf_test_messages.proto3 google.protobuf
+
+-- Ordinary imports must expose the enum definitions to downstream proofs.
+section
+open TestAllTypesProto3
+
+example : NestedEnum.«Default.Value» = .FOO := rfl
+example : NestedEnum.toInt32 .NEG = -1 := rfl
+example : NestedEnum.fromInt32 (-1) = .NEG := rfl
+example : NestedEnum.isKnown .NEG = true := rfl
+
+-- Aliases encode alike, but decoding selects the first declaration.
+example : AliasedEnum.toInt32 .ALIAS_BAZ = 2 := rfl
+example : AliasedEnum.toInt32 .MOO = 2 := rfl
+example : AliasedEnum.fromInt32 2 = .ALIAS_BAZ := rfl
+example : AliasedEnum.isKnown .MOO = true := rfl
+
+example : NestedEnum.fromInt32 42 = .«Unknown.Value» 42 := rfl
+example (raw : Int32) : NestedEnum.toInt32 (.«Unknown.Value» raw) = raw := rfl
+example (raw : Int32) : NestedEnum.isKnown (.«Unknown.Value» raw) = false := rfl
+end
 
 private def check (ok : Bool) (label : String) : IO Unit := do
   unless ok do throw (IO.userError label)
@@ -117,7 +139,7 @@ private def decodeCost (depth : Nat) : IO Nat := do
   check ((← unwrap value.encode) == bytes) "nested Value changed wire bytes"
   return cost
 
-def main : IO Unit := do
+public def main : IO Unit := do
   testWire
   testSliceBounds
   testRecursiveMerge

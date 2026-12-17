@@ -25,23 +25,13 @@ inductive google.protobuf.Edition where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.Edition.«Default.Value» : google.protobuf.Edition :=
+@[expose] def google.protobuf.Edition.«Default.Value» : google.protobuf.Edition :=
   google.protobuf.Edition.EDITION_UNKNOWN
-
-end
-
-mutual
 
 instance google.protobuf.Edition.instInhabited? : _root_.Inhabited google.protobuf.Edition :=
   ⟨google.protobuf.Edition.EDITION_UNKNOWN⟩
 
-end
-
-mutual
-
-partial def google.protobuf.Edition.toInt32 : google.protobuf.Edition → _root_.Int32
+@[expose] def google.protobuf.Edition.toInt32 : google.protobuf.Edition → _root_.Int32
   | google.protobuf.Edition.EDITION_UNKNOWN => 0
   | google.protobuf.Edition.EDITION_LEGACY => 900
   | google.protobuf.Edition.EDITION_PROTO2 => 998
@@ -57,7 +47,7 @@ partial def google.protobuf.Edition.toInt32 : google.protobuf.Edition → _root_
   | google.protobuf.Edition.EDITION_MAX => 2147483647
   | google.protobuf.Edition.«Unknown.Value» raw => raw
 
-partial def google.protobuf.Edition.fromInt32 : _root_.Int32 → google.protobuf.Edition
+@[expose] def google.protobuf.Edition.fromInt32 : _root_.Int32 → google.protobuf.Edition
   | 0 => google.protobuf.Edition.EDITION_UNKNOWN
   | 900 => google.protobuf.Edition.EDITION_LEGACY
   | 998 => google.protobuf.Edition.EDITION_PROTO2
@@ -73,7 +63,7 @@ partial def google.protobuf.Edition.fromInt32 : _root_.Int32 → google.protobuf
   | 2147483647 => google.protobuf.Edition.EDITION_MAX
   | raw => google.protobuf.Edition.«Unknown.Value» raw
 
-partial def google.protobuf.Edition.isKnown : google.protobuf.Edition → _root_.Bool
+@[expose] def google.protobuf.Edition.isKnown : google.protobuf.Edition → _root_.Bool
   | google.protobuf.Edition.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -92,8 +82,6 @@ partial def google.protobuf.Edition.decoder_rep_packed : Protobuf.Encoding.Messa
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.Edition.fromInt32
 
-end
-
 inductive google.protobuf.SymbolVisibility where
   | VISIBILITY_UNSET
   | VISIBILITY_LOCAL
@@ -101,35 +89,25 @@ inductive google.protobuf.SymbolVisibility where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.SymbolVisibility.«Default.Value» : google.protobuf.SymbolVisibility :=
+@[expose] def google.protobuf.SymbolVisibility.«Default.Value» : google.protobuf.SymbolVisibility :=
   google.protobuf.SymbolVisibility.VISIBILITY_UNSET
-
-end
-
-mutual
 
 instance google.protobuf.SymbolVisibility.instInhabited? : _root_.Inhabited google.protobuf.SymbolVisibility :=
   ⟨google.protobuf.SymbolVisibility.VISIBILITY_UNSET⟩
 
-end
-
-mutual
-
-partial def google.protobuf.SymbolVisibility.toInt32 : google.protobuf.SymbolVisibility → _root_.Int32
+@[expose] def google.protobuf.SymbolVisibility.toInt32 : google.protobuf.SymbolVisibility → _root_.Int32
   | google.protobuf.SymbolVisibility.VISIBILITY_UNSET => 0
   | google.protobuf.SymbolVisibility.VISIBILITY_LOCAL => 1
   | google.protobuf.SymbolVisibility.VISIBILITY_EXPORT => 2
   | google.protobuf.SymbolVisibility.«Unknown.Value» raw => raw
 
-partial def google.protobuf.SymbolVisibility.fromInt32 : _root_.Int32 → google.protobuf.SymbolVisibility
+@[expose] def google.protobuf.SymbolVisibility.fromInt32 : _root_.Int32 → google.protobuf.SymbolVisibility
   | 0 => google.protobuf.SymbolVisibility.VISIBILITY_UNSET
   | 1 => google.protobuf.SymbolVisibility.VISIBILITY_LOCAL
   | 2 => google.protobuf.SymbolVisibility.VISIBILITY_EXPORT
   | raw => google.protobuf.SymbolVisibility.«Unknown.Value» raw
 
-partial def google.protobuf.SymbolVisibility.isKnown : google.protobuf.SymbolVisibility → _root_.Bool
+@[expose] def google.protobuf.SymbolVisibility.isKnown : google.protobuf.SymbolVisibility → _root_.Bool
   | google.protobuf.SymbolVisibility.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -148,41 +126,29 @@ partial def google.protobuf.SymbolVisibility.decoder_rep_packed : Protobuf.Encod
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.SymbolVisibility.fromInt32
 
-end
-
 inductive google.protobuf.ExtensionRangeOptions.VerificationState where
   | DECLARATION
   | UNVERIFIED
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.ExtensionRangeOptions.VerificationState.«Default.Value» : google.protobuf.ExtensionRangeOptions.VerificationState :=
+@[expose] def google.protobuf.ExtensionRangeOptions.VerificationState.«Default.Value» : google.protobuf.ExtensionRangeOptions.VerificationState :=
   google.protobuf.ExtensionRangeOptions.VerificationState.DECLARATION
-
-end
-
-mutual
 
 instance google.protobuf.ExtensionRangeOptions.VerificationState.instInhabited? : _root_.Inhabited google.protobuf.ExtensionRangeOptions.VerificationState :=
   ⟨google.protobuf.ExtensionRangeOptions.VerificationState.DECLARATION⟩
 
-end
-
-mutual
-
-partial def google.protobuf.ExtensionRangeOptions.VerificationState.toInt32 : google.protobuf.ExtensionRangeOptions.VerificationState → _root_.Int32
+@[expose] def google.protobuf.ExtensionRangeOptions.VerificationState.toInt32 : google.protobuf.ExtensionRangeOptions.VerificationState → _root_.Int32
   | google.protobuf.ExtensionRangeOptions.VerificationState.DECLARATION => 0
   | google.protobuf.ExtensionRangeOptions.VerificationState.UNVERIFIED => 1
   | google.protobuf.ExtensionRangeOptions.VerificationState.«Unknown.Value» raw => raw
 
-partial def google.protobuf.ExtensionRangeOptions.VerificationState.fromInt32 : _root_.Int32 → google.protobuf.ExtensionRangeOptions.VerificationState
+@[expose] def google.protobuf.ExtensionRangeOptions.VerificationState.fromInt32 : _root_.Int32 → google.protobuf.ExtensionRangeOptions.VerificationState
   | 0 => google.protobuf.ExtensionRangeOptions.VerificationState.DECLARATION
   | 1 => google.protobuf.ExtensionRangeOptions.VerificationState.UNVERIFIED
   | raw => google.protobuf.ExtensionRangeOptions.VerificationState.«Unknown.Value» raw
 
-partial def google.protobuf.ExtensionRangeOptions.VerificationState.isKnown : google.protobuf.ExtensionRangeOptions.VerificationState → _root_.Bool
+@[expose] def google.protobuf.ExtensionRangeOptions.VerificationState.isKnown : google.protobuf.ExtensionRangeOptions.VerificationState → _root_.Bool
   | google.protobuf.ExtensionRangeOptions.VerificationState.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -200,8 +166,6 @@ partial def google.protobuf.ExtensionRangeOptions.VerificationState.decoder_rep 
 partial def google.protobuf.ExtensionRangeOptions.VerificationState.decoder_rep_packed : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Array google.protobuf.ExtensionRangeOptions.VerificationState) := fun msg fieldNum => do
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.ExtensionRangeOptions.VerificationState.fromInt32
-
-end
 
 inductive google.protobuf.FieldDescriptorProto.«Type» where
   | TYPE_DOUBLE
@@ -225,23 +189,13 @@ inductive google.protobuf.FieldDescriptorProto.«Type» where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.FieldDescriptorProto.«Type».«Default.Value» : google.protobuf.FieldDescriptorProto.«Type» :=
+@[expose] def google.protobuf.FieldDescriptorProto.«Type».«Default.Value» : google.protobuf.FieldDescriptorProto.«Type» :=
   google.protobuf.FieldDescriptorProto.«Type».«Unknown.Value» 0
-
-end
-
-mutual
 
 instance google.protobuf.FieldDescriptorProto.«Type».instInhabited? : _root_.Inhabited google.protobuf.FieldDescriptorProto.«Type» :=
   ⟨google.protobuf.FieldDescriptorProto.«Type».«Unknown.Value» 0⟩
 
-end
-
-mutual
-
-partial def google.protobuf.FieldDescriptorProto.«Type».toInt32 : google.protobuf.FieldDescriptorProto.«Type» → _root_.Int32
+@[expose] def google.protobuf.FieldDescriptorProto.«Type».toInt32 : google.protobuf.FieldDescriptorProto.«Type» → _root_.Int32
   | google.protobuf.FieldDescriptorProto.«Type».TYPE_DOUBLE => 1
   | google.protobuf.FieldDescriptorProto.«Type».TYPE_FLOAT => 2
   | google.protobuf.FieldDescriptorProto.«Type».TYPE_INT64 => 3
@@ -262,7 +216,7 @@ partial def google.protobuf.FieldDescriptorProto.«Type».toInt32 : google.proto
   | google.protobuf.FieldDescriptorProto.«Type».TYPE_SINT64 => 18
   | google.protobuf.FieldDescriptorProto.«Type».«Unknown.Value» raw => raw
 
-partial def google.protobuf.FieldDescriptorProto.«Type».fromInt32 : _root_.Int32 → google.protobuf.FieldDescriptorProto.«Type»
+@[expose] def google.protobuf.FieldDescriptorProto.«Type».fromInt32 : _root_.Int32 → google.protobuf.FieldDescriptorProto.«Type»
   | 1 => google.protobuf.FieldDescriptorProto.«Type».TYPE_DOUBLE
   | 2 => google.protobuf.FieldDescriptorProto.«Type».TYPE_FLOAT
   | 3 => google.protobuf.FieldDescriptorProto.«Type».TYPE_INT64
@@ -283,7 +237,7 @@ partial def google.protobuf.FieldDescriptorProto.«Type».fromInt32 : _root_.Int
   | 18 => google.protobuf.FieldDescriptorProto.«Type».TYPE_SINT64
   | raw => google.protobuf.FieldDescriptorProto.«Type».«Unknown.Value» raw
 
-partial def google.protobuf.FieldDescriptorProto.«Type».isKnown : google.protobuf.FieldDescriptorProto.«Type» → _root_.Bool
+@[expose] def google.protobuf.FieldDescriptorProto.«Type».isKnown : google.protobuf.FieldDescriptorProto.«Type» → _root_.Bool
   | google.protobuf.FieldDescriptorProto.«Type».«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -302,8 +256,6 @@ partial def google.protobuf.FieldDescriptorProto.«Type».decoder_rep_packed : P
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.FieldDescriptorProto.«Type».fromInt32
 
-end
-
 inductive google.protobuf.FieldDescriptorProto.Label where
   | LABEL_OPTIONAL
   | LABEL_REPEATED
@@ -311,35 +263,25 @@ inductive google.protobuf.FieldDescriptorProto.Label where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.FieldDescriptorProto.Label.«Default.Value» : google.protobuf.FieldDescriptorProto.Label :=
+@[expose] def google.protobuf.FieldDescriptorProto.Label.«Default.Value» : google.protobuf.FieldDescriptorProto.Label :=
   google.protobuf.FieldDescriptorProto.Label.«Unknown.Value» 0
-
-end
-
-mutual
 
 instance google.protobuf.FieldDescriptorProto.Label.instInhabited? : _root_.Inhabited google.protobuf.FieldDescriptorProto.Label :=
   ⟨google.protobuf.FieldDescriptorProto.Label.«Unknown.Value» 0⟩
 
-end
-
-mutual
-
-partial def google.protobuf.FieldDescriptorProto.Label.toInt32 : google.protobuf.FieldDescriptorProto.Label → _root_.Int32
+@[expose] def google.protobuf.FieldDescriptorProto.Label.toInt32 : google.protobuf.FieldDescriptorProto.Label → _root_.Int32
   | google.protobuf.FieldDescriptorProto.Label.LABEL_OPTIONAL => 1
   | google.protobuf.FieldDescriptorProto.Label.LABEL_REPEATED => 3
   | google.protobuf.FieldDescriptorProto.Label.LABEL_REQUIRED => 2
   | google.protobuf.FieldDescriptorProto.Label.«Unknown.Value» raw => raw
 
-partial def google.protobuf.FieldDescriptorProto.Label.fromInt32 : _root_.Int32 → google.protobuf.FieldDescriptorProto.Label
+@[expose] def google.protobuf.FieldDescriptorProto.Label.fromInt32 : _root_.Int32 → google.protobuf.FieldDescriptorProto.Label
   | 1 => google.protobuf.FieldDescriptorProto.Label.LABEL_OPTIONAL
   | 3 => google.protobuf.FieldDescriptorProto.Label.LABEL_REPEATED
   | 2 => google.protobuf.FieldDescriptorProto.Label.LABEL_REQUIRED
   | raw => google.protobuf.FieldDescriptorProto.Label.«Unknown.Value» raw
 
-partial def google.protobuf.FieldDescriptorProto.Label.isKnown : google.protobuf.FieldDescriptorProto.Label → _root_.Bool
+@[expose] def google.protobuf.FieldDescriptorProto.Label.isKnown : google.protobuf.FieldDescriptorProto.Label → _root_.Bool
   | google.protobuf.FieldDescriptorProto.Label.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -358,8 +300,6 @@ partial def google.protobuf.FieldDescriptorProto.Label.decoder_rep_packed : Prot
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.FieldDescriptorProto.Label.fromInt32
 
-end
-
 inductive google.protobuf.FileOptions.OptimizeMode where
   | SPEED
   | CODE_SIZE
@@ -367,35 +307,25 @@ inductive google.protobuf.FileOptions.OptimizeMode where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.FileOptions.OptimizeMode.«Default.Value» : google.protobuf.FileOptions.OptimizeMode :=
+@[expose] def google.protobuf.FileOptions.OptimizeMode.«Default.Value» : google.protobuf.FileOptions.OptimizeMode :=
   google.protobuf.FileOptions.OptimizeMode.«Unknown.Value» 0
-
-end
-
-mutual
 
 instance google.protobuf.FileOptions.OptimizeMode.instInhabited? : _root_.Inhabited google.protobuf.FileOptions.OptimizeMode :=
   ⟨google.protobuf.FileOptions.OptimizeMode.«Unknown.Value» 0⟩
 
-end
-
-mutual
-
-partial def google.protobuf.FileOptions.OptimizeMode.toInt32 : google.protobuf.FileOptions.OptimizeMode → _root_.Int32
+@[expose] def google.protobuf.FileOptions.OptimizeMode.toInt32 : google.protobuf.FileOptions.OptimizeMode → _root_.Int32
   | google.protobuf.FileOptions.OptimizeMode.SPEED => 1
   | google.protobuf.FileOptions.OptimizeMode.CODE_SIZE => 2
   | google.protobuf.FileOptions.OptimizeMode.LITE_RUNTIME => 3
   | google.protobuf.FileOptions.OptimizeMode.«Unknown.Value» raw => raw
 
-partial def google.protobuf.FileOptions.OptimizeMode.fromInt32 : _root_.Int32 → google.protobuf.FileOptions.OptimizeMode
+@[expose] def google.protobuf.FileOptions.OptimizeMode.fromInt32 : _root_.Int32 → google.protobuf.FileOptions.OptimizeMode
   | 1 => google.protobuf.FileOptions.OptimizeMode.SPEED
   | 2 => google.protobuf.FileOptions.OptimizeMode.CODE_SIZE
   | 3 => google.protobuf.FileOptions.OptimizeMode.LITE_RUNTIME
   | raw => google.protobuf.FileOptions.OptimizeMode.«Unknown.Value» raw
 
-partial def google.protobuf.FileOptions.OptimizeMode.isKnown : google.protobuf.FileOptions.OptimizeMode → _root_.Bool
+@[expose] def google.protobuf.FileOptions.OptimizeMode.isKnown : google.protobuf.FileOptions.OptimizeMode → _root_.Bool
   | google.protobuf.FileOptions.OptimizeMode.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -414,8 +344,6 @@ partial def google.protobuf.FileOptions.OptimizeMode.decoder_rep_packed : Protob
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.FileOptions.OptimizeMode.fromInt32
 
-end
-
 inductive google.protobuf.FieldOptions.CType where
   | STRING
   | CORD
@@ -423,35 +351,25 @@ inductive google.protobuf.FieldOptions.CType where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.FieldOptions.CType.«Default.Value» : google.protobuf.FieldOptions.CType :=
+@[expose] def google.protobuf.FieldOptions.CType.«Default.Value» : google.protobuf.FieldOptions.CType :=
   google.protobuf.FieldOptions.CType.STRING
-
-end
-
-mutual
 
 instance google.protobuf.FieldOptions.CType.instInhabited? : _root_.Inhabited google.protobuf.FieldOptions.CType :=
   ⟨google.protobuf.FieldOptions.CType.STRING⟩
 
-end
-
-mutual
-
-partial def google.protobuf.FieldOptions.CType.toInt32 : google.protobuf.FieldOptions.CType → _root_.Int32
+@[expose] def google.protobuf.FieldOptions.CType.toInt32 : google.protobuf.FieldOptions.CType → _root_.Int32
   | google.protobuf.FieldOptions.CType.STRING => 0
   | google.protobuf.FieldOptions.CType.CORD => 1
   | google.protobuf.FieldOptions.CType.STRING_PIECE => 2
   | google.protobuf.FieldOptions.CType.«Unknown.Value» raw => raw
 
-partial def google.protobuf.FieldOptions.CType.fromInt32 : _root_.Int32 → google.protobuf.FieldOptions.CType
+@[expose] def google.protobuf.FieldOptions.CType.fromInt32 : _root_.Int32 → google.protobuf.FieldOptions.CType
   | 0 => google.protobuf.FieldOptions.CType.STRING
   | 1 => google.protobuf.FieldOptions.CType.CORD
   | 2 => google.protobuf.FieldOptions.CType.STRING_PIECE
   | raw => google.protobuf.FieldOptions.CType.«Unknown.Value» raw
 
-partial def google.protobuf.FieldOptions.CType.isKnown : google.protobuf.FieldOptions.CType → _root_.Bool
+@[expose] def google.protobuf.FieldOptions.CType.isKnown : google.protobuf.FieldOptions.CType → _root_.Bool
   | google.protobuf.FieldOptions.CType.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -470,8 +388,6 @@ partial def google.protobuf.FieldOptions.CType.decoder_rep_packed : Protobuf.Enc
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.FieldOptions.CType.fromInt32
 
-end
-
 inductive google.protobuf.FieldOptions.JSType where
   | JS_NORMAL
   | JS_STRING
@@ -479,35 +395,25 @@ inductive google.protobuf.FieldOptions.JSType where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.FieldOptions.JSType.«Default.Value» : google.protobuf.FieldOptions.JSType :=
+@[expose] def google.protobuf.FieldOptions.JSType.«Default.Value» : google.protobuf.FieldOptions.JSType :=
   google.protobuf.FieldOptions.JSType.JS_NORMAL
-
-end
-
-mutual
 
 instance google.protobuf.FieldOptions.JSType.instInhabited? : _root_.Inhabited google.protobuf.FieldOptions.JSType :=
   ⟨google.protobuf.FieldOptions.JSType.JS_NORMAL⟩
 
-end
-
-mutual
-
-partial def google.protobuf.FieldOptions.JSType.toInt32 : google.protobuf.FieldOptions.JSType → _root_.Int32
+@[expose] def google.protobuf.FieldOptions.JSType.toInt32 : google.protobuf.FieldOptions.JSType → _root_.Int32
   | google.protobuf.FieldOptions.JSType.JS_NORMAL => 0
   | google.protobuf.FieldOptions.JSType.JS_STRING => 1
   | google.protobuf.FieldOptions.JSType.JS_NUMBER => 2
   | google.protobuf.FieldOptions.JSType.«Unknown.Value» raw => raw
 
-partial def google.protobuf.FieldOptions.JSType.fromInt32 : _root_.Int32 → google.protobuf.FieldOptions.JSType
+@[expose] def google.protobuf.FieldOptions.JSType.fromInt32 : _root_.Int32 → google.protobuf.FieldOptions.JSType
   | 0 => google.protobuf.FieldOptions.JSType.JS_NORMAL
   | 1 => google.protobuf.FieldOptions.JSType.JS_STRING
   | 2 => google.protobuf.FieldOptions.JSType.JS_NUMBER
   | raw => google.protobuf.FieldOptions.JSType.«Unknown.Value» raw
 
-partial def google.protobuf.FieldOptions.JSType.isKnown : google.protobuf.FieldOptions.JSType → _root_.Bool
+@[expose] def google.protobuf.FieldOptions.JSType.isKnown : google.protobuf.FieldOptions.JSType → _root_.Bool
   | google.protobuf.FieldOptions.JSType.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -526,8 +432,6 @@ partial def google.protobuf.FieldOptions.JSType.decoder_rep_packed : Protobuf.En
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.FieldOptions.JSType.fromInt32
 
-end
-
 inductive google.protobuf.FieldOptions.OptionRetention where
   | RETENTION_UNKNOWN
   | RETENTION_RUNTIME
@@ -535,35 +439,25 @@ inductive google.protobuf.FieldOptions.OptionRetention where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.FieldOptions.OptionRetention.«Default.Value» : google.protobuf.FieldOptions.OptionRetention :=
+@[expose] def google.protobuf.FieldOptions.OptionRetention.«Default.Value» : google.protobuf.FieldOptions.OptionRetention :=
   google.protobuf.FieldOptions.OptionRetention.RETENTION_UNKNOWN
-
-end
-
-mutual
 
 instance google.protobuf.FieldOptions.OptionRetention.instInhabited? : _root_.Inhabited google.protobuf.FieldOptions.OptionRetention :=
   ⟨google.protobuf.FieldOptions.OptionRetention.RETENTION_UNKNOWN⟩
 
-end
-
-mutual
-
-partial def google.protobuf.FieldOptions.OptionRetention.toInt32 : google.protobuf.FieldOptions.OptionRetention → _root_.Int32
+@[expose] def google.protobuf.FieldOptions.OptionRetention.toInt32 : google.protobuf.FieldOptions.OptionRetention → _root_.Int32
   | google.protobuf.FieldOptions.OptionRetention.RETENTION_UNKNOWN => 0
   | google.protobuf.FieldOptions.OptionRetention.RETENTION_RUNTIME => 1
   | google.protobuf.FieldOptions.OptionRetention.RETENTION_SOURCE => 2
   | google.protobuf.FieldOptions.OptionRetention.«Unknown.Value» raw => raw
 
-partial def google.protobuf.FieldOptions.OptionRetention.fromInt32 : _root_.Int32 → google.protobuf.FieldOptions.OptionRetention
+@[expose] def google.protobuf.FieldOptions.OptionRetention.fromInt32 : _root_.Int32 → google.protobuf.FieldOptions.OptionRetention
   | 0 => google.protobuf.FieldOptions.OptionRetention.RETENTION_UNKNOWN
   | 1 => google.protobuf.FieldOptions.OptionRetention.RETENTION_RUNTIME
   | 2 => google.protobuf.FieldOptions.OptionRetention.RETENTION_SOURCE
   | raw => google.protobuf.FieldOptions.OptionRetention.«Unknown.Value» raw
 
-partial def google.protobuf.FieldOptions.OptionRetention.isKnown : google.protobuf.FieldOptions.OptionRetention → _root_.Bool
+@[expose] def google.protobuf.FieldOptions.OptionRetention.isKnown : google.protobuf.FieldOptions.OptionRetention → _root_.Bool
   | google.protobuf.FieldOptions.OptionRetention.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -582,8 +476,6 @@ partial def google.protobuf.FieldOptions.OptionRetention.decoder_rep_packed : Pr
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.FieldOptions.OptionRetention.fromInt32
 
-end
-
 inductive google.protobuf.FieldOptions.OptionTargetType where
   | TARGET_TYPE_UNKNOWN
   | TARGET_TYPE_FILE
@@ -598,23 +490,13 @@ inductive google.protobuf.FieldOptions.OptionTargetType where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.FieldOptions.OptionTargetType.«Default.Value» : google.protobuf.FieldOptions.OptionTargetType :=
+@[expose] def google.protobuf.FieldOptions.OptionTargetType.«Default.Value» : google.protobuf.FieldOptions.OptionTargetType :=
   google.protobuf.FieldOptions.OptionTargetType.TARGET_TYPE_UNKNOWN
-
-end
-
-mutual
 
 instance google.protobuf.FieldOptions.OptionTargetType.instInhabited? : _root_.Inhabited google.protobuf.FieldOptions.OptionTargetType :=
   ⟨google.protobuf.FieldOptions.OptionTargetType.TARGET_TYPE_UNKNOWN⟩
 
-end
-
-mutual
-
-partial def google.protobuf.FieldOptions.OptionTargetType.toInt32 : google.protobuf.FieldOptions.OptionTargetType → _root_.Int32
+@[expose] def google.protobuf.FieldOptions.OptionTargetType.toInt32 : google.protobuf.FieldOptions.OptionTargetType → _root_.Int32
   | google.protobuf.FieldOptions.OptionTargetType.TARGET_TYPE_UNKNOWN => 0
   | google.protobuf.FieldOptions.OptionTargetType.TARGET_TYPE_FILE => 1
   | google.protobuf.FieldOptions.OptionTargetType.TARGET_TYPE_EXTENSION_RANGE => 2
@@ -627,7 +509,7 @@ partial def google.protobuf.FieldOptions.OptionTargetType.toInt32 : google.proto
   | google.protobuf.FieldOptions.OptionTargetType.TARGET_TYPE_METHOD => 9
   | google.protobuf.FieldOptions.OptionTargetType.«Unknown.Value» raw => raw
 
-partial def google.protobuf.FieldOptions.OptionTargetType.fromInt32 : _root_.Int32 → google.protobuf.FieldOptions.OptionTargetType
+@[expose] def google.protobuf.FieldOptions.OptionTargetType.fromInt32 : _root_.Int32 → google.protobuf.FieldOptions.OptionTargetType
   | 0 => google.protobuf.FieldOptions.OptionTargetType.TARGET_TYPE_UNKNOWN
   | 1 => google.protobuf.FieldOptions.OptionTargetType.TARGET_TYPE_FILE
   | 2 => google.protobuf.FieldOptions.OptionTargetType.TARGET_TYPE_EXTENSION_RANGE
@@ -640,7 +522,7 @@ partial def google.protobuf.FieldOptions.OptionTargetType.fromInt32 : _root_.Int
   | 9 => google.protobuf.FieldOptions.OptionTargetType.TARGET_TYPE_METHOD
   | raw => google.protobuf.FieldOptions.OptionTargetType.«Unknown.Value» raw
 
-partial def google.protobuf.FieldOptions.OptionTargetType.isKnown : google.protobuf.FieldOptions.OptionTargetType → _root_.Bool
+@[expose] def google.protobuf.FieldOptions.OptionTargetType.isKnown : google.protobuf.FieldOptions.OptionTargetType → _root_.Bool
   | google.protobuf.FieldOptions.OptionTargetType.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -659,8 +541,6 @@ partial def google.protobuf.FieldOptions.OptionTargetType.decoder_rep_packed : P
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.FieldOptions.OptionTargetType.fromInt32
 
-end
-
 inductive google.protobuf.MethodOptions.IdempotencyLevel where
   | IDEMPOTENCY_UNKNOWN
   | NO_SIDE_EFFECTS
@@ -668,35 +548,25 @@ inductive google.protobuf.MethodOptions.IdempotencyLevel where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.MethodOptions.IdempotencyLevel.«Default.Value» : google.protobuf.MethodOptions.IdempotencyLevel :=
+@[expose] def google.protobuf.MethodOptions.IdempotencyLevel.«Default.Value» : google.protobuf.MethodOptions.IdempotencyLevel :=
   google.protobuf.MethodOptions.IdempotencyLevel.IDEMPOTENCY_UNKNOWN
-
-end
-
-mutual
 
 instance google.protobuf.MethodOptions.IdempotencyLevel.instInhabited? : _root_.Inhabited google.protobuf.MethodOptions.IdempotencyLevel :=
   ⟨google.protobuf.MethodOptions.IdempotencyLevel.IDEMPOTENCY_UNKNOWN⟩
 
-end
-
-mutual
-
-partial def google.protobuf.MethodOptions.IdempotencyLevel.toInt32 : google.protobuf.MethodOptions.IdempotencyLevel → _root_.Int32
+@[expose] def google.protobuf.MethodOptions.IdempotencyLevel.toInt32 : google.protobuf.MethodOptions.IdempotencyLevel → _root_.Int32
   | google.protobuf.MethodOptions.IdempotencyLevel.IDEMPOTENCY_UNKNOWN => 0
   | google.protobuf.MethodOptions.IdempotencyLevel.NO_SIDE_EFFECTS => 1
   | google.protobuf.MethodOptions.IdempotencyLevel.IDEMPOTENT => 2
   | google.protobuf.MethodOptions.IdempotencyLevel.«Unknown.Value» raw => raw
 
-partial def google.protobuf.MethodOptions.IdempotencyLevel.fromInt32 : _root_.Int32 → google.protobuf.MethodOptions.IdempotencyLevel
+@[expose] def google.protobuf.MethodOptions.IdempotencyLevel.fromInt32 : _root_.Int32 → google.protobuf.MethodOptions.IdempotencyLevel
   | 0 => google.protobuf.MethodOptions.IdempotencyLevel.IDEMPOTENCY_UNKNOWN
   | 1 => google.protobuf.MethodOptions.IdempotencyLevel.NO_SIDE_EFFECTS
   | 2 => google.protobuf.MethodOptions.IdempotencyLevel.IDEMPOTENT
   | raw => google.protobuf.MethodOptions.IdempotencyLevel.«Unknown.Value» raw
 
-partial def google.protobuf.MethodOptions.IdempotencyLevel.isKnown : google.protobuf.MethodOptions.IdempotencyLevel → _root_.Bool
+@[expose] def google.protobuf.MethodOptions.IdempotencyLevel.isKnown : google.protobuf.MethodOptions.IdempotencyLevel → _root_.Bool
   | google.protobuf.MethodOptions.IdempotencyLevel.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -715,8 +585,6 @@ partial def google.protobuf.MethodOptions.IdempotencyLevel.decoder_rep_packed : 
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.MethodOptions.IdempotencyLevel.fromInt32
 
-end
-
 inductive google.protobuf.FeatureSet.FieldPresence where
   | FIELD_PRESENCE_UNKNOWN
   | EXPLICIT
@@ -725,37 +593,27 @@ inductive google.protobuf.FeatureSet.FieldPresence where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.FeatureSet.FieldPresence.«Default.Value» : google.protobuf.FeatureSet.FieldPresence :=
+@[expose] def google.protobuf.FeatureSet.FieldPresence.«Default.Value» : google.protobuf.FeatureSet.FieldPresence :=
   google.protobuf.FeatureSet.FieldPresence.FIELD_PRESENCE_UNKNOWN
-
-end
-
-mutual
 
 instance google.protobuf.FeatureSet.FieldPresence.instInhabited? : _root_.Inhabited google.protobuf.FeatureSet.FieldPresence :=
   ⟨google.protobuf.FeatureSet.FieldPresence.FIELD_PRESENCE_UNKNOWN⟩
 
-end
-
-mutual
-
-partial def google.protobuf.FeatureSet.FieldPresence.toInt32 : google.protobuf.FeatureSet.FieldPresence → _root_.Int32
+@[expose] def google.protobuf.FeatureSet.FieldPresence.toInt32 : google.protobuf.FeatureSet.FieldPresence → _root_.Int32
   | google.protobuf.FeatureSet.FieldPresence.FIELD_PRESENCE_UNKNOWN => 0
   | google.protobuf.FeatureSet.FieldPresence.EXPLICIT => 1
   | google.protobuf.FeatureSet.FieldPresence.IMPLICIT => 2
   | google.protobuf.FeatureSet.FieldPresence.LEGACY_REQUIRED => 3
   | google.protobuf.FeatureSet.FieldPresence.«Unknown.Value» raw => raw
 
-partial def google.protobuf.FeatureSet.FieldPresence.fromInt32 : _root_.Int32 → google.protobuf.FeatureSet.FieldPresence
+@[expose] def google.protobuf.FeatureSet.FieldPresence.fromInt32 : _root_.Int32 → google.protobuf.FeatureSet.FieldPresence
   | 0 => google.protobuf.FeatureSet.FieldPresence.FIELD_PRESENCE_UNKNOWN
   | 1 => google.protobuf.FeatureSet.FieldPresence.EXPLICIT
   | 2 => google.protobuf.FeatureSet.FieldPresence.IMPLICIT
   | 3 => google.protobuf.FeatureSet.FieldPresence.LEGACY_REQUIRED
   | raw => google.protobuf.FeatureSet.FieldPresence.«Unknown.Value» raw
 
-partial def google.protobuf.FeatureSet.FieldPresence.isKnown : google.protobuf.FeatureSet.FieldPresence → _root_.Bool
+@[expose] def google.protobuf.FeatureSet.FieldPresence.isKnown : google.protobuf.FeatureSet.FieldPresence → _root_.Bool
   | google.protobuf.FeatureSet.FieldPresence.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -774,8 +632,6 @@ partial def google.protobuf.FeatureSet.FieldPresence.decoder_rep_packed : Protob
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.FeatureSet.FieldPresence.fromInt32
 
-end
-
 inductive google.protobuf.FeatureSet.EnumType where
   | ENUM_TYPE_UNKNOWN
   | OPEN
@@ -783,35 +639,25 @@ inductive google.protobuf.FeatureSet.EnumType where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.FeatureSet.EnumType.«Default.Value» : google.protobuf.FeatureSet.EnumType :=
+@[expose] def google.protobuf.FeatureSet.EnumType.«Default.Value» : google.protobuf.FeatureSet.EnumType :=
   google.protobuf.FeatureSet.EnumType.ENUM_TYPE_UNKNOWN
-
-end
-
-mutual
 
 instance google.protobuf.FeatureSet.EnumType.instInhabited? : _root_.Inhabited google.protobuf.FeatureSet.EnumType :=
   ⟨google.protobuf.FeatureSet.EnumType.ENUM_TYPE_UNKNOWN⟩
 
-end
-
-mutual
-
-partial def google.protobuf.FeatureSet.EnumType.toInt32 : google.protobuf.FeatureSet.EnumType → _root_.Int32
+@[expose] def google.protobuf.FeatureSet.EnumType.toInt32 : google.protobuf.FeatureSet.EnumType → _root_.Int32
   | google.protobuf.FeatureSet.EnumType.ENUM_TYPE_UNKNOWN => 0
   | google.protobuf.FeatureSet.EnumType.OPEN => 1
   | google.protobuf.FeatureSet.EnumType.CLOSED => 2
   | google.protobuf.FeatureSet.EnumType.«Unknown.Value» raw => raw
 
-partial def google.protobuf.FeatureSet.EnumType.fromInt32 : _root_.Int32 → google.protobuf.FeatureSet.EnumType
+@[expose] def google.protobuf.FeatureSet.EnumType.fromInt32 : _root_.Int32 → google.protobuf.FeatureSet.EnumType
   | 0 => google.protobuf.FeatureSet.EnumType.ENUM_TYPE_UNKNOWN
   | 1 => google.protobuf.FeatureSet.EnumType.OPEN
   | 2 => google.protobuf.FeatureSet.EnumType.CLOSED
   | raw => google.protobuf.FeatureSet.EnumType.«Unknown.Value» raw
 
-partial def google.protobuf.FeatureSet.EnumType.isKnown : google.protobuf.FeatureSet.EnumType → _root_.Bool
+@[expose] def google.protobuf.FeatureSet.EnumType.isKnown : google.protobuf.FeatureSet.EnumType → _root_.Bool
   | google.protobuf.FeatureSet.EnumType.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -830,8 +676,6 @@ partial def google.protobuf.FeatureSet.EnumType.decoder_rep_packed : Protobuf.En
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.FeatureSet.EnumType.fromInt32
 
-end
-
 inductive google.protobuf.FeatureSet.RepeatedFieldEncoding where
   | REPEATED_FIELD_ENCODING_UNKNOWN
   | PACKED
@@ -839,35 +683,25 @@ inductive google.protobuf.FeatureSet.RepeatedFieldEncoding where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.FeatureSet.RepeatedFieldEncoding.«Default.Value» : google.protobuf.FeatureSet.RepeatedFieldEncoding :=
+@[expose] def google.protobuf.FeatureSet.RepeatedFieldEncoding.«Default.Value» : google.protobuf.FeatureSet.RepeatedFieldEncoding :=
   google.protobuf.FeatureSet.RepeatedFieldEncoding.REPEATED_FIELD_ENCODING_UNKNOWN
-
-end
-
-mutual
 
 instance google.protobuf.FeatureSet.RepeatedFieldEncoding.instInhabited? : _root_.Inhabited google.protobuf.FeatureSet.RepeatedFieldEncoding :=
   ⟨google.protobuf.FeatureSet.RepeatedFieldEncoding.REPEATED_FIELD_ENCODING_UNKNOWN⟩
 
-end
-
-mutual
-
-partial def google.protobuf.FeatureSet.RepeatedFieldEncoding.toInt32 : google.protobuf.FeatureSet.RepeatedFieldEncoding → _root_.Int32
+@[expose] def google.protobuf.FeatureSet.RepeatedFieldEncoding.toInt32 : google.protobuf.FeatureSet.RepeatedFieldEncoding → _root_.Int32
   | google.protobuf.FeatureSet.RepeatedFieldEncoding.REPEATED_FIELD_ENCODING_UNKNOWN => 0
   | google.protobuf.FeatureSet.RepeatedFieldEncoding.PACKED => 1
   | google.protobuf.FeatureSet.RepeatedFieldEncoding.EXPANDED => 2
   | google.protobuf.FeatureSet.RepeatedFieldEncoding.«Unknown.Value» raw => raw
 
-partial def google.protobuf.FeatureSet.RepeatedFieldEncoding.fromInt32 : _root_.Int32 → google.protobuf.FeatureSet.RepeatedFieldEncoding
+@[expose] def google.protobuf.FeatureSet.RepeatedFieldEncoding.fromInt32 : _root_.Int32 → google.protobuf.FeatureSet.RepeatedFieldEncoding
   | 0 => google.protobuf.FeatureSet.RepeatedFieldEncoding.REPEATED_FIELD_ENCODING_UNKNOWN
   | 1 => google.protobuf.FeatureSet.RepeatedFieldEncoding.PACKED
   | 2 => google.protobuf.FeatureSet.RepeatedFieldEncoding.EXPANDED
   | raw => google.protobuf.FeatureSet.RepeatedFieldEncoding.«Unknown.Value» raw
 
-partial def google.protobuf.FeatureSet.RepeatedFieldEncoding.isKnown : google.protobuf.FeatureSet.RepeatedFieldEncoding → _root_.Bool
+@[expose] def google.protobuf.FeatureSet.RepeatedFieldEncoding.isKnown : google.protobuf.FeatureSet.RepeatedFieldEncoding → _root_.Bool
   | google.protobuf.FeatureSet.RepeatedFieldEncoding.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -886,8 +720,6 @@ partial def google.protobuf.FeatureSet.RepeatedFieldEncoding.decoder_rep_packed 
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.FeatureSet.RepeatedFieldEncoding.fromInt32
 
-end
-
 inductive google.protobuf.FeatureSet.Utf8Validation where
   | UTF8_VALIDATION_UNKNOWN
   | VERIFY
@@ -895,35 +727,25 @@ inductive google.protobuf.FeatureSet.Utf8Validation where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.FeatureSet.Utf8Validation.«Default.Value» : google.protobuf.FeatureSet.Utf8Validation :=
+@[expose] def google.protobuf.FeatureSet.Utf8Validation.«Default.Value» : google.protobuf.FeatureSet.Utf8Validation :=
   google.protobuf.FeatureSet.Utf8Validation.UTF8_VALIDATION_UNKNOWN
-
-end
-
-mutual
 
 instance google.protobuf.FeatureSet.Utf8Validation.instInhabited? : _root_.Inhabited google.protobuf.FeatureSet.Utf8Validation :=
   ⟨google.protobuf.FeatureSet.Utf8Validation.UTF8_VALIDATION_UNKNOWN⟩
 
-end
-
-mutual
-
-partial def google.protobuf.FeatureSet.Utf8Validation.toInt32 : google.protobuf.FeatureSet.Utf8Validation → _root_.Int32
+@[expose] def google.protobuf.FeatureSet.Utf8Validation.toInt32 : google.protobuf.FeatureSet.Utf8Validation → _root_.Int32
   | google.protobuf.FeatureSet.Utf8Validation.UTF8_VALIDATION_UNKNOWN => 0
   | google.protobuf.FeatureSet.Utf8Validation.VERIFY => 2
   | google.protobuf.FeatureSet.Utf8Validation.NONE => 3
   | google.protobuf.FeatureSet.Utf8Validation.«Unknown.Value» raw => raw
 
-partial def google.protobuf.FeatureSet.Utf8Validation.fromInt32 : _root_.Int32 → google.protobuf.FeatureSet.Utf8Validation
+@[expose] def google.protobuf.FeatureSet.Utf8Validation.fromInt32 : _root_.Int32 → google.protobuf.FeatureSet.Utf8Validation
   | 0 => google.protobuf.FeatureSet.Utf8Validation.UTF8_VALIDATION_UNKNOWN
   | 2 => google.protobuf.FeatureSet.Utf8Validation.VERIFY
   | 3 => google.protobuf.FeatureSet.Utf8Validation.NONE
   | raw => google.protobuf.FeatureSet.Utf8Validation.«Unknown.Value» raw
 
-partial def google.protobuf.FeatureSet.Utf8Validation.isKnown : google.protobuf.FeatureSet.Utf8Validation → _root_.Bool
+@[expose] def google.protobuf.FeatureSet.Utf8Validation.isKnown : google.protobuf.FeatureSet.Utf8Validation → _root_.Bool
   | google.protobuf.FeatureSet.Utf8Validation.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -942,8 +764,6 @@ partial def google.protobuf.FeatureSet.Utf8Validation.decoder_rep_packed : Proto
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.FeatureSet.Utf8Validation.fromInt32
 
-end
-
 inductive google.protobuf.FeatureSet.MessageEncoding where
   | MESSAGE_ENCODING_UNKNOWN
   | LENGTH_PREFIXED
@@ -951,35 +771,25 @@ inductive google.protobuf.FeatureSet.MessageEncoding where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.FeatureSet.MessageEncoding.«Default.Value» : google.protobuf.FeatureSet.MessageEncoding :=
+@[expose] def google.protobuf.FeatureSet.MessageEncoding.«Default.Value» : google.protobuf.FeatureSet.MessageEncoding :=
   google.protobuf.FeatureSet.MessageEncoding.MESSAGE_ENCODING_UNKNOWN
-
-end
-
-mutual
 
 instance google.protobuf.FeatureSet.MessageEncoding.instInhabited? : _root_.Inhabited google.protobuf.FeatureSet.MessageEncoding :=
   ⟨google.protobuf.FeatureSet.MessageEncoding.MESSAGE_ENCODING_UNKNOWN⟩
 
-end
-
-mutual
-
-partial def google.protobuf.FeatureSet.MessageEncoding.toInt32 : google.protobuf.FeatureSet.MessageEncoding → _root_.Int32
+@[expose] def google.protobuf.FeatureSet.MessageEncoding.toInt32 : google.protobuf.FeatureSet.MessageEncoding → _root_.Int32
   | google.protobuf.FeatureSet.MessageEncoding.MESSAGE_ENCODING_UNKNOWN => 0
   | google.protobuf.FeatureSet.MessageEncoding.LENGTH_PREFIXED => 1
   | google.protobuf.FeatureSet.MessageEncoding.DELIMITED => 2
   | google.protobuf.FeatureSet.MessageEncoding.«Unknown.Value» raw => raw
 
-partial def google.protobuf.FeatureSet.MessageEncoding.fromInt32 : _root_.Int32 → google.protobuf.FeatureSet.MessageEncoding
+@[expose] def google.protobuf.FeatureSet.MessageEncoding.fromInt32 : _root_.Int32 → google.protobuf.FeatureSet.MessageEncoding
   | 0 => google.protobuf.FeatureSet.MessageEncoding.MESSAGE_ENCODING_UNKNOWN
   | 1 => google.protobuf.FeatureSet.MessageEncoding.LENGTH_PREFIXED
   | 2 => google.protobuf.FeatureSet.MessageEncoding.DELIMITED
   | raw => google.protobuf.FeatureSet.MessageEncoding.«Unknown.Value» raw
 
-partial def google.protobuf.FeatureSet.MessageEncoding.isKnown : google.protobuf.FeatureSet.MessageEncoding → _root_.Bool
+@[expose] def google.protobuf.FeatureSet.MessageEncoding.isKnown : google.protobuf.FeatureSet.MessageEncoding → _root_.Bool
   | google.protobuf.FeatureSet.MessageEncoding.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -998,8 +808,6 @@ partial def google.protobuf.FeatureSet.MessageEncoding.decoder_rep_packed : Prot
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.FeatureSet.MessageEncoding.fromInt32
 
-end
-
 inductive google.protobuf.FeatureSet.JsonFormat where
   | JSON_FORMAT_UNKNOWN
   | ALLOW
@@ -1007,35 +815,25 @@ inductive google.protobuf.FeatureSet.JsonFormat where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.FeatureSet.JsonFormat.«Default.Value» : google.protobuf.FeatureSet.JsonFormat :=
+@[expose] def google.protobuf.FeatureSet.JsonFormat.«Default.Value» : google.protobuf.FeatureSet.JsonFormat :=
   google.protobuf.FeatureSet.JsonFormat.JSON_FORMAT_UNKNOWN
-
-end
-
-mutual
 
 instance google.protobuf.FeatureSet.JsonFormat.instInhabited? : _root_.Inhabited google.protobuf.FeatureSet.JsonFormat :=
   ⟨google.protobuf.FeatureSet.JsonFormat.JSON_FORMAT_UNKNOWN⟩
 
-end
-
-mutual
-
-partial def google.protobuf.FeatureSet.JsonFormat.toInt32 : google.protobuf.FeatureSet.JsonFormat → _root_.Int32
+@[expose] def google.protobuf.FeatureSet.JsonFormat.toInt32 : google.protobuf.FeatureSet.JsonFormat → _root_.Int32
   | google.protobuf.FeatureSet.JsonFormat.JSON_FORMAT_UNKNOWN => 0
   | google.protobuf.FeatureSet.JsonFormat.ALLOW => 1
   | google.protobuf.FeatureSet.JsonFormat.LEGACY_BEST_EFFORT => 2
   | google.protobuf.FeatureSet.JsonFormat.«Unknown.Value» raw => raw
 
-partial def google.protobuf.FeatureSet.JsonFormat.fromInt32 : _root_.Int32 → google.protobuf.FeatureSet.JsonFormat
+@[expose] def google.protobuf.FeatureSet.JsonFormat.fromInt32 : _root_.Int32 → google.protobuf.FeatureSet.JsonFormat
   | 0 => google.protobuf.FeatureSet.JsonFormat.JSON_FORMAT_UNKNOWN
   | 1 => google.protobuf.FeatureSet.JsonFormat.ALLOW
   | 2 => google.protobuf.FeatureSet.JsonFormat.LEGACY_BEST_EFFORT
   | raw => google.protobuf.FeatureSet.JsonFormat.«Unknown.Value» raw
 
-partial def google.protobuf.FeatureSet.JsonFormat.isKnown : google.protobuf.FeatureSet.JsonFormat → _root_.Bool
+@[expose] def google.protobuf.FeatureSet.JsonFormat.isKnown : google.protobuf.FeatureSet.JsonFormat → _root_.Bool
   | google.protobuf.FeatureSet.JsonFormat.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -1054,8 +852,6 @@ partial def google.protobuf.FeatureSet.JsonFormat.decoder_rep_packed : Protobuf.
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.FeatureSet.JsonFormat.fromInt32
 
-end
-
 inductive google.protobuf.FeatureSet.EnforceNamingStyle where
   | ENFORCE_NAMING_STYLE_UNKNOWN
   | STYLE2024
@@ -1063,35 +859,25 @@ inductive google.protobuf.FeatureSet.EnforceNamingStyle where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.FeatureSet.EnforceNamingStyle.«Default.Value» : google.protobuf.FeatureSet.EnforceNamingStyle :=
+@[expose] def google.protobuf.FeatureSet.EnforceNamingStyle.«Default.Value» : google.protobuf.FeatureSet.EnforceNamingStyle :=
   google.protobuf.FeatureSet.EnforceNamingStyle.ENFORCE_NAMING_STYLE_UNKNOWN
-
-end
-
-mutual
 
 instance google.protobuf.FeatureSet.EnforceNamingStyle.instInhabited? : _root_.Inhabited google.protobuf.FeatureSet.EnforceNamingStyle :=
   ⟨google.protobuf.FeatureSet.EnforceNamingStyle.ENFORCE_NAMING_STYLE_UNKNOWN⟩
 
-end
-
-mutual
-
-partial def google.protobuf.FeatureSet.EnforceNamingStyle.toInt32 : google.protobuf.FeatureSet.EnforceNamingStyle → _root_.Int32
+@[expose] def google.protobuf.FeatureSet.EnforceNamingStyle.toInt32 : google.protobuf.FeatureSet.EnforceNamingStyle → _root_.Int32
   | google.protobuf.FeatureSet.EnforceNamingStyle.ENFORCE_NAMING_STYLE_UNKNOWN => 0
   | google.protobuf.FeatureSet.EnforceNamingStyle.STYLE2024 => 1
   | google.protobuf.FeatureSet.EnforceNamingStyle.STYLE_LEGACY => 2
   | google.protobuf.FeatureSet.EnforceNamingStyle.«Unknown.Value» raw => raw
 
-partial def google.protobuf.FeatureSet.EnforceNamingStyle.fromInt32 : _root_.Int32 → google.protobuf.FeatureSet.EnforceNamingStyle
+@[expose] def google.protobuf.FeatureSet.EnforceNamingStyle.fromInt32 : _root_.Int32 → google.protobuf.FeatureSet.EnforceNamingStyle
   | 0 => google.protobuf.FeatureSet.EnforceNamingStyle.ENFORCE_NAMING_STYLE_UNKNOWN
   | 1 => google.protobuf.FeatureSet.EnforceNamingStyle.STYLE2024
   | 2 => google.protobuf.FeatureSet.EnforceNamingStyle.STYLE_LEGACY
   | raw => google.protobuf.FeatureSet.EnforceNamingStyle.«Unknown.Value» raw
 
-partial def google.protobuf.FeatureSet.EnforceNamingStyle.isKnown : google.protobuf.FeatureSet.EnforceNamingStyle → _root_.Bool
+@[expose] def google.protobuf.FeatureSet.EnforceNamingStyle.isKnown : google.protobuf.FeatureSet.EnforceNamingStyle → _root_.Bool
   | google.protobuf.FeatureSet.EnforceNamingStyle.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -1110,8 +896,6 @@ partial def google.protobuf.FeatureSet.EnforceNamingStyle.decoder_rep_packed : P
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.FeatureSet.EnforceNamingStyle.fromInt32
 
-end
-
 inductive google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility where
   | DEFAULT_SYMBOL_VISIBILITY_UNKNOWN
   | EXPORT_ALL
@@ -1121,23 +905,13 @@ inductive google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility w
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.«Default.Value» : google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility :=
+@[expose] def google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.«Default.Value» : google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility :=
   google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.DEFAULT_SYMBOL_VISIBILITY_UNKNOWN
-
-end
-
-mutual
 
 instance google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.instInhabited? : _root_.Inhabited google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility :=
   ⟨google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.DEFAULT_SYMBOL_VISIBILITY_UNKNOWN⟩
 
-end
-
-mutual
-
-partial def google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.toInt32 : google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility → _root_.Int32
+@[expose] def google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.toInt32 : google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility → _root_.Int32
   | google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.DEFAULT_SYMBOL_VISIBILITY_UNKNOWN => 0
   | google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.EXPORT_ALL => 1
   | google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.EXPORT_TOP_LEVEL => 2
@@ -1145,7 +919,7 @@ partial def google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility
   | google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.STRICT => 4
   | google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.«Unknown.Value» raw => raw
 
-partial def google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.fromInt32 : _root_.Int32 → google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility
+@[expose] def google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.fromInt32 : _root_.Int32 → google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility
   | 0 => google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.DEFAULT_SYMBOL_VISIBILITY_UNKNOWN
   | 1 => google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.EXPORT_ALL
   | 2 => google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.EXPORT_TOP_LEVEL
@@ -1153,7 +927,7 @@ partial def google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility
   | 4 => google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.STRICT
   | raw => google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.«Unknown.Value» raw
 
-partial def google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.isKnown : google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility → _root_.Bool
+@[expose] def google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.isKnown : google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility → _root_.Bool
   | google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -1172,8 +946,6 @@ partial def google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.FeatureSet.VisibilityFeature.DefaultSymbolVisibility.fromInt32
 
-end
-
 inductive google.protobuf.GeneratedCodeInfo.Annotation.Semantic where
   | NONE
   | SET
@@ -1181,35 +953,25 @@ inductive google.protobuf.GeneratedCodeInfo.Annotation.Semantic where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.GeneratedCodeInfo.Annotation.Semantic.«Default.Value» : google.protobuf.GeneratedCodeInfo.Annotation.Semantic :=
+@[expose] def google.protobuf.GeneratedCodeInfo.Annotation.Semantic.«Default.Value» : google.protobuf.GeneratedCodeInfo.Annotation.Semantic :=
   google.protobuf.GeneratedCodeInfo.Annotation.Semantic.NONE
-
-end
-
-mutual
 
 instance google.protobuf.GeneratedCodeInfo.Annotation.Semantic.instInhabited? : _root_.Inhabited google.protobuf.GeneratedCodeInfo.Annotation.Semantic :=
   ⟨google.protobuf.GeneratedCodeInfo.Annotation.Semantic.NONE⟩
 
-end
-
-mutual
-
-partial def google.protobuf.GeneratedCodeInfo.Annotation.Semantic.toInt32 : google.protobuf.GeneratedCodeInfo.Annotation.Semantic → _root_.Int32
+@[expose] def google.protobuf.GeneratedCodeInfo.Annotation.Semantic.toInt32 : google.protobuf.GeneratedCodeInfo.Annotation.Semantic → _root_.Int32
   | google.protobuf.GeneratedCodeInfo.Annotation.Semantic.NONE => 0
   | google.protobuf.GeneratedCodeInfo.Annotation.Semantic.SET => 1
   | google.protobuf.GeneratedCodeInfo.Annotation.Semantic.ALIAS => 2
   | google.protobuf.GeneratedCodeInfo.Annotation.Semantic.«Unknown.Value» raw => raw
 
-partial def google.protobuf.GeneratedCodeInfo.Annotation.Semantic.fromInt32 : _root_.Int32 → google.protobuf.GeneratedCodeInfo.Annotation.Semantic
+@[expose] def google.protobuf.GeneratedCodeInfo.Annotation.Semantic.fromInt32 : _root_.Int32 → google.protobuf.GeneratedCodeInfo.Annotation.Semantic
   | 0 => google.protobuf.GeneratedCodeInfo.Annotation.Semantic.NONE
   | 1 => google.protobuf.GeneratedCodeInfo.Annotation.Semantic.SET
   | 2 => google.protobuf.GeneratedCodeInfo.Annotation.Semantic.ALIAS
   | raw => google.protobuf.GeneratedCodeInfo.Annotation.Semantic.«Unknown.Value» raw
 
-partial def google.protobuf.GeneratedCodeInfo.Annotation.Semantic.isKnown : google.protobuf.GeneratedCodeInfo.Annotation.Semantic → _root_.Bool
+@[expose] def google.protobuf.GeneratedCodeInfo.Annotation.Semantic.isKnown : google.protobuf.GeneratedCodeInfo.Annotation.Semantic → _root_.Bool
   | google.protobuf.GeneratedCodeInfo.Annotation.Semantic.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -1227,8 +989,6 @@ partial def google.protobuf.GeneratedCodeInfo.Annotation.Semantic.decoder_rep : 
 partial def google.protobuf.GeneratedCodeInfo.Annotation.Semantic.decoder_rep_packed : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Array google.protobuf.GeneratedCodeInfo.Annotation.Semantic) := fun msg fieldNum => do
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.GeneratedCodeInfo.Annotation.Semantic.fromInt32
-
-end
 
 structure google.protobuf.FieldOptions.EditionDefault where
   edition : _root_.Option google.protobuf.Edition := _root_.Option.none

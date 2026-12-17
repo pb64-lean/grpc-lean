@@ -16,35 +16,25 @@ inductive google.protobuf.compiler.CodeGeneratorResponse.Feature where
   | «Unknown.Value» (raw : _root_.Int32)
   deriving _root_.BEq
 
-mutual
-
-partial def google.protobuf.compiler.CodeGeneratorResponse.Feature.«Default.Value» : google.protobuf.compiler.CodeGeneratorResponse.Feature :=
+@[expose] def google.protobuf.compiler.CodeGeneratorResponse.Feature.«Default.Value» : google.protobuf.compiler.CodeGeneratorResponse.Feature :=
   google.protobuf.compiler.CodeGeneratorResponse.Feature.FEATURE_NONE
-
-end
-
-mutual
 
 instance google.protobuf.compiler.CodeGeneratorResponse.Feature.instInhabited? : _root_.Inhabited google.protobuf.compiler.CodeGeneratorResponse.Feature :=
   ⟨google.protobuf.compiler.CodeGeneratorResponse.Feature.FEATURE_NONE⟩
 
-end
-
-mutual
-
-partial def google.protobuf.compiler.CodeGeneratorResponse.Feature.toInt32 : google.protobuf.compiler.CodeGeneratorResponse.Feature → _root_.Int32
+@[expose] def google.protobuf.compiler.CodeGeneratorResponse.Feature.toInt32 : google.protobuf.compiler.CodeGeneratorResponse.Feature → _root_.Int32
   | google.protobuf.compiler.CodeGeneratorResponse.Feature.FEATURE_NONE => 0
   | google.protobuf.compiler.CodeGeneratorResponse.Feature.FEATURE_PROTO3_OPTIONAL => 1
   | google.protobuf.compiler.CodeGeneratorResponse.Feature.FEATURE_SUPPORTS_EDITIONS => 2
   | google.protobuf.compiler.CodeGeneratorResponse.Feature.«Unknown.Value» raw => raw
 
-partial def google.protobuf.compiler.CodeGeneratorResponse.Feature.fromInt32 : _root_.Int32 → google.protobuf.compiler.CodeGeneratorResponse.Feature
+@[expose] def google.protobuf.compiler.CodeGeneratorResponse.Feature.fromInt32 : _root_.Int32 → google.protobuf.compiler.CodeGeneratorResponse.Feature
   | 0 => google.protobuf.compiler.CodeGeneratorResponse.Feature.FEATURE_NONE
   | 1 => google.protobuf.compiler.CodeGeneratorResponse.Feature.FEATURE_PROTO3_OPTIONAL
   | 2 => google.protobuf.compiler.CodeGeneratorResponse.Feature.FEATURE_SUPPORTS_EDITIONS
   | raw => google.protobuf.compiler.CodeGeneratorResponse.Feature.«Unknown.Value» raw
 
-partial def google.protobuf.compiler.CodeGeneratorResponse.Feature.isKnown : google.protobuf.compiler.CodeGeneratorResponse.Feature → _root_.Bool
+@[expose] def google.protobuf.compiler.CodeGeneratorResponse.Feature.isKnown : google.protobuf.compiler.CodeGeneratorResponse.Feature → _root_.Bool
   | google.protobuf.compiler.CodeGeneratorResponse.Feature.«Unknown.Value» _ => _root_.Bool.false
   | _ => _root_.Bool.true
 
@@ -62,8 +52,6 @@ partial def google.protobuf.compiler.CodeGeneratorResponse.Feature.decoder_rep :
 partial def google.protobuf.compiler.CodeGeneratorResponse.Feature.decoder_rep_packed : Protobuf.Encoding.Message → _root_.Nat → _root_.Except Protobuf.Encoding.ProtoError (_root_.Array google.protobuf.compiler.CodeGeneratorResponse.Feature) := fun msg fieldNum => do
   let values ← Protobuf.Encoding.Message.getPackedVarint_int32 msg fieldNum
   return values.map google.protobuf.compiler.CodeGeneratorResponse.Feature.fromInt32
-
-end
 
 structure google.protobuf.compiler.Version where
   major : _root_.Option _root_.Int32 := _root_.Option.none

@@ -8,11 +8,12 @@ module(
 # rules_lean - Lean 4 build rules
 # ============================================================================
 
-# Use local_path_override to reference the parent rules_lean
 bazel_dep(name = "rules_lean", version = "0.1.0")
-local_path_override(
+archive_override(
     module_name = "rules_lean",
-    path = "../../../../rules_lean",
+    integrity = "sha256-gqaNykmztEYMDSP01ykwB0FV3GUVpvuHs/xKlj4QsfY=",
+    strip_prefix = "rules_lean-adb58bc254ef17660fe151877ec87247eda17756",
+    urls = ["https://github.com/pb64-lean/rules_lean/archive/adb58bc254ef17660fe151877ec87247eda17756.tar.gz"],
 )
 
 lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")

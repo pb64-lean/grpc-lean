@@ -78,7 +78,7 @@ private def enumZero (e : Enum) : String :=
   | none => s!"{ref}.«Unknown.Value» 0"
 
 def enumInhabitedFunctions (e : Enum) : Array String :=
-  #[s!"partial def {declName e.parts}.«Default.Value» : {typeRef e.parts} :=\n  {enumZero e}"]
+  #[s!"@[expose] def {declName e.parts}.«Default.Value» : {typeRef e.parts} :=\n  {enumZero e}"]
 
 def enumInhabitedInstances (e : Enum) : Array String :=
   #[s!"instance {declName e.parts}.instInhabited? : _root_.Inhabited {typeRef e.parts} :=\n  ⟨{enumZero e}⟩"]
@@ -100,12 +100,12 @@ def enumFunctions (e : Enum) : Except String (Array String) := do
   let valueT := s!"{enc}.ProtoVal"
   let messageT := s!"{enc}.Message"
   pure #[
-    joinLines (#[s!"partial def {decl}.toInt32 : {ref} → _root_.Int32"] ++ toAlts ++
+    joinLines (#[s!"@[expose] def {decl}.toInt32 : {ref} → _root_.Int32"] ++ toAlts ++
       #[s!"  | {ref}.«Unknown.Value» raw => raw"]),
-    joinLines (#[s!"partial def {decl}.fromInt32 : _root_.Int32 → {ref}"] ++ fromAlts ++
+    joinLines (#[s!"@[expose] def {decl}.fromInt32 : _root_.Int32 → {ref}"] ++ fromAlts ++
       #[s!"  | raw => {ref}.«Unknown.Value» raw"]),
     joinLines #[
-      s!"partial def {decl}.isKnown : {ref} → {boolT}",
+      s!"@[expose] def {decl}.isKnown : {ref} → {boolT}",
       s!"  | {ref}.«Unknown.Value» _ => {boolT}.false",
       s!"  | _ => {boolT}.true"],
     joinLines #[
@@ -587,9 +587,10 @@ def group (g : Group) : String :=
   "\n\n".intercalate (blocks.filter (!·.isEmpty)).toList
 
 def enum (e : Enum) : Except String String := do
-  let functions ← enumFunctions e
-  let blocks := #[enumDecl e, mutualBlock (enumInhabitedFunctions e),
-    mutualBlock (enumInhabitedInstances e), mutualBlock functions] ++ enumAttributes e
-  pure ("\n\n".intercalate (blocks.filter (!·.isEmpty)).toList)
+  -- Enum declarations are already in dependency order. Keep the exposed
+  -- definitions separate from the partial codecs.
+  let blocks := #[enumDecl e] ++ enumInhabitedFunctions e ++ enumInhabitedInstances e ++
+    (← enumFunctions e) ++ enumAttributes e
+  pure ("\n\n".intercalate blocks.toList)
 
 end Protobuf.Codegen.Emit
