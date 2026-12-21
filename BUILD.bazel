@@ -206,6 +206,7 @@ lean_library(
     srcs = [
         "Grpc.lean",
         "Grpc/CallCredentials.lean",
+        "Grpc/CallLifecycle.lean",
         "Grpc/Cancellation.lean",
         "Grpc/ChannelInitialization.lean",
         "Grpc/ChannelLease.lean",
@@ -219,6 +220,7 @@ lean_library(
         "Grpc/Http2/Connection.lean",
         "Grpc/Http2/Grpc.lean",
         "Grpc/Http2/Server.lean",
+        "Grpc/Internal/StreamPipe.lean",
         "Grpc/ManagedChannel.lean",
         "Grpc/ManagedChannel/Config.lean",
         "Grpc/Metadata.lean",
@@ -312,6 +314,13 @@ lean_assurance_test(
         "Grpc.Http2.Connection.Authorization.committed_authorized",
         "Grpc.Http2.Connection.Authorization.dispatch_enter_requires_authorization",
         "Grpc.Http2.Connection.Authorization.Invocation.authorized",
+        # Per-call cancellation, terminal reservation, and exact-task retirement.
+        "Grpc.CallLifecycle.stale_ticket_noop",
+        "Grpc.CallLifecycle.first_reason_sticky",
+        "Grpc.CallLifecycle.terminal_publication_at_most_once",
+        "Grpc.CallLifecycle.reset_suppresses_publication",
+        "Grpc.CallLifecycle.deadline_precludes_success",
+        "Grpc.CallLifecycle.retire_requires_join",
         "Grpc.Client.Call.cancelRecord?_committed",
         "Grpc.Client.Call.cancelActiveRecord?_committed",
         "Grpc.UnaryCall.Ownership.success_trace",
@@ -395,6 +404,12 @@ lean_assurance_test(
         "Grpc.ChannelInitialization.finish_close_is_empty",
     ],
     principal_theorem_types = {
+        "Grpc.CallLifecycle.stale_ticket_noop": "∀ (state : Grpc.CallLifecycle.State) (input : Grpc.CallLifecycle.Input) (stale : input.ticket ≠ state.ticket), Grpc.CallLifecycle.step state input = ⟨state, Grpc.CallLifecycle.Action.ignore⟩",
+        "Grpc.CallLifecycle.first_reason_sticky": "∀ (state : Grpc.CallLifecycle.State) (reason : Grpc.CancellationReason) (present : state.phase.reason? = some reason) (inputs : List Grpc.CallLifecycle.Input), (Grpc.CallLifecycle.finalState state inputs).phase.reason? = some reason",
+        "Grpc.CallLifecycle.terminal_publication_at_most_once": "∀ (state : Grpc.CallLifecycle.State) (inputs : List Grpc.CallLifecycle.Input), (Grpc.CallLifecycle.publications state inputs).length ≤ 1",
+        "Grpc.CallLifecycle.reset_suppresses_publication": "∀ (state : Grpc.CallLifecycle.State) (now : Grpc.MonoInstantNs) (inputs : List Grpc.CallLifecycle.Input), Grpc.CallLifecycle.publications state (⟨state.ticket, now, Grpc.CallLifecycle.Command.cancel Grpc.CancellationReason.peerReset, Grpc.CallLifecycle.Cleanup.external⟩ :: inputs) = []",
+        "Grpc.CallLifecycle.deadline_precludes_success": "∀ (state : Grpc.CallLifecycle.State) (input : Grpc.CallLifecycle.Input) (due : state.expiredAt input.now = true ∨ state.phase.reason? = some Grpc.CancellationReason.deadline), (Grpc.CallLifecycle.step state input).action ≠ Grpc.CallLifecycle.Action.publish (Grpc.CallLifecycle.Terminal.result Grpc.CallLifecycle.Outcome.success)",
+        "Grpc.CallLifecycle.retire_requires_join": "∀ (state : Grpc.CallLifecycle.State) (inputs : List Grpc.CallLifecycle.Input) (owned : state.phase.retiring = true) (released : (Grpc.CallLifecycle.finalState state inputs).phase.isRetired = true), ∃ before input after, inputs = before ++ input :: after ∧ input.ticket = state.ticket ∧ input.command = Grpc.CallLifecycle.Command.joined ∧ (Grpc.CallLifecycle.finalState state before).phase.sealed = true ∧ (Grpc.CallLifecycle.step (Grpc.CallLifecycle.finalState state before) input).action = Grpc.CallLifecycle.Action.release",
         "Grpc.Registry.Authorization.acceptance_trace": "∀ {registry : Grpc.Registry} {entry : Grpc.MethodEntry} {metadata : Http2.Headers} {trace : List (Grpc.Execution.Event (Grpc.Registry.Authorization.Command entry) Grpc.Registry.Authorization.Outcome)} {handler : Grpc.Handler entry.shape}, Grpc.Execution.Executes (Grpc.Registry.Authorization.program registry entry metadata) trace (Except.ok (Grpc.AuthorizationResult.accept handler)) → ∃ resolved selected, handler = registry.interceptHandler entry selected ∧ trace = [⟨Grpc.Registry.Authorization.Command.resolve metadata, Except.ok resolved⟩, ⟨Grpc.Registry.Authorization.Command.authorize metadata resolved, Except.ok (Grpc.AuthorizationResult.accept selected)⟩]",
         "Grpc.Http2.Connection.Authorization.committed_authorized": "∀ (committed : Grpc.Http2.Connection.Authorization.Committed), committed.observation.Allows committed.context ∧ ∃ trace resolved selected, Grpc.Execution.Executes (Grpc.Registry.Authorization.program committed.context.registry committed.context.entry committed.context.metadata) trace (Except.ok (Grpc.AuthorizationResult.accept committed.acceptance.handler)) ∧ committed.acceptance.handler = committed.context.registry.interceptHandler committed.context.entry selected ∧ trace = [⟨Grpc.Registry.Authorization.Command.resolve committed.context.metadata, Except.ok resolved⟩, ⟨Grpc.Registry.Authorization.Command.authorize committed.context.metadata resolved, Except.ok (Grpc.AuthorizationResult.accept selected)⟩]",
         "Grpc.Http2.Connection.Authorization.dispatch_enter_requires_authorization": "∀ {committed : Grpc.Http2.Connection.Authorization.Committed} {admission : Grpc.Http2.Connection.Authorization.Admission committed} {before : List (Grpc.Execution.Event (Grpc.Http2.Connection.Authorization.DispatchCommand committed) (Grpc.Http2.Connection.Authorization.DispatchCommand.Return committed))}, Grpc.Execution.Invokes (Grpc.Http2.Connection.Authorization.dispatchProgram committed) before (Grpc.Http2.Connection.Authorization.DispatchCommand.enter admission) → before = [⟨Grpc.Http2.Connection.Authorization.DispatchCommand.awaitPublication, some admission.publication⟩, ⟨Grpc.Http2.Connection.Authorization.DispatchCommand.readCancelled, false⟩] ∧ admission.handler = committed.acceptance.handler ∧ admission.publication.closing = false ∧ admission.publication.ownsPublication = true ∧ committed.observation.Allows committed.context ∧ ∃ trace, Grpc.Execution.Executes (Grpc.Registry.Authorization.program committed.context.registry committed.context.entry committed.context.metadata) trace (Except.ok (Grpc.AuthorizationResult.accept committed.acceptance.handler))",
@@ -673,6 +688,13 @@ lean_test(
 )
 
 lean_test(
+    name = "call_lifecycle_test",
+    srcs = ["Test/CallLifecycleTest.lean"],
+    deps = [":grpc_lean"],
+    size = "small",
+)
+
+lean_test(
     name = "cancellation_signal_test",
     srcs = ["Test/CancellationSignalTest.lean"],
     deps = [":grpc_lean"],
@@ -683,6 +705,13 @@ lean_test(
     name = "cancellation_parking_test",
     srcs = ["Test/CancellationParkingTest.lean"],
     deps = [":grpc_lean"],
+)
+
+lean_test(
+    name = "message_stream_test",
+    srcs = ["Test/MessageStreamTest.lean"],
+    deps = [":grpc_lean"],
+    size = "small",
 )
 
 lean_test(
