@@ -197,6 +197,11 @@ lean_test(
 )
 
 lean_library(
+    name = "grpc_async",
+    srcs = ["Grpc/Internal/Async.lean"],
+)
+
+lean_library(
     name = "grpc_lean",
     srcs = [
         "Grpc.lean",
@@ -206,6 +211,7 @@ lean_library(
         "Grpc/ChannelLease.lean",
         "Grpc/ChannelOwner.lean",
         "Grpc/Client.lean",
+        "Grpc/Clock.lean",
         "Grpc/Endpoint.lean",
         "Grpc/Execution.lean",
         "Grpc/Framing.lean",
@@ -226,6 +232,7 @@ lean_library(
     ],
     deps = [
         "//Zlib:zlib",
+        ":grpc_async",
         ":grpc_reflection_descriptor",
         ":grpc_tls",
         "@http2_lean//:cancellation_token",
@@ -254,6 +261,7 @@ lean_library(
         "Grpc/Tls/ServerConfig.lean",
     ],
     deps = [
+        ":grpc_async",
         "@http2_lean//:tls_session",
         "@tls13_lean//Tls:tls",
     ],
@@ -544,7 +552,10 @@ lean_assurance_test(
         "Classical.choice",
         "Quot.sound",
     ],
-    module_prefixes = ["Grpc.Tls"],
+    module_prefixes = [
+        "Grpc.Internal.Async",
+        "Grpc.Tls",
+    ],
     unaudited_module_prefixes = [
         "HaclStar",
         "Http2",
@@ -568,7 +579,10 @@ lean_assurance_test(
         "@tls13-lean+//HaclStar:hacl_shim",
         "@tls13-lean+//HaclStar:lean_runtime_headers",
     ],
-    deps = [":grpc_tls"],
+    deps = [
+        ":grpc_async",
+        ":grpc_tls",
+    ],
 )
 
 lean_test(
@@ -656,6 +670,13 @@ lean_test(
     # starve each other's worker pool (see the same-process handshake note).
     tags = ["no-sandbox", "exclusive"],
     deps = [":grpc_lean"],
+)
+
+lean_test(
+    name = "cancellation_signal_test",
+    srcs = ["Test/CancellationSignalTest.lean"],
+    deps = [":grpc_lean"],
+    size = "small",
 )
 
 lean_test(

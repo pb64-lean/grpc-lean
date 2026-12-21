@@ -6,6 +6,7 @@ public import Grpc.ChannelInitialization
 public import Grpc.ChannelLease
 public import Grpc.ChannelOwner
 public import Grpc.Client
+public import Grpc.Clock
 public import Grpc.Endpoint
 public import Grpc.Framing
 public import Grpc.Http2
