@@ -1,4 +1,5 @@
 import Grpc
+import Grpc.Internal.Async
 
 namespace UnaryCallTest
 
@@ -1027,26 +1028,52 @@ private def testCancellationLinearizationLockOrdersTransitions : IO Unit := do
   expect (!(← actionRan.get))
     "post-cancellation transition executed its action"
 
+private def tokenWaiterCount (token : Std.CancellationToken) : BaseIO Nat :=
+  token.state.atomically do return (← get).consumers.toArray.size
+
 private def testTokenCancelCommitsOnceAndWakesSelectors : IO Unit := do
-  -- The winning selector's synchronous unregister hook re-enters the token
-  -- mutex; callback-safe cancellation must resolve consumers only after that
-  -- mutex has been released, and must commit the sticky transition once.
-  let token ← Std.CancellationToken.new
   let bystander ← Std.CancellationToken.new
-  let race : Task (Except IO.Error Unit) ← IO.asTask <|
-    (Selectable.one #[
-      Selectable.case token.selector fun _ => pure (),
-      Selectable.case bystander.selector fun _ => pure ()
-    ]).block
-  expect (← _root_.Http2.CancellationToken.cancel token)
-    "first callback-safe cancellation did not perform the transition"
-  match ← IO.wait race with
-  | .ok () => pure ()
-  | .error error => fail s!"callback-safe cancellation race failed: {error}"
-  expect (← token.isCancelled)
-    "callback-safe cancellation did not publish the sticky transition"
-  expect (!(← _root_.Http2.CancellationToken.cancel token))
-    "repeated callback-safe cancellation claimed the one transition again"
+  let normal ← bystander.wait
+  let losing := Grpc.Internal.safeTokenSelector bystander
+  for _ in [:128] do
+    let token ← Std.CancellationToken.new
+    let race ← Async.toIO <| Selectable.one #[
+      .case (Grpc.Internal.safeTokenSelector token) fun _ => pure true,
+      .case losing fun _ => pure false
+    ]
+    expect ((← tokenWaiterCount token) == 1 && (← tokenWaiterCount bystander) == 2)
+      "token race started without both registrations"
+    expect (← _root_.Http2.CancellationToken.cancel token)
+      "first callback-safe cancellation did not perform the transition"
+    expect (← race.block) "wrong token won"
+    expect ((← tokenWaiterCount token) == 0 && (← tokenWaiterCount bystander) == 1)
+      "race leaked a registration or removed the normal waiter"
+    expect (← token.isCancelled) "cancellation did not publish the sticky transition"
+    expect (!(← _root_.Http2.CancellationToken.cancel token))
+      "repeated cancellation claimed the one transition again"
+  discard <| _root_.Http2.CancellationToken.cancel bystander
+  normal.block
+
+private def testTokenCancelDuringRegistration : IO Unit := do
+  let token ← Std.CancellationToken.new
+  let selector := Grpc.Internal.safeTokenSelector token
+  let observed ← IO.Promise.new
+  -- Force the late registration path. Attach a synchronous consumer before
+  -- registering so delivery itself re-enters the token lock.
+  let late := { selector with
+    tryFn := do
+      let value ← selector.tryFn
+      discard <| _root_.Http2.CancellationToken.cancel token .shutdown
+      return value
+    registerFn := fun waiter => do
+      BaseIO.chainTask (sync := true) waiter.promise.result? fun _ => do
+        observed.resolve (← token.getCancellationReason)
+      selector.registerFn waiter
+  }
+  (Selectable.one #[.case late pure]).block
+  expect ((← IO.wait observed.result?) == some (some .shutdown))
+    "registration did not deliver the committed reason outside the mutex"
+  expect ((← tokenWaiterCount token) == 0) "late registration retained a waiter"
 
 def run : IO Unit := do
   testCompletedBeforeTimeout
@@ -1071,6 +1098,7 @@ def run : IO Unit := do
   testReusableCancellationSelectorPrunesWaiters
   testCancellationLinearizationLockOrdersTransitions
   testTokenCancelCommitsOnceAndWakesSelectors
+  testTokenCancelDuringRegistration
   IO.println "transport call lifecycle tests passed"
 
 end UnaryCallTest

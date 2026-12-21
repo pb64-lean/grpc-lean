@@ -1,6 +1,7 @@
 module
 
 public import Http2.Tls.Session
+import Grpc.Internal.Async
 
 public section
 
@@ -72,11 +73,11 @@ def establish (client : TCP.Socket.Client) (makeConfig : IO Server.Config)
   let timer ← Selector.sleep (Std.Time.Millisecond.Offset.ofNat remaining)
   let watcher ← Async.toIO do
     let events := parents.map fun parent =>
-      Selectable.case parent.selector fun _ =>
+      Selectable.case (Grpc.Internal.safeTokenSelector parent) fun _ =>
         discard <| Http2.CancellationToken.cancel stop .shutdown
     Selectable.one <| events ++ #[
       .case timer fun _ => discard <| Http2.CancellationToken.cancel stop .deadline,
-      .case stop.selector fun _ => pure ()
+      .case (Grpc.Internal.safeTokenSelector stop) fun _ => pure ()
     ]
   let (session, leftover) ← try
       Http2.Tls.ServerSession.establishWithLeftover client config readSize (some stop) writerLimits

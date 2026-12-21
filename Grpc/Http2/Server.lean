@@ -9,6 +9,7 @@ public import Http2.CancellationToken
 public import Grpc.Http2.Connection
 public import Http2.Tls.Session
 public import Http2.WriterBudget
+import Grpc.Internal.Async
 import Grpc.Tls.ServerConfig
 
 public section
@@ -593,7 +594,7 @@ private def nextConnectionEvent (config : Config) (client : TCP.Socket.Client)
   let events := #[
     Std.Async.Selectable.case (client.recvSelector config.readSize) fun chunk? =>
       pure (ConnectionEvent.received chunk?),
-    Std.Async.Selectable.case stopToken.selector fun _ =>
+    Std.Async.Selectable.case (Grpc.Internal.safeTokenSelector stopToken) fun _ =>
       pure ConnectionEvent.stop
   ]
   match deadline? with
@@ -663,7 +664,7 @@ private def keepaliveWait (stopToken : Std.CancellationToken) (ms : Nat) :
   Std.Async.Selectable.one #[
     Std.Async.Selectable.case sleeper fun _ =>
       pure KeepaliveEvent.tick,
-    Std.Async.Selectable.case stopToken.selector fun _ =>
+    Std.Async.Selectable.case (Grpc.Internal.safeTokenSelector stopToken) fun _ =>
       pure KeepaliveEvent.stop
   ]
 
@@ -939,7 +940,7 @@ private def nextAcceptLoopEvent (server : Server) (token : Std.CancellationToken
   Std.Async.Selectable.one #[
     Std.Async.Selectable.case server.socket.acceptSelector fun client =>
       pure (AcceptLoopEvent.accepted client),
-    Std.Async.Selectable.case token.selector fun _ =>
+    Std.Async.Selectable.case (Grpc.Internal.safeTokenSelector token) fun _ =>
       pure AcceptLoopEvent.shutdown
   ]
 
@@ -1059,7 +1060,7 @@ private def nextTlsConnectionEvent (config : Config) (session : _root_.Http2.Tls
   let events := #[
     Std.Async.Selectable.case (session.socket.recvSelector config.readSize) fun chunk? =>
       pure (TlsConnectionEvent.received chunk?),
-    Std.Async.Selectable.case stopToken.selector fun _ =>
+    Std.Async.Selectable.case (Grpc.Internal.safeTokenSelector stopToken) fun _ =>
       pure TlsConnectionEvent.stop,
     Std.Async.Selectable.case session.writerFailureSelector fun _ =>
       pure TlsConnectionEvent.writerFailed
@@ -1087,7 +1088,7 @@ private def watchTlsWriterFailure (session : _root_.Http2.Tls.ServerSession)
   -- Only the finalizer can take over transport retirement from this watcher.
   Std.Async.Selectable.one #[
     Std.Async.Selectable.case session.writerFailureSelector fun _ => pure (),
-    Std.Async.Selectable.case finalizing.selector fun _ => pure ()
+    Std.Async.Selectable.case (Grpc.Internal.safeTokenSelector finalizing) fun _ => pure ()
   ]
   -- A read-side abort also wakes the selector without a writer error.
   let some err ← session.writerFailure? | return false

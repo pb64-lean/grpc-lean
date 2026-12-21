@@ -12,6 +12,7 @@ public import Http2.Connection
 public import Http2.Tls.Session
 import all Http2.WriterBudget
 public import Grpc.Cancellation
+import Grpc.Internal.Async
 public import Grpc.Protocol
 
 public section
@@ -711,9 +712,9 @@ private def nextReaderEvent (connection : Connection) : Async ReaderEvent := do
   let transportCases := #[
       Selectable.case (connection.socket.recvSelector connection.config.readSize) fun chunk? =>
         pure (ReaderEvent.received chunk?),
-      Selectable.case connection.stopToken.selector fun _ =>
+      Selectable.case (Grpc.Internal.safeTokenSelector connection.stopToken) fun _ =>
         pure ReaderEvent.stop,
-      Selectable.case connection.writerFailureToken.selector fun _ => do
+      Selectable.case (Grpc.Internal.safeTokenSelector connection.writerFailureToken) fun _ => do
         let error? ← connection.writerFailure.get
         let error := error?.getD (IO.userError "connection writer failed")
         pure (ReaderEvent.failed (Status.ofIOError error))

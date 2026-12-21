@@ -4,6 +4,7 @@ public import Std.Async.TCP
 public import Std.Async.Timer
 public import Std.Sync.CancellationToken
 public import Http2.Tls.Session
+import Grpc.Internal.Async
 import Grpc.Tls.ServerConfig
 
 public section
@@ -401,7 +402,7 @@ private partial def acceptLoop (socket : TCP.Socket.Server) (handler : Handler)
     (nextConnectionId : IO.Ref Nat) : Async Unit := do
   let event ← Selectable.one #[
     Selectable.case socket.acceptSelector fun client => pure (AcceptEvent.accepted client),
-    Selectable.case token.selector fun _ => pure AcceptEvent.shutdown
+    Selectable.case (Grpc.Internal.safeTokenSelector token) fun _ => pure AcceptEvent.shutdown
   ]
   match event with
   | AcceptEvent.shutdown => pure ()

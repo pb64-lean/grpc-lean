@@ -336,6 +336,11 @@ def testSilentHandshakeTimeout (config : Rest.Config) : IO Unit := do
     let failures ← Rest.connectionFailures server
     unless failures.any (fun f => f.stage == .handshake && f.message.contains "TLS handshake timed out") do
       throw (IO.userError s!"missing REST handshake timeout: {repr failures}")
+    -- The accept loop alone still waits on this long-lived listener.
+    waitUntil "expired REST handshake retained a shutdown waiter" observeTimeoutMs do
+      server.shutdownToken.state.atomically do
+        let state ← get
+        return state.reason.isNone && state.consumers.toArray.size == 1
   finally
     awaitServerWait server "REST server did not join the expired handshake"
 

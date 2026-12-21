@@ -1189,6 +1189,10 @@ def testTlsShutdownCancelsStalledHandshakeSend : IO Unit := do
       | throw (IO.userError "shutdown hung on an unread TLS handshake flight")
     expect (reason.contains "TLS server handshake cancelled")
       s!"shutdown did not cancel the stalled handshake: {reason}"
+    expect (← stop.state.atomically do
+      let state ← get
+      pure (state.reason.isNone && state.consumers.isEmpty))
+      "cancelled handshake retained its registration on the other parent"
   finally
     discard <| _root_.Http2.CancellationToken.cancel shutdown .shutdown
     try (client.shutdown).block catch _ => pure ()
