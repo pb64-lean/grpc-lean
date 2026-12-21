@@ -33,10 +33,22 @@ def receiveServerPreface (client : Std.Async.TCP.Socket.Client) : IO Unit := do
   | none =>
       throw (IO.userError "managed server closed before its HTTP/2 preface")
 
+private def testOwnerConfig : IO Unit := do
+  expect ((Grpc.Http2.Connection.initialState none).maxCallOwners == 200)
+    "unlimited HTTP/2 streams must still have a finite owner bound"
+  let initial := Grpc.Http2.Connection.initialState (some 3)
+  expect (initial.maxCallOwners == 6) "owner bound did not scale with the stream setting"
+  let rejected ← try
+      discard <| Server.bind { address := Server.loopback 0, maxCallOwners := some 0 }
+      pure false
+    catch err => pure ((toString err).contains "maxCallOwners")
+  expect rejected "zero call owner bound was not rejected"
+
 def main : IO Unit := do
+  testOwnerConfig
   let connectionCount := 64
   let server ← Grpc.Server.serve Registry.empty
-    { address := Grpc.Server.loopback 0 }
+    { address := Grpc.Server.loopback 0, maxConcurrentStreams := some 3 }
   let mut clients := #[]
   for _ in [0:connectionCount] do
     let client ← Std.Async.TCP.Socket.Client.mk
@@ -47,6 +59,11 @@ def main : IO Unit := do
     pure ((← ownedConnectionCount server) == connectionCount)
   waitUntil "accepted connections were not registered before their tasks started" 2000 do
     pure ((← activeConnectionCount server) == connectionCount)
+
+  if let some active := server.activeConnections then
+    for connection in ← active.atomically get do
+      expect ((← connection.stateMutex.atomically get).maxCallOwners == 6)
+        "managed connection missed its configured default owner bound"
 
   let receiveTask ← IO.asTask do
     for client in clients do

@@ -34,6 +34,11 @@ private def testCommitted : IO Unit := do
     expect (done == unchanged) "committed success was revoked"
   let retired ← drive done .returned .release 11
   expect retired.phase.isRetired "successful task failed to retire"
+  let failed ← drive boundary (.finish .failure) (.publish (.result .failure)) 9
+  let late := [event (.cancel .deadline) 10, event .emitDeadline 10,
+    event (.data true) 11, event (.finish .success) 12]
+  expect ((publications failed late).isEmpty && finalState failed late == failed)
+    "expiry or late credit published after committed failure trailers"
   let untimed := initial ticket
   let inputs := [event .activate, event (.cancel .deadline) 100,
     event (.finish .failure) 101, event (.finish .success) 102]

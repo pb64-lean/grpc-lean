@@ -203,6 +203,33 @@ def readyState : Grpc.Http2.Connection.State :=
     }
   }
 
+/-- The reader returns from END_HEADERS with the committed capability,
+without scheduling a policy task or allocating an undecoded DATA prefix. -/
+private def expectInline (state : Grpc.Http2.Connection.State) : IO Unit := do
+  expect (state.callOwnerCount == 1 && state.startingCalls == 0 &&
+      state.activeDispatches.size == 1 && state.callTasksStarted == 1 &&
+      state.retiringTasksStarted == 0) "inline authorization must use only the call task"
+  let some pending := state.streams[0]? | fail "missing pending unary body"
+  expect (state.streams.size == 1 && pending.authorization.isSome && pending.body.isEmpty &&
+      pending.decodeState.buffered.isEmpty && state.activeRequestStreams.isEmpty)
+    "inline policy returned with an uncommitted or staged request"
+
+def testInlineMethods : IO Unit := do
+  let plain ← IO.ofExcept <| Registry.empty.registerUnary method fun _ =>
+    throw (Status.internal "registered handler ran before DATA")
+  let auth : RequestAuthenticator Unit := .pure fun _ => .ok ()
+  let protectedRegistry ← IO.ofExcept <| Registry.empty.registerAuthenticated method .unary
+    auth fun _ _ => throw (Status.internal "authenticated handler ran before DATA")
+  for registry in [plain, protectedRegistry] do
+    let state ← Std.Mutex.new readyState
+    try
+      let wire ← expectOk (_root_.Http2.Frame.encode (← headersFrame none)) "encode headers"
+      discard <| expectOk (← (Grpc.Http2.Connection.processBytesSharedWithOwned
+        registry state wire (fun _ => pure ())).block) "commit inline headers"
+      expectInline (← state.atomically get)
+    finally
+      discard <| (Grpc.Http2.Connection.cancelActiveSharedOwned state).block
+
 def testOwnedConnectionAuthenticatesAtHeaders (purePolicy : Bool := false) : IO Unit := do
   let rejectedAuthorizerCalls ← IO.mkRef 0
   let rejectedHandlerCalls ← IO.mkRef 0
@@ -227,8 +254,9 @@ def testOwnedConnectionAuthenticatesAtHeaders (purePolicy : Bool := false) : IO 
     expect ((← rejectedAuthorizerCalls.get) == expectedAuthorizerCalls)
       "request-header authorizer did not run exactly once at END_HEADERS"
     if purePolicy then
-      expect ((← rejectedState.atomically get).callTasksStarted == 0)
-        "pure rejection should not spawn a call task"
+      let rejected ← rejectedState.atomically get
+      expect (rejected.callTasksStarted == 0 && rejected.callOwnerCount == 0 &&
+          rejected.streams.isEmpty) "pure rejection allocated a task or retained a reservation"
     expect ((← rejectedHandlerCalls.get) == 0)
       "unauthenticated headers entered the RPC handler"
     let status ← rejectedStatus (← rejectedFrames.get)
@@ -272,8 +300,11 @@ def testOwnedConnectionAuthenticatesAtHeaders (purePolicy : Bool := false) : IO 
       Grpc.Http2.Connection.processBytesSharedWithOwned
         acceptedRegistry acceptedState headerWire emitAccepted)
       "authorize request headers"
-    waitUntil "accepted method was not committed" 3000 do
-      return (← acceptedState.atomically get).streams.any (·.authorization.isSome)
+    if purePolicy then
+      expectInline (← acceptedState.atomically get)
+    else
+      waitUntil "accepted method was not committed" 3000 do
+        return (← acceptedState.atomically get).streams.any (·.authorization.isSome)
     expect ((← acceptedAuthorizerCalls.get) == expectedAuthorizerCalls)
       "accepted request was not authorized exactly once"
     expect ((← acceptedHandlerCalls.get) == 0)
@@ -345,6 +376,7 @@ def testLateAuthorizationCannotDispatch : IO Unit := do
 end Test.EarlyAuthentication
 
 def main : IO Unit := do
+  Test.EarlyAuthentication.testInlineMethods
   Test.EarlyAuthentication.testAuthorizerInstallersAreLastWins
   Test.EarlyAuthentication.testOwnedConnectionAuthenticatesAtHeaders
   Test.EarlyAuthentication.testOwnedConnectionAuthenticatesAtHeaders true

@@ -320,7 +320,186 @@ private def testPendingBodySignal : IO Unit := do
     finally
       cancelHarness harness
 
+/-- Both the handler and a suspended response receive can withdraw on reset.
+No release from the test is needed to make either task finish. -/
+private def testCooperativeReset (streaming : Bool) : IO Unit := do
+  let slow := methodNamed "Cooperative"
+  let fast := methodNamed "Next"
+  let started ← IO.Promise.new
+  let never ← IO.Promise.new (α := ByteArray)
+  let observed ← IO.Promise.new
+  let cancelled ← IO.mkRef 0
+  let withdrawn ← IO.mkRef 0
+  let next ← IO.Promise.new
+  let registry ← if streaming then
+      IO.ofExcept <| Registry.empty.registerServerStreaming slow fun request => do
+        let ctx := request.toRequestContext
+        return { messages := {
+          recv? := do
+            started.resolve ()
+            try
+              return some (← ctx.awaitPromise never (withdrawn.modify (· + 1)))
+            catch status =>
+              observed.resolve (← ctx.cancellation.reason?)
+              throw status
+          cancel := do cancelled.modify (· + 1) } }
+    else
+      IO.ofExcept <| Registry.empty.registerUnary slow fun request => do
+        started.resolve ()
+        let reason ← GrpcM.ofAsync request.cancellation.wait
+        observed.resolve (some reason)
+        throw reason.toStatus
+  let registry ← IO.ofExcept <| registry.registerUnary fast fun request => do
+    next.resolve ()
+    return { data := request.data }
+  let harness ← ConnectionHarness.new
+  try
+    let first ← requestWire {} 1 slow .empty
+    discard <| expectOk (← harness.process registry first.wire) "start cooperative request"
+    awaitPromise started "cooperative wait did not start"
+    let some active := (← harness.state.atomically get).activeDispatches[0]?
+      | throw (IO.userError "cooperative owner missing")
+    let later ← requestWire first.hpack 3 fast "fast".toUTF8
+    discard <| expectOk (← harness.process registry ((← resetWire 1) ++ later.wire)) "reset"
+    expectEq (← awaitPromise observed "cooperative cancellation") (some .peerReset)
+      "cooperative wait lost the peer reason"
+    expectFastResponseEventually harness next
+    awaitCondition "cooperative call did not retire" watchdogMilliseconds do
+      return (← harness.state.atomically get).callOwnerCount == 0
+    expect (← IO.hasFinished active.task) "retirement lost the exact cooperative task"
+    expect (!(← never.isResolved)) "the shared promise was resolved by cancellation"
+    expectEq (← cancelled.get) (if streaming then 1 else 0) "stream cancel count"
+    expectEq (← withdrawn.get) (if streaming then 1 else 0) "promise withdrawal count"
+  finally
+    cancelHarness harness
+
+private def testOwnerLimit : IO Unit := do
+  let method := methodNamed "Limited"
+  let harness ← ConnectionHarness.new
+  harness.state.atomically do modify fun state => { state with maxCallOwners := 2 }
+  let release ← IO.Promise.new
+  let entered ← IO.mkRef 0
+  let authorized ← IO.mkRef 0
+  let base ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
+    entered.modify (· + 1)
+    GrpcM.awaitPromise release
+    return { data := request.data }
+  let registry := base.withRequestHeaderAuthorizer fun entry _ => do
+    authorized.modify (· + 1)
+    return .accept entry.handler
+  -- A pure rejection would emit trailers if the policy ran at capacity.
+  let purePolicy := base.withPureRequestHeaderAuthorizer fun _ _ =>
+    .reject (Status.invalidArgument "must not run")
+  let process (reg : Registry) (wire : ByteArray) := do
+    discard <| expectOk (← harness.process reg wire) "owner limit request"
+  let refused (id : Nat) : IO Unit := do
+    let frames := (← harness.emitted.get).filter (·.header.streamId == id)
+    expectEq (frames.map (·.header.frameType)) #[.rstStream] "expected one stream-local refusal"
+    expectEq (← expectOk (_root_.Http2.RstStream.decode frames[0]!) "decode refusal")
+      .refusedStream "wrong owner-limit error"
+  let mut hpack := ({} : _root_.Http2.Hpack.State)
+  try
+    for i in [:2] do
+      let id := 2 * i + 1
+      let req ← requestWire hpack id method .empty
+      hpack := req.hpack
+      process registry req.wire
+      awaitCondition "blocked call never entered" watchdogMilliseconds do
+        return (← entered.get) == i + 1
+      if i == 1 then
+        let mixed ← requestWire hpack 5 method .empty
+        hpack := mixed.hpack
+        process registry mixed.wire
+        refused 5
+      process registry (← resetWire id)
+      let snapshot ← harness.state.atomically get
+      expect (snapshot.retiringCalls.size == i + 1 && snapshot.callOwnerCount == i + 1)
+        "reset lost an owner or double-counted the transfer"
+    let saturated ← harness.state.atomically get
+    for i in [:8] do
+      let id := 7 + 2 * i
+      let req ← requestWire hpack id method .empty
+      hpack := req.hpack
+      process (if i % 2 == 0 then registry else purePolicy) req.wire
+      refused id
+    let full ← harness.state.atomically get
+    expect (full.callOwnerCount == 2 && full.startingCalls == 0 && full.callTasksStarted == 2 &&
+        full.retiringTasksStarted == 2 && full.streams.isEmpty && !full.closing)
+      "refusal changed ownership or staged a request"
+    expect ((← entered.get) == 2 && (← authorized.get) == 2)
+      "refusal ran an authorizer or handler"
+    for owner in saturated.retiringCalls do
+      expect (!(← IO.hasFinished owner.task) && !(← IO.hasFinished owner.dispatch.task))
+        "saturation released a still-running call"
+    release.resolve ()
+    awaitCondition "release did not restore admission capacity" watchdogMilliseconds do
+      return (← harness.state.atomically get).callOwnerCount == 0
+    for owner in saturated.retiringCalls do
+      discard <| awaitTaskResult owner.task "join saturated cleanup"
+      expect (← IO.hasFinished owner.dispatch.task) "cleanup lost its exact task"
+    let retry ← requestWire hpack 23 method "retry".toUTF8
+    process registry retry.wire
+    awaitCondition "same connection did not accept a new request" watchdogMilliseconds do
+      return (← entered.get) == 3 && (← harness.state.atomically get).callOwnerCount == 0
+    expect ((← authorized.get) == 3 && (← harness.emitted.get).any
+        (fun f => f.header.streamId == 23 && f.header.frameType == .data))
+      "capacity was not restored"
+  finally
+    release.resolve ()
+    cancelHarness harness
+
+/-- Force shutdown after the peer has already transferred the call out of
+the active set. The finite wait must report the still-owned operation. -/
+private def testForcedShutdownDuringRetirement : IO Unit := do
+  let method := methodNamed "Retiring"
+  let entered ← IO.Promise.new
+  let release ← IO.Promise.new
+  let reg ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
+    entered.resolve ()
+    GrpcM.awaitPromise release
+    return { data := request.data }
+  let server ← Server.serve reg { address := Server.loopback 0, maxCallOwners := some 1 }
+  let connection ← Client.connect { address := server.localAddress }
+  let some connections := server.activeConnections | throw (IO.userError "missing connections")
+  let some owners := server.connectionTasks | throw (IO.userError "missing owners")
+  try
+    let call ← expectOk (← (Client.start connection method.path).block) "open slow call"
+    discard <| expectOk (← (call.send .empty).block) "send slow request"
+    discard <| expectOk (← call.closeSend.block) "finish slow request"
+    awaitPromise entered "slow handler entry"
+    let some active := (← connections.atomically get)[0]? | throw (IO.userError "no connection")
+    call.cancel.block
+    awaitCondition "server did not observe peer reset" watchdogMilliseconds do
+      return (← active.stateMutex.atomically get).retiringCalls.size == 1
+    let held ← active.stateMutex.atomically get
+    expectEq held.maxCallOwners 1 "configured owner limit did not reach the transport"
+    let some retiring := held.retiringCalls[0]? | throw (IO.userError "lost retiring task")
+    Server.shutdown server
+    let waiting ← IO.asTask (Server.wait server (some 0))
+    let .error err ← awaitTaskResult waiting "finite shutdown failed to return"
+      | throw (IO.userError "finite wait lost a retiring owner")
+    expect ((toString err).contains "connection owner did not retire") s!"wrong failure: {err}"
+    expect ((← connections.atomically get).size == 1 && (← owners.atomically get).size == 1 &&
+        (← active.stateMutex.atomically get).callOwnerCount == 1 &&
+        !(← IO.hasFinished retiring.task) && !(← IO.hasFinished retiring.dispatch.task))
+      "finite shutdown detached the retiring owner"
+    release.resolve ()
+    Server.wait server (some 0)
+    expect ((← connections.atomically get).isEmpty && (← owners.atomically get).isEmpty &&
+        (← active.stateMutex.atomically get).callOwnerCount == 0 &&
+        (← IO.hasFinished retiring.task) && (← IO.hasFinished retiring.dispatch.task))
+      "released owner did not retire deterministically"
+  finally
+    release.resolve ()
+    Server.shutdown server
+    (Client.close connection).block
+    Server.wait server (some 0)
+
 def run : IO Unit := do
+  testOwnerLimit
+  testCooperativeReset false
+  testCooperativeReset true
+  testForcedShutdownDuringRetirement
   testPendingBodySignal
   testResetDuringUncooperativeHandler
   IO.println "RST_STREAM allows later frames while retaining the cancelled handler"

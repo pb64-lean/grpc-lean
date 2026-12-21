@@ -134,8 +134,13 @@ Use `serve` or `serveTls` for a managed accept loop with connection tracking,
 keepalive and shutdown. Use `serveForever` or `acceptOne` for an unmanaged
 loop and `serveClient` for an existing socket. `Grpc.Server.Config`
 covers address, backlog, read size, `TCP_NODELAY`, `maxConcurrentStreams`,
-`maxHeaderListSize`, and keepalive interval/timeout. The unmanaged and
-bring-your-own-socket entry points return `Std.Async.Async`. Spawn them with
+`maxHeaderListSize`, and keepalive interval/timeout. The local `maxCallOwners`
+limit counts starting, active and retiring calls on each connection, including
+cleanup still running after a reset. It defaults to twice the stream limit
+(at least one), or 200 when the stream limit is unset. Set a positive override
+to change it. At capacity the server sends `REFUSED_STREAM` before authorization.
+
+Unmanaged and bring-your-own-socket entry points return `Std.Async.Async`. Spawn them with
 `Async.toIO` when crossing into an `IO` lifecycle. Likewise, all in-flight
 client call and stream operations run in `Async`, including bounded
 cooperative `Client.close`; connection setup and explicit `Async.block`

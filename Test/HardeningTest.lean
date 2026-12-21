@@ -1180,11 +1180,16 @@ private def testPlaintextWriterOverflow : IO Unit := do
 credit, or allow DEADLINE_EXCEEDED between a prefix and its payload. -/
 private def testExpiryAtStreamWindow (credit : Nat) : IO Unit := do
   let (state, output) ← sharedConnection
+  -- Exercise both the first message and the boundary after an already
+  -- committed message. Each test message has a five-byte prefix and one byte.
+  let prior := credit ≥ 6
+  let remaining := if prior then credit - 6 else credit
   let signal ← IO.mkRef (none : Option CancellationSignal)
   let cancelled ← IO.mkRef 0
   let registry ← IO.ofExcept <| Registry.empty.registerServerStreaming echoMethod fun request => do
     signal.set (some request.cancellation)
-    let stream ← MessageStream.ofArray #["x".toUTF8]
+    let stream ← MessageStream.ofArray
+      (if prior then #["y".toUTF8, "x".toUTF8] else #["x".toUTF8])
     let messages := { stream with cancel := do
       cancelled.modify (· + 1)
       stream.cancel }
@@ -1198,30 +1203,79 @@ private def testExpiryAtStreamWindow (credit : Nat) : IO Unit := do
     let data ← frameWire .data _root_.Http2.FrameFlag.endStream 1 (grpcMessageBytes .empty)
     process (headers ++ data)
     awaitConnection state (fun s => s.pendingResponses.any (fun q =>
-      q.commands.size == 2 && q.commands[0]?.any (·.bufferedBytes == 6 - credit)))
+      q.commands.size == 2 && q.commands[0]?.any (·.bufferedBytes == 6 - remaining)))
       "queued DATA and trailers were not retained until credit"
     expect (← awaitNoActiveDispatches state 5000) "deadline did not release the blocked send"
     let some observed ← signal.get | throw (IO.userError "missing call signal")
     expectEq (← observed.reason?) (some .deadline) "blocked output did not expire the call"
     let frames := (← output.get).filter (·.header.streamId == 1)
-    if credit == 0 then
-      expectEq (frames.map (·.header.frameType)) #[.headers, .headers]
-        "zero credit should only produce initial headers and deadline trailers"
+    let prefixFrames := if prior then #[_root_.Http2.FrameType.headers, .data] else #[.headers]
+    if prior then
+      expectEq frames[1]!.payload (grpcMessageBytes "y".toUTF8)
+        "expiry lost a complete earlier message"
+    if remaining == 0 then
+      expectEq (frames.map (·.header.frameType)) (prefixFrames.push .headers)
+        "uncommitted DATA must be dropped before deadline trailers"
       let blocks ← decodeServerHeaderBlocks frames
       expectEq (grpcStatusForStream? blocks 1) (some "4") "wrong deadline status"
       expect (blocks[1]?.all (fun b => (b.headers.get? ":status").isNone))
         "deadline trailers repeated :status"
     else
-      expectEq (frames.map (·.header.frameType)) #[.headers, .data, .rstStream]
+      expectEq (frames.map (·.header.frameType)) (prefixFrames ++ #[.data, .rstStream])
         "deadline trailers interleaved with partial DATA"
-      expectEq (← expectStatusOk <| _root_.Http2.RstStream.decode frames[2]!) .cancel
+      expectEq (← expectStatusOk <| _root_.Http2.RstStream.decode frames.back!) .cancel
         "expiry after partial DATA must send CANCEL"
-      expectEq frames[1]!.payload.size credit "incorrect reserved prefix"
+      expectEq frames[prefixFrames.size]!.payload
+        ((grpcMessageBytes "x".toUTF8).extract 0 remaining) "incorrect reserved prefix"
     expectEq (← cancelled.get) 1 "blocked output lost its stream cleanup after EOF"
     let retired ← state.atomically get
     expect (retired.pendingResponses.isEmpty && retired.retiringTasksStarted == 1)
       "expired output lost its external cleanup or retained DATA"
   finally
+    discard <| (Grpc.Http2.Connection.cancelActiveSharedOwned state).block
+
+/-- The deadline owner must still join a suspended receive if the writer
+and the stream cancellation callback both fail during retirement. -/
+private def testFailedDeadlineRetirement : IO Unit := do
+  let (state, _) ← sharedConnection
+  let started ← IO.mkRef false
+  let release ← IO.Promise.new
+  let cancellations ← IO.mkRef 0
+  let failed ← IO.mkRef false
+  let registry ← IO.ofExcept <| Registry.empty.registerServerStreaming echoMethod fun _ => do
+    return { messages := {
+      recv? := do
+        started.set true
+        GrpcM.awaitPromise release
+        return none
+      cancel := do
+        cancellations.modify (· + 1)
+        throw (Status.internal "failed cleanup") } }
+  let emit (frames : Array _root_.Http2.Frame) : IO Unit := do
+    if streamEnded 1 frames then
+      failed.set true
+      throw (IO.userError "failed deadline admission")
+  try
+    let headers ← headersFor 1 (requestHeaders.insert "grpc-timeout" "500m")
+    let data ← frameWire .data _root_.Http2.FrameFlag.endStream 1 (grpcMessageBytes .empty)
+    processShared registry state emit (headers ++ data)
+    expect (← awaitFlag started 5000) "receive never started"
+    expect (← awaitFlag failed 5000) "deadline did not attempt admission"
+    awaitConnection state (fun s => s.closing && s.retiringCalls.size == 1 && s.pendingWrites == 0)
+      "failed writer lost the retirement record"
+    let some owner := (← state.atomically get).retiringCalls[0]?
+      | throw (IO.userError "missing retiring owner")
+    let joining ← Std.Async.Async.toIO (Grpc.Http2.Connection.cancelActiveSharedOwned state)
+    expect (!(← IO.hasFinished joining) && !(← IO.hasFinished owner.dispatch.task))
+      "cleanup returned while the exact receive was suspended"
+    release.resolve ()
+    expect (← awaitTaskFinished joining 5000) "failed cleanup stranded the retirement join"
+    let final ← joining.block
+    expect (final.callOwnerCount == 0 && (← IO.hasFinished owner.dispatch.task) &&
+        (← IO.hasFinished owner.task)) "failed cleanup left an unjoined task"
+    expectEq (← cancellations.get) 1 "cleanup failure caused a duplicate cancel"
+  finally
+    release.resolve ()
     discard <| (Grpc.Http2.Connection.cancelActiveSharedOwned state).block
 
 /-- Block the transport after a successful terminal commit. Two other
@@ -1349,9 +1403,9 @@ def main : IO Unit := do
   testStagedStreamingInput
   testRejectedStagedInput
   IO.println "authorization preserves staged streaming fragments and fences rejected DATA"
-  testExpiryAtStreamWindow 0
-  testExpiryAtStreamWindow 1
+  for credit in [0, 1, 6, 11] do testExpiryAtStreamWindow credit
   testExpiryBehindWriter
+  testFailedDeadlineRetirement
   IO.println "deadline serialization respects DATA boundaries and writer admission"
   testWindowUpdateDuringResponseAdmission
   IO.println "WINDOW_UPDATE respects response admission order"

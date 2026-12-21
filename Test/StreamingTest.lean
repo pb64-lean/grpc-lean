@@ -54,6 +54,10 @@ def testRegistry : Except DuplicateMethod Registry := do
           messages := ← MessageStream.ofArray items,
           status := Status.invalidArgument "stream failed mid-way"
         })
+  let registry ← registry.registerServerStreaming (methodNamed "ExpireAfterOne") fun request => do
+    let out ← request.toRequestContext.pipe
+    out.send "delivered".toUTF8
+    return { messages := out.stream }
   let registry ← registry.registerClientStreaming (methodNamed "Sum") (fun request => do
         let messages ← request.messages.collect
         let total := messages.foldl (fun acc message => acc + message.size) 0
@@ -143,6 +147,14 @@ def testMidStreamError (client : Client.Connection) : Async Unit := do
   expectEq result.status.message (some "stream failed mid-way")
     "FailAfterTwo error message should round-trip"
   IO.println "mid-stream error ok"
+
+def testStreamingDeadline (client : Client.Connection) : Async Unit := do
+  let result ← Client.serverStreaming client (pathOf "ExpireAfterOne") .empty { timeout := some "500m" }
+  expectEq result.messages #["delivered".toUTF8] "deadline lost a committed message"
+  expectEq result.status.code .deadlineExceeded "stream deadline did not end with status 4"
+  let (_, data) ← expectOk (← Client.call client (pathOf "Echo") "next".toUTF8)
+    "reuse after streaming deadline"
+  expectEq data "next".toUTF8 "stream expiry affected a later call"
 
 def testConcurrentCalls (client : Client.Connection) : Async Unit := do
   let streamCall ← match ← Client.start client (pathOf "PingPong") with
@@ -316,6 +328,7 @@ def main : IO Unit := do
   Async.block (testClientStreamingLarge client)
   Async.block (testBidiPingPong client)
   Async.block (testMidStreamError client)
+  Async.block (testStreamingDeadline client)
   Async.block (testConcurrentCalls client)
   Async.block (testConcurrencyStress client)
   Async.block (testCancelMidStream client)
@@ -325,4 +338,5 @@ def main : IO Unit := do
 
   Async.block (Client.close client)
   Grpc.Server.shutdown server
+  Grpc.Server.wait server (some 1000)
   IO.println "all streaming assertions passed"

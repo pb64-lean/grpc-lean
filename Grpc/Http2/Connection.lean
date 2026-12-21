@@ -101,10 +101,10 @@ private def loop (scheduler : DeadlineScheduler) : Async Unit := do
           let timer ← Selector.sleep (Std.Time.Millisecond.Offset.ofNat delay.timerChunkMs)
           Selectable.one #[.case wake.selector pure, .case timer pure]
 
-def new : IO DeadlineScheduler := do
+def new : BaseIO DeadlineScheduler := do
   let state ← Std.Mutex.new ({ wake := ← OneShot.new } : DeadlineSchedulerState)
   let scheduler : DeadlineScheduler := { state, task := ← IO.mkRef none }
-  let task ← Async.toIO do
+  let task ← EAsync.toBaseIO (ε := IO.Error) do
     try loop scheduler catch _ => failAll scheduler
   scheduler.task.set (some task)
   pure scheduler
@@ -112,7 +112,7 @@ def new : IO DeadlineScheduler := do
 /-- Detach a wake under the scheduler lock. Delivery and all callbacks run
 after unlocking. Leaving an earlier timer armed after release is harmless. -/
 def register (scheduler : DeadlineScheduler) (deadline : MonoInstantNs)
-    (expire fail : IO Unit) : IO (IO Unit) := do
+    (expire fail : IO Unit) : IO (BaseIO Unit) := do
   let result ← scheduler.state.atomically do
     let state ← get
     if state.failed then return none
@@ -365,7 +365,7 @@ path. All user callbacks are taken once and run outside the state mutex. -/
 private structure Call where
   ticket : CallLifecycle.Ticket
   owner : Cancellation
-  release : Option (IO.Ref (Option (IO Unit)))
+  release : Option (IO.Ref (Option (BaseIO Unit)))
   requestCancel : Option CancelRef
   responseCancel : Option CancelRef
   body : Option (IO.Promise (Option ByteArray))
@@ -424,6 +424,11 @@ structure PendingResponseQueue where
   commands : Array OutboundCommand := #[]
   outcome : CallLifecycle.Outcome := .success
 
+/-- Reset streams no longer count toward the peer's HTTP/2 concurrency
+limit. The local owner limit also covers their outstanding cleanup. -/
+def callOwnerLimit (maxStreams configured : Option Nat) : Nat :=
+  configured.getD (max 1 (2 * maxStreams.getD 100))
+
 structure State where
   /-- The complete RFC 9113 connection state.  The surrounding fields own
   only gRPC request/handler lifecycle and application buffering. -/
@@ -454,6 +459,9 @@ structure State where
   maxPendingResponseBytes : Nat := maxPendingOutboundBytes
   streams : Array StreamState := #[]
   activeRequestStreams : Array ActiveRequestStream := #[]
+  maxCallOwners : Nat := callOwnerLimit none none
+  /-- Reservations held across inline authentication, outside the mutex. -/
+  startingCalls : Nat := 0
   activeDispatches : Array ActiveDispatch := #[]
   retiringCalls : Array RetiringCall := #[]
   /-- Logical task creations, independent of scheduler continuations. -/
@@ -466,9 +474,13 @@ structure State where
   deadlineScheduler : Option DeadlineScheduler := none
   deriving Inhabited
 
+def State.callOwnerCount (state : State) : Nat :=
+  state.startingCalls + state.activeDispatches.size + state.retiringCalls.size
+
 def initialState (maxConcurrentStreams : Option Nat := none)
     (maxHeaderListSize : Option Nat := none)
-    (initialWindowSize : Nat := defaultStreamWindow) : State :=
+    (initialWindowSize : Nat := defaultStreamWindow)
+    (maxCallOwners : Option Nat := none) : State :=
   let protocol := _root_.Http2.Connection.initial .server {
       maxConcurrentStreams := maxConcurrentStreams,
       initialWindowSize := initialWindowSize,
@@ -476,6 +488,7 @@ def initialState (maxConcurrentStreams : Option Nat := none)
     }
   {
     (default : State) with
+    maxCallOwners := callOwnerLimit maxConcurrentStreams maxCallOwners
     protocol := {
       protocol with
       hpackEncode := _root_.Http2.Hpack.withoutDynamicTable protocol.hpackEncode
@@ -489,8 +502,7 @@ def isDrainedAfterOutboundGoAway (state : State) : Bool :=
       state.protocol.streams.all (fun stream => stream.phase == .closed)
         && state.streams.isEmpty
         && state.activeRequestStreams.isEmpty
-        && state.activeDispatches.isEmpty
-        && state.retiringCalls.isEmpty
+        && state.callOwnerCount == 0
         && state.pendingResponses.isEmpty
         && state.pendingWrites == 0
 
@@ -797,7 +809,7 @@ private def clearStream (state : State) (id : Nat) : State :=
     activeRequestStreams := removeActiveRequestStream state.activeRequestStreams id
     pendingResponses := removePendingResponsesForStream state.pendingResponses id }
 
-private def Call.releaseTimer (call : Call) : IO Unit := do
+private def Call.releaseTimer (call : Call) : BaseIO Unit := do
   if let some ref := call.release then
     if let some release ← ref.swap none then release
 
@@ -847,11 +859,19 @@ private def replaceRetiring (state : State) (dispatch : ActiveDispatch) : State 
 private def retiring? (state : State) (ticket : CallLifecycle.Ticket) : Option RetiringCall :=
   state.retiringCalls.find? (·.dispatch.call.ticket == ticket)
 
-/-- Only an external winner allocates this task. It owns the exact application
-task, both stream callbacks, and any still-revocable deadline terminal. -/
-private def retireCall (mutex : Std.Mutex State) (emit : Emit) (dispatch : ActiveDispatch)
-    (gate : Task (Option Unit)) : Async Unit := do
-  discard <| Async.ofTask gate
+/-- Construct the exact handle before publishing either kind of owner.
+The dormant continuation and its gate are allocated in BaseIO. There is no
+throwing spawn between removing the previous owner and publishing the new
+one. The runtime cannot enter the Async operation until the gate is released
+outside the mutex. A dropped gate also runs the continuation with none. -/
+private def gatedTask [Nonempty α] (run : Option α → Async Unit) :
+    BaseIO (IO.Promise α × AsyncTask Unit) := do
+  let gate ← IO.Promise.new
+  let task ← BaseIO.bindTask gate.result? fun value => (run value).toBaseIO
+  return (gate, task)
+
+private def emitExpiry (mutex : Std.Mutex State) (emit : Emit) (dispatch : ActiveDispatch) :
+    Async Unit := do
   let call := dispatch.call
   if dispatch.lifecycle.phase.reason? == some .deadline then
     discard <| commitFramesAsync mutex emit do
@@ -863,6 +883,13 @@ private def retireCall (mutex : Std.Mutex State) (emit : Emit) (dispatch : Activ
           let (updated, _) := advance current.dispatch (← MonoInstantNs.now) (.cancel .cancelled)
           set (replaceRetiring state updated)
           return .error status
+
+/-- An external winner retains the exact application task even if deadline
+emission fails. Remove the retirement record only after joining it. -/
+private def retireCall (mutex : Std.Mutex State) (emit : Emit) (dispatch : ActiveDispatch) :
+    Async Unit := do
+  let call := dispatch.call
+  try emitExpiry mutex emit dispatch catch _ => pure ()
   call.cancelStreams
   joinTask dispatch.task
   -- Authorization and handlers can install a stream after the initial take.
@@ -870,7 +897,11 @@ private def retireCall (mutex : Std.Mutex State) (emit : Emit) (dispatch : Activ
   mutex.atomically (m := IO) do
     let state ← get
     let some current := retiring? state call.ticket | return
-    let (_, action) := advance current.dispatch (← MonoInstantNs.now) .joined
+    -- If emission itself failed before settlement, revoke its remaining
+    -- publication right. A committed terminal is already immutable.
+    let now ← MonoInstantNs.now
+    let (settled, _) := advance current.dispatch now (.cancel .cancelled)
+    let (_, action) := advance settled now .joined
     if action == .release then
       set { state with
         retiringCalls := state.retiringCalls.filter (·.dispatch.call.ticket != call.ticket) }
@@ -891,8 +922,7 @@ private def fenceLocked (mutex : Std.Mutex State) (emit : Emit)
   let .fence reason := action
     | set (replaceActive state dispatch)
       return pure ()
-  let gate ← IO.Promise.new
-  let task ← Async.toIO (retireCall mutex emit dispatch gate.result?)
+  let (gate, task) ← gatedTask (α := Unit) fun _ => retireCall mutex emit dispatch
   let state := clearStream (removeActive state ticket) ticket.streamId
   set { state with
     retiringCalls := state.retiringCalls.push { dispatch, task }
@@ -931,7 +961,10 @@ def cancelActiveSharedOwned (mutex : Std.Mutex State)
   let state ← mutex.atomically get
   if let some scheduler := state.deadlineScheduler then scheduler.shutdown
   for dispatch in state.activeDispatches do joinTask dispatch.task
-  for retiring in state.retiringCalls do joinTask retiring.task
+  for retiring in state.retiringCalls do
+    joinTask retiring.task
+    -- Retain the exact application handle independently of helper success.
+    joinTask retiring.dispatch.task
   mutex.atomically do
     modify fun s => { s with
       deadlineScheduler := none, streams := #[],
@@ -1499,9 +1532,9 @@ per-receive timer or IO.wait is needed. Admission and cleanup belong to the
 same task unless an external fence has already taken ownership. -/
 private def runCall (mutex : Std.Mutex State) (emit : Emit) (call : Call)
     (ctx : Authorization.Context) (preflight : Headers.RequestPreflight)
-    (gate : Task (Option Launch)) : Async Unit := do
+    (launch? : Option Launch) : Async Unit := do
   try
-    match ← Async.ofTask gate with
+    match launch? with
     | none => discard <| abortCall mutex emit call.ticket
     | some launch =>
         if let .error _ ← (executeCall mutex emit call ctx preflight launch).runCatching then
@@ -1525,6 +1558,29 @@ private def rejectHeaders (mutex : Std.Mutex State) (emit : Emit) (id : Nat)
     (status : Status) : Async (Except Status Unit) :=
   sendControl mutex emit #[.headers id (terminalHeaders status {} {}) true]
 
+private inductive StartAdmission where
+  | closed
+  | refused
+  | reserved
+
+/-- Reserve before invoking even a pure policy. The only work between
+reservation and its consumption is pure code or BaseIO. Publication
+consumes the reservation in the same transition that installs the task. -/
+private def reserveStart (mutex : Std.Mutex State) (id : Nat) : BaseIO StartAdmission :=
+  mutex.atomically do
+    let state ← get
+    if state.closing || protocolStreamClosed state id then return .closed
+    if state.callOwnerCount ≥ state.maxCallOwners then return .refused
+    set { state with startingCalls := state.startingCalls + 1 }
+    return .reserved
+
+private inductive StartResult where
+  | closed
+  | expired
+  | rejected (status : Status)
+  | published (call : Call) (scheduler : Option DeadlineScheduler)
+      (generation : Nat) (gate : IO.Promise Launch)
+
 /-- Publish first, then release the task. Pure authorization commits inline
 at END_HEADERS, without an authorization task or a staged DATA round trip.
 Effectful authorization uses the call task itself and never parks the reader. -/
@@ -1542,19 +1598,20 @@ private def startCall (mutex : Std.Mutex State) (emit : Emit)
     rejectHeaders mutex emit id Deadline.exceededStatus
   if let some limit := deadline then
     if limit.expiredAt (← MonoInstantNs.now) then return ← rejectExpired
+  match ← reserveStart mutex id with
+  | .closed => return .ok ()
+  | .refused => return ← sendControl mutex emit #[.reset id .refusedStream]
+  | .reserved => pure ()
   let decision := (registry.authorizePure? entry request).map selectHandler
-  if let some (.error status) := decision then
-    if let some limit := deadline then
-      if limit.expiredAt (← MonoInstantNs.now) then return ← rejectExpired
-    return ← rejectHeaders mutex emit id status
-  let gate ← IO.Promise.new
-  let published ← mutex.atomically (m := IO) do
+  let publish : BaseIO StartResult := mutex.atomically do
+    modify fun state => { state with startingCalls := state.startingCalls - 1 }
     let state ← get
-    if state.closing || protocolStreamClosed state id then return Except.ok none
+    if state.closing || protocolStreamClosed state id then return .closed
     let ticket : CallLifecycle.Ticket := ⟨id, state.nextAuthorizationTicket⟩
     let step := CallLifecycle.step (CallLifecycle.initial ticket deadline)
       { ticket, now := ← MonoInstantNs.now, command := .activate }
-    unless step.action == .admit do return Except.error ()
+    unless step.action == .admit do return .expired
+    if let some (.error status) := decision then return .rejected status
     let scheduler ← if deadline.isSome && state.deadlineScheduler.isNone then
         some <$> DeadlineScheduler.new else pure state.deadlineScheduler
     let streaming := entry.shape == .serverStreaming || entry.shape == .bidirectionalStreaming
@@ -1568,18 +1625,19 @@ private def startCall (mutex : Std.Mutex State) (emit : Emit)
       requestMetadata := some metadata, requestPreflight := some preflight
       endHeadersReceivedAt := some receivedAt, deadline }
     let ctx : Authorization.Context := ⟨id, ticket.generation, registry, entry, request⟩
-    let task ← Async.toIO (runCall mutex emit call ctx preflight gate.result?)
+    let (gate, task) ← gatedTask (runCall mutex emit call ctx preflight)
     let dispatch : ActiveDispatch := { call, lifecycle := step.state, task }
     set { state with
       deadlineScheduler := scheduler, streams := replaceStream state.streams stream
       activeDispatches := state.activeDispatches.push dispatch
       nextAuthorizationTicket := ticket.generation + 1
       callTasksStarted := state.callTasksStarted + 1 }
-    return Except.ok (some (call, scheduler, ctx.ticket))
-  let (call, scheduler, generation) ← match published with
-    | .error _ => return ← rejectExpired
-    | .ok none => return .ok ()
-    | .ok (some publication) => pure publication
+    return .published call scheduler ctx.ticket gate
+  let (call, scheduler, generation, gate) ← match ← publish with
+    | .closed => return .ok ()
+    | .expired => return ← rejectExpired
+    | .rejected status => return ← rejectHeaders mutex emit id status
+    | .published call scheduler generation gate => pure (call, scheduler, generation, gate)
   try
     if let (some deadline, some scheduler, some ref) := (deadline, scheduler, call.release) then
       let release ← scheduler.register deadline

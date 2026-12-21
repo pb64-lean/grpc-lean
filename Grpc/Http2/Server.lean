@@ -36,10 +36,11 @@ structure Config where
   readSize : UInt64 := 16384
   writerLimits : _root_.Http2.WriterLimits := {}
   noDelay : Bool := true
-  /-- Finite default keeps per-stream request bounds compositional at the
-  connection level. Set explicitly to `none` only for a trusted deployment
-  that supplies an independent admission bound. -/
+  /-- The HTTP/2 limit on concurrent open streams advertised to the peer. -/
   maxConcurrentStreams : Option Nat := some 100
+  /-- Positive per-connection bound on starting, active and retiring RPCs.
+  Defaults to twice the HTTP/2 limit (at least one), or 200 if omitted. -/
+  maxCallOwners : Option Nat := none
   maxHeaderListSize : Option Nat := none
   /-- Milliseconds between server-initiated keepalive PINGs; `none` disables keepalive. -/
   keepaliveIntervalMs : Option Nat := none
@@ -162,6 +163,8 @@ private def validateConfig (config : Config) : IO Unit := do
   let maximumSettingValue : Nat := 4294967295
   if config.maxConcurrentStreams.any (· > maximumSettingValue) then
     throw (IO.userError "gRPC HTTP/2 maxConcurrentStreams exceeds the SETTINGS wire range")
+  if config.maxCallOwners == some 0 then
+    throw (IO.userError "gRPC maxCallOwners must be positive")
   if config.maxHeaderListSize.any (· > maximumSettingValue) then
     throw (IO.userError "gRPC HTTP/2 maxHeaderListSize exceeds the SETTINGS wire range")
   if config.keepaliveIntervalMs == some 0 then
@@ -414,11 +417,12 @@ private def initialConnectionState (registry : Registry) (config : Config)
     Connection.State :=
   let receiveWindow := Nat.min _root_.Http2.Connection.maximumWindowSize
     (Message.prefixLength + configuredReceiveLimit registry + 65536)
-  let protocol := (Connection.initialState config.maxConcurrentStreams
-    config.maxHeaderListSize receiveWindow).protocol
+  let initial := Connection.initialState config.maxConcurrentStreams
+    config.maxHeaderListSize receiveWindow config.maxCallOwners
   {
     state with
-    protocol := protocol,
+    protocol := initial.protocol
+    maxCallOwners := initial.maxCallOwners
     maxPendingResponseBytes := Message.prefixLength + configuredSendLimit registry
   }
 

@@ -708,6 +708,8 @@ lean_test(
 lean_test(
     name = "cancellation_parking_test",
     srcs = ["Test/CancellationParkingTest.lean"],
+    # Finite owner shutdown exercises a real loopback connection.
+    tags = ["no-sandbox", "exclusive"],
     deps = [":grpc_lean"],
 )
 
