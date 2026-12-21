@@ -90,6 +90,16 @@ inductive ConnectResult (Resource : Type) where
   | connected (receipt : RegistrationReceipt Resource)
   | failed
 
+/-- A relative deadline overrides the channel default. The inherited scope
+can only shorten it and carries no inbound metadata or credentials. -/
+structure ManagedChannel.InvocationOptions where
+  deadline : Option RpcDeadline := none
+  scope : CallScope := {}
+
+private def ManagedChannel.InvocationOptions.ofPolicy (deadline : RpcDeadline)
+    (owner : Option Cancellation := none) : ManagedChannel.InvocationOptions :=
+  { deadline := some deadline, scope := { cancellation := owner.map (·.signal) } }
+
 structure Connector (Resource : Type) where
   /--
   Register the exact raw resource through the nonthrowing callback immediately
@@ -663,6 +673,18 @@ def statusDetails? : CallError → Option ByteArray
   | .rpc _ statusDetails => statusDetails
   | _ => none
 
+/-- Translate a downstream result for a gRPC handler. Only an authoritative
+peer status carries its original message. Local failures use fixed text. -/
+def toStatus : CallError → Status
+  | .rpc status _ => status
+  | .ownerCancelled => CancellationReason.cancelled.toStatus
+  | .localDeadlineExceeded => Deadline.exceededStatus
+  | .channelDraining | .channelClosed | .scopeClosed =>
+      Status.error .unavailable "downstream channel unavailable"
+  | .requestEncoding | .responseDecoding | .actionFailed | .callActionFailed
+  | .supervisorInvariant | .cleanupUncertain =>
+      Status.internal "downstream call failed"
+
 def render : CallError → String
   | .channelDraining => "transport channel is draining"
   | .channelClosed => "transport channel is closed"
@@ -1199,6 +1221,19 @@ def unaryWith
   Grpc.Internal.blockOnCaller <| channel.unaryWithAsync fun resource config => do
     action resource config
 
+/-- Apply the same relative and inherited limits on an already-open subchannel. -/
+def unaryAsync
+    (channel : Subchannel Grpc.Client.Connection)
+    (method : Grpc.MethodName)
+    (encode : Request → Except ε ByteArray)
+    (decode : ByteArray → Except δ Response)
+    (request : Request) (options : ManagedChannel.InvocationOptions := {}) :
+    Async (Except CallError Response) :=
+  channel.unaryWithAsync fun connection configuration =>
+    UnaryCall.unaryScoped connection
+      { configuration with deadline := options.deadline.getD configuration.deadline }
+      options.scope method encode decode request
+
 /-- Run a generated typed unary RPC with an explicit fresh relative deadline. -/
 def unaryWithDeadline
     (channel : Subchannel Grpc.Client.Connection)
@@ -1208,9 +1243,8 @@ def unaryWithDeadline
     (decode : ByteArray → Except δ Response)
     (request : Request) :
     IO (Except CallError Response) :=
-  Grpc.Internal.blockOnCaller <| channel.unaryWithAsync fun connection configuration =>
-    UnaryCall.unary
-      connection { configuration with deadline } method encode decode request
+  Grpc.Internal.blockOnCaller <|
+    channel.unaryAsync method encode decode request (.ofPolicy deadline)
 
 /--
 Run a generated typed unary RPC whose terminal owner can cancel and join the
@@ -1225,10 +1259,8 @@ def unaryWithDeadlineAndCancellation
     (decode : ByteArray → Except δ Response)
     (request : Request) :
     IO (Except CallError Response) :=
-  Grpc.Internal.blockOnCaller <| channel.unaryWithAsync fun connection configuration =>
-    UnaryCall.unaryCancellable
-      connection { configuration with deadline } (some cancellation.signal)
-      method encode decode request
+  Grpc.Internal.blockOnCaller <|
+    channel.unaryAsync method encode decode request (.ofPolicy deadline (some cancellation))
 
 /-- Run a cancellable unary RPC with the channel's default deadline. -/
 def unaryWithCancellation
@@ -4414,314 +4446,180 @@ private def withLease
 
 private inductive InvocationCancellationOutcome where
   | disarmed
-  | deadline
-  | ownerCancelled
+  | stopped (reason : CancellationReason)
   | monitorFailed
-deriving BEq, Repr
 
-private abbrev InvocationCancellationTask :=
-  Task (Except IO.Error InvocationCancellationOutcome)
+private def InvocationCancellationOutcome.signal
+    (outcome : InvocationCancellationOutcome) (child : Cancellation) : BaseIO Unit := do
+  match outcome with
+  | .disarmed => pure ()
+  | .stopped reason => discard <| child.cancelWith reason
+  | .monitorFailed => child.cancel
+
+private def stoppedError : CancellationReason → CallError
+  | .deadline => .localDeadlineExceeded
+  | _ => .ownerCancelled
 
 private inductive InvocationGatePhase where
   | pending
   | started
-  | completed
-  | cancelled (outcome : InvocationCancellationOutcome)
-deriving BEq, Repr
+  | settled (outcome : InvocationCancellationOutcome)
 
-/--
-The authoritative linearization for one absolute invocation.  `started` means
-the exact transport start was admitted while the optional owner token was
-locked and still active; `cancelled` means no later start may be admitted; and
-`completed` was likewise published before owner cancellation. Deadline-only
-transitions take this mutex directly; owner-sensitive transitions use the
-fixed token-then-gate lock order.
--/
+/-- A single mutex serializes start, monitor selection and completion.
+While holding it, sample the read-only owner and absolute clock directly.
+An active observation linearizes before any later cancellation. The monitor
+never delivers a callback or awaits a selector under the gate. -/
 private structure InvocationGate where
   absoluteDeadline : MonoInstantNs
+  ownerCancellation : Option CancellationSignal
   phase : Std.Mutex InvocationGatePhase
 
-private def InvocationGate.cancel
-    (gate : InvocationGate)
-    (candidate : InvocationCancellationOutcome) :
-    IO InvocationCancellationOutcome :=
+private def InvocationGate.scope (gate : InvocationGate) : CallScope :=
+  { deadline := some gate.absoluteDeadline, cancellation := gate.ownerCancellation }
+
+private def InvocationGate.cancel (gate : InvocationGate)
+    (candidate : InvocationCancellationOutcome) : BaseIO InvocationCancellationOutcome :=
   gate.phase.atomically do
     match ← get with
-    | .completed => pure .disarmed
-    | .cancelled outcome => pure outcome
+    | .settled outcome => return outcome
     | .pending | .started =>
-        set (InvocationGatePhase.cancelled candidate)
-        pure candidate
+      set (InvocationGatePhase.settled candidate)
+      return candidate
 
-private def InvocationGate.observe
-    (gate : InvocationGate) : IO InvocationCancellationOutcome :=
-  gate.phase.atomically do
-    match ← get with
-    | .completed => pure .disarmed
-    | .cancelled outcome => pure outcome
-    | .pending | .started => pure .monitorFailed
-
-/--
-Atomically admit the one transport start and return its original absolute
-deadline. A delayed monitor cannot admit a call after wall-clock expiry because
-the same mutex transaction checks the absolute monotonic deadline. When an
-owner token exists, `InvocationBudget.claimStart` calls this while holding that
-token's active-state lock.
--/
-private def InvocationGate.claimStart
-    (gate : InvocationGate) :
-    IO (Except InvocationCancellationOutcome MonoInstantNs) :=
+private def InvocationGate.claimStart (gate : InvocationGate) :
+    BaseIO (Except InvocationCancellationOutcome MonoInstantNs) :=
   gate.phase.atomically do
     match ← get with
     | .pending =>
-        let now ← MonoInstantNs.now
-        if gate.absoluteDeadline.expiredAt now then
-          set (InvocationGatePhase.cancelled .deadline)
-          pure (.error .deadline)
-        else
-          set InvocationGatePhase.started
-          pure (.ok gate.absoluteDeadline)
-    | .cancelled outcome => pure (.error outcome)
-    | .started | .completed => pure (.error .monitorFailed)
+      if let some reason ← gate.scope.stopped? then
+        set (InvocationGatePhase.settled (.stopped reason))
+        return .error (.stopped reason)
+      set InvocationGatePhase.started
+      return .ok gate.absoluteDeadline
+    | .settled outcome => return .error outcome
+    | .started =>
+      set (InvocationGatePhase.settled .monitorFailed)
+      return .error .monitorFailed
 
-/--
-Publish action completion against the same deadline/cancellation gate. The
-clock check prevents a scheduler-delayed monitor from allowing a result that
-actually crossed the absolute deadline. Owner-sensitive completion holds the
-same token lock used by transport admission.
--/
-private def InvocationGate.finish
-    (gate : InvocationGate) : IO InvocationCancellationOutcome :=
+private def InvocationGate.finish (gate : InvocationGate) :
+    BaseIO InvocationCancellationOutcome :=
   gate.phase.atomically do
     match ← get with
-    | .cancelled outcome => pure outcome
-    | .completed => pure .monitorFailed
+    | .settled outcome => return outcome
     | .pending | .started =>
-        let now ← MonoInstantNs.now
-        if gate.absoluteDeadline.expiredAt now then
-          set (InvocationGatePhase.cancelled .deadline)
-          pure .deadline
-        else
-          set InvocationGatePhase.completed
-          pure .disarmed
+      let outcome := match ← gate.scope.stopped? with
+        | some reason => InvocationCancellationOutcome.stopped reason
+        | none => .disarmed
+      set (InvocationGatePhase.settled outcome)
+      return outcome
 
-private def ownerOutcome (reason : Option CancellationReason) : InvocationCancellationOutcome :=
-  if reason == some .deadline then .deadline else .ownerCancelled
-
-private def signalOutcome (signal : Cancellation) (outcome : InvocationCancellationOutcome) :
-    BaseIO Unit := do
-  match outcome with
-  | .disarmed => pure ()
-  | .deadline => discard <| signal.cancelWith .deadline
-  | .ownerCancelled | .monitorFailed => signal.cancel
-
-private def runInvocationCancellation
-    (gate : InvocationGate)
-    (signal disarm : Cancellation)
-    (ownerCancellation : Option Cancellation) :
-    IO InvocationCancellationOutcome := do
-  try
-    let mut choices := #[Selectable.case disarm.selector fun _ =>
-      pure InvocationCancellationOutcome.disarmed]
-    if let some owner := ownerCancellation then
-      choices := choices.push <| Selectable.case owner.selector fun reason =>
-        pure (ownerOutcome (some reason))
-    let ready ← Selectable.combine choices
-    let selected ← (Grpc.Internal.selectUntil ready (some gate.absoluteDeadline)).block
-    let candidate := selected.getD .deadline
-    let outcome ← match candidate with
-      | .disarmed => gate.observe
-      | .deadline | .ownerCancelled | .monitorFailed =>
-          gate.cancel candidate
-    signalOutcome signal outcome
-    pure outcome
+/-- The scope selector unregisters both the timer and owner on disarm.
+Only the monitor and the gate can signal the private invocation child. -/
+private def runInvocationCancellation (gate : InvocationGate)
+    (child : Cancellation) (disarm : Grpc.Internal.OneShot Unit) : Async Unit := do
+  let candidate ← try
+    match ← gate.scope.awaitSelector disarm.selector with
+    | .ok () => return
+    | .error reason => pure (InvocationCancellationOutcome.stopped reason)
   catch _ =>
-    -- Fail closed: wake a blocked initializer/call and let the joined monitor
-    -- result distinguish infrastructure failure from a real owner deadline.
-    let outcome ← gate.cancel .monitorFailed
-    signalOutcome signal outcome
-    pure outcome
+    pure .monitorFailed
+  (← gate.cancel candidate).signal child
 
-/-- Exact owner of one absolute invocation budget and its monitor task. -/
 private structure InvocationBudget where
   startedAt : MonoInstantNs
   declaredDeadline : RpcDeadline
-  ownerCancellation : Option Cancellation
+  inheritedDeadline : Option MonoInstantNs
   cancellation : Cancellation
-  disarm : Cancellation
+  disarm : Grpc.Internal.OneShot Unit
   gate : InvocationGate
-  owner : InvocationCancellationTask
+  owner : AsyncTask Unit
 
-private def InvocationBudget.startAt
-    (startedAt : MonoInstantNs)
-    (deadline : RpcDeadline)
-    (ownerCancellation : Option Cancellation) :
-    IO (Except CallError InvocationBudget) := do
-  match ownerCancellation with
-  | some owner =>
-      if let some reason ← owner.signal.reason? then
-        return .error (if reason == .deadline then .localDeadlineExceeded else .ownerCancelled)
-  | none => pure ()
-  let signal ← Cancellation.create
-  let disarm ← Cancellation.create
-  let gate : InvocationGate := {
-    absoluteDeadline := startedAt.add ⟨deadline.seconds * 1_000_000_000⟩
-    phase := ← Std.Mutex.new .pending
-  }
-  let monitor : Except IO.Error InvocationCancellationTask ← try
-    pure (Except.ok (← IO.asTask
-      (runInvocationCancellation gate signal disarm ownerCancellation)
-      Task.Priority.dedicated))
-  catch error =>
-    pure (Except.error error)
-  match monitor with
-  | .error _ => pure (.error .supervisorInvariant)
-  | .ok owner => pure (.ok {
-      startedAt
-      declaredDeadline := deadline
-      ownerCancellation
-      cancellation := signal
-      disarm
-      gate
-      owner
-    })
-
-private def InvocationBudget.start
-    (deadline : RpcDeadline)
-    (ownerCancellation : Option Cancellation) :
-    IO (Except CallError InvocationBudget) := do
-  let startedAt ← try
-    MonoInstantNs.now
+private def InvocationBudget.startAt (startedAt : MonoInstantNs)
+    (deadline : RpcDeadline) (scope : CallScope) :
+    Async (Except CallError InvocationBudget) := do
+  let localLimit := startedAt.add ⟨deadline.seconds * 1_000_000_000⟩
+  let effective := scope.narrowDeadline (some localLimit)
+  if let some reason ← effective.stopped? then return .error (stoppedError reason)
+  try
+    let cancellation ← Cancellation.create
+    let disarm ← Grpc.Internal.OneShot.new
+    let gate : InvocationGate := {
+      absoluteDeadline := effective.deadline.getD localLimit
+      ownerCancellation := scope.cancellation
+      phase := ← Std.Mutex.new .pending
+    }
+    let owner ← Async.toIO (runInvocationCancellation gate cancellation disarm)
+    return .ok { startedAt, declaredDeadline := deadline, inheritedDeadline := scope.deadline
+                 cancellation, disarm, gate, owner }
   catch _ =>
     return .error .supervisorInvariant
-  InvocationBudget.startAt startedAt deadline ownerCancellation
 
-/--
-Claim the transport start for this invocation.  `none` is intentionally mapped
-to the inner adapter's `ownerCancelled`; `finish` below restores the exact
-deadline/owner/monitor provenance from the authoritative gate.
--/
-private def InvocationBudget.claimStart
-    (budget : InvocationBudget) : IO (Option MonoInstantNs) := do
-  let admitted ← try
-    match budget.ownerCancellation with
-    | none => budget.gate.claimStart
-    | some owner =>
-        match ← owner.linearizeIfActive budget.gate.claimStart with
-        | some admitted => pure admitted
-        | none => pure (.error (ownerOutcome (← owner.signal.reason?)))
-  catch _ =>
-    pure (.error .monitorFailed)
-  match admitted with
-  | .ok instant => pure (some instant)
-  | .error candidate =>
-      let outcome ← budget.gate.cancel candidate
-      signalOutcome budget.cancellation outcome
-      pure none
+/-- The permit transfers the original instant directly to UnaryCall.
+A rejected start is classified from the authoritative gate at finish. -/
+private def InvocationBudget.claimStart (budget : InvocationBudget) : IO (Option MonoInstantNs) := do
+  match ← budget.gate.claimStart with
+  | .ok instant => return some instant
+  | .error outcome =>
+    outcome.signal budget.cancellation
+    return none
 
-private def InvocationBudget.finishCore
-    (budget : InvocationBudget)
-    (result : Except CallError Response) :
-    IO (Except CallError Response) := do
-  let completion ← try
-    match budget.ownerCancellation with
-    | none => budget.gate.finish
-    | some owner =>
-        match ← owner.linearizeIfActive budget.gate.finish with
-        | some outcome => pure outcome
-        | none => budget.gate.cancel (ownerOutcome (← owner.signal.reason?))
-  catch _ =>
-    budget.gate.cancel .monitorFailed
-  signalOutcome budget.cancellation completion
-  budget.disarm.cancel
-  let monitorFailed ← match ← IO.wait budget.owner with
-    | .error _ => pure true
-    | .ok _ => pure false
-  let outcome ← if monitorFailed then
-      pure InvocationCancellationOutcome.monitorFailed
-    else
-      budget.gate.observe
+/-- Seal the gate before notifying observers. Disarm and join even on
+setup failure or an unused generation budget. An already settled peer
+result and evidence of failed cleanup or actions remain authoritative. -/
+private def InvocationBudget.finish (budget : InvocationBudget)
+    (result : Except CallError Response) : Async (Except CallError Response) := do
+  let outcome ← budget.gate.finish
+  outcome.signal budget.cancellation
+  discard <| budget.disarm.resolve ()
+  let joined ← Async.ofTask budget.owner
   match result with
-  | .error .cleanupUncertain => pure (.error .cleanupUncertain)
-  | .error .supervisorInvariant => pure (.error .supervisorInvariant)
-  | .error (.rpc status statusDetails) =>
-      pure (.error (.rpc status statusDetails))
-  | .error .callActionFailed => pure (.error .callActionFailed)
-  | .error .actionFailed => pure (.error .actionFailed)
-  | result =>
-      match outcome with
-      | .disarmed => pure result
-      | .deadline => pure (.error .localDeadlineExceeded)
-      | .ownerCancelled => pure (.error .ownerCancelled)
-      | .monitorFailed => pure (.error .supervisorInvariant)
+  | .error .cleanupUncertain | .error .supervisorInvariant | .error (.rpc _ _)
+  | .error .callActionFailed | .error .actionFailed => return result
+  | _ =>
+    if let .error _ := joined then return .error .supervisorInvariant
+    match outcome with
+    | .disarmed => return result
+    | .stopped reason => return .error (stoppedError reason)
+    | .monitorFailed => return .error .supervisorInvariant
 
-/--
-Finalization is a non-throwing ownership boundary.  Even an unexpected local
-effect failure publishes cancellation to both waiters and joins the exact
-monitor task before reporting a supervisor invariant.
--/
-private def InvocationBudget.finish
-    (budget : InvocationBudget)
-    (result : Except CallError Response) :
-    IO (Except CallError Response) := do
-  try
-    budget.finishCore result
-  catch _ =>
-    try budget.cancellation.cancel catch _ => pure ()
-    try budget.disarm.cancel catch _ => pure ()
-    try discard <| IO.wait budget.owner catch _ => pure ()
-    pure (.error .supervisorInvariant)
-
-/--
-Own one absolute invocation budget from before lazy initialization through the
-exact call and lease release. Native setup remains independently staged if it
-cannot observe cancellation; expiration returns without erasing that task.
--/
-private def withInvocationDeadline
-    (shared : ManagedChannel Resource)
-    (deadline : RpcDeadline)
-    (ownerCancellation : Option Cancellation)
+/-- Classify a finished call before retiring its generation. A failure
+before reaching the action still owns and joins the same monitor. -/
+private def withInvocationDeadline (shared : ManagedChannel Resource)
+    (options : InvocationOptions)
     (action : Subchannel Resource → InvocationBudget →
       Async (Except CallError Response)) : Async (Except CallError Response) := do
-  let actionFinished ← try
-    IO.mkRef false
-  catch _ =>
-    return .error .supervisorInvariant
-  let budget ← match ← InvocationBudget.start deadline ownerCancellation with
+  let startedAt ← MonoInstantNs.now
+  let deadline := options.deadline.getD shared.configuration.deadline
+  let finished ← IO.mkRef false
+  let budget ← match ← InvocationBudget.startAt startedAt deadline options.scope with
     | .error error => return .error error
     | .ok budget => pure budget
-  let result ← shared.withLease do
-    let result ← shared.useGeneration (cancellation := some budget.cancellation.signal)
+  let result ← try
+    shared.withLease <| shared.useGeneration (cancellation := some budget.cancellation.signal)
       fun generation => do
-        let raw : Except CallError Response ← try
-          action generation budget
-        catch _ =>
-          pure (.error .actionFailed)
+        let raw ← try action generation budget catch _ => pure (.error .actionFailed)
         let classified ← budget.finish raw
-        actionFinished.set true
+        finished.set true
         pure classified
-    pure result
-  if ← actionFinished.get then
-    pure result
-  else
-    budget.finish result
+  catch _ =>
+    pure (.error .supervisorInvariant)
+  if ← finished.get then return result
+  budget.finish result
 
-/-- Issue one exact typed call using an already-owned absolute budget. -/
-private def unaryWithBudget
-    (channel : Subchannel Grpc.Client.Connection)
-    (budget : InvocationBudget)
-    (deadline : RpcDeadline)
+/-- One transport adapter for ordinary and generation-pinned invocations.
+The private child wakes suspended work. The original owner is also checked
+at stream admission even if the monitor continuation has not run yet. -/
+private def InvocationBudget.invoke (budget : InvocationBudget)
+    (connection : Grpc.Client.Connection) (configuration : ManagedChannel.Config)
     (method : Grpc.MethodName)
     (encode : Request → Except ε ByteArray)
     (decode : ByteArray → Except δ Response)
-    (request : Request) :
-    Async (Except CallError Response) :=
-  channel.unaryWithDeferredAsync fun connection configuration =>
-    UnaryCall.unaryCancellableWithPermit connection
-      { configuration with deadline } budget.cancellation.signal budget.claimStart
-      method encode decode request (budget.ownerCancellation.map (·.signal))
+    (request : Request) : Async (Except UnaryCall.Error Response) :=
+  UnaryCall.unaryCancellableWithPermit connection
+    { configuration with deadline := budget.declaredDeadline }
+    budget.cancellation.signal budget.claimStart
+    method encode decode request budget.gate.ownerCancellation
 
-/-- Runtime phase of one exact-generation callback capability. -/
 private inductive GenerationScopePhase where
   | open
   | draining
@@ -4743,6 +4641,9 @@ private structure GenerationScopeState where
   phase : GenerationScopePhase := .open
   nextTicket : Nat := 0
   active : List GenerationInvocationTicket := []
+  /-- The most recent admission turn. Its predecessors form a finite FIFO.
+  Closing snapshots the tail and seals the queue in the same transaction. -/
+  admissionTail : Option (Task (Option Unit)) := none
   retirement : Option CallError := none
 
 private structure GenerationScope where
@@ -4805,58 +4706,61 @@ private def release
       if becameDrained then scope.drained.resolve ()
       pure true
 
-/--
-Close admission at callback return, join every admitted invocation, then make
-the escaped capability permanently inert. The sticky retirement result is
-returned only after its reporting invocation has released its exact ticket.
--/
-private def closeAndDrain
-    (scope : GenerationScope) : IO (Except CallError (Option CallError)) := do
-  let transition : Except Unit Bool ← scope.state.atomically do
-    let current ← get
-    match current.phase with
-    | .open =>
-        set { current with phase := .draining }
-        pure (.ok current.active.isEmpty)
-    | .draining | .closed => pure (.error ())
-  let .ok alreadyDrained := transition
-    | return .error .supervisorInvariant
-  if alreadyDrained then scope.drained.resolve ()
-  let some () ← IO.wait scope.drained.result?
-    | return .error .supervisorInvariant
-  scope.state.atomically do
-    let current ← get
-    if current.phase != .draining || !current.active.isEmpty then
-      pure (.error .supervisorInvariant)
-    else
-      set { current with phase := .closed }
-      pure (.ok current.retirement)
-
-end GenerationScope
-
-/-- Setup budget plus whether the callback declared its exact first policy. -/
-private structure PreparedInvocationBudget where
-  budget : InvocationBudget
-  exactPolicy : Bool
-
-/-- Serialize the policy decision without holding a mutex across a
-suspended callback. The tail holds only a completion task, never a resource.
-A task passed to the next caller is resolved on every exit. -/
-private structure AdmissionQueue where
-  tail : IO.Ref (Option (Task (Option Unit)))
-
-private def AdmissionQueue.create : BaseIO AdmissionQueue := do
-  return ⟨← IO.mkRef none⟩
-
-private def AdmissionQueue.withTurn (queue : AdmissionQueue) (body : Async α) : Async α := do
+/-- Reserve a decision turn without holding a mutex across a wait, a hook
+or budget settlement. The ticket for resource access is still checked
+separately after the turn's policy decision. -/
+private def withTurn (scope : GenerationScope) (body : Async (Except CallError α)) :
+    Async (Except CallError α) := do
   let released ← IO.Promise.new (α := Unit)
-  let previous ← queue.tail.swap (some released.result?)
+  let turn ← scope.state.atomically (m := IO) do
+    let current ← get
+    if current.phase != .open then return none
+    set { current with admissionTail := some released.result? }
+    return some current.admissionTail
+  let some previous := turn | return .error .scopeClosed
   try
     if let some task := previous then
       unless ← IO.hasFinished task do discard <| Async.ofTask task
     body
   finally
     released.resolve ()
+
+/-- Revoke new turns, settle any pending decisions and join all admitted
+invocations before releasing the exact connection lease. -/
+private def closeAndDrain
+    (scope : GenerationScope) : Async (Except CallError (Option CallError)) := do
+  let transition ← scope.state.atomically (m := IO) do
+    let current ← get
+    if current.phase != .open then return none
+    set { current with phase := .draining, admissionTail := none }
+    return some (current.active.isEmpty, current.admissionTail)
+  let some (alreadyDrained, tail) := transition | return .error .supervisorInvariant
+  if alreadyDrained then scope.drained.resolve ()
+  let decisionsSettled ← match tail with
+    | none => pure true
+    | some task => Option.isSome <$> Async.ofTask task
+  -- Even a dropped admission promise cannot discharge active call tickets.
+  let some () ← Async.ofTask scope.drained.result? | return .error .supervisorInvariant
+  scope.state.atomically (m := IO) do
+    let current ← get
+    if !decisionsSettled || current.phase != .draining || !current.active.isEmpty then
+      return .error .supervisorInvariant
+    set { current with phase := .closed }
+    return .ok current.retirement
+
+end GenerationScope
+
+private structure PreparedInvocationBudget where
+  budget : InvocationBudget
+  exactPolicy : Bool
+
+private def takePreparedBudget
+    (prepared : Std.Mutex (Option PreparedInvocationBudget)) :
+    BaseIO (Option PreparedInvocationBudget) :=
+  prepared.atomically do
+    let current ← get
+    set (none : Option PreparedInvocationBudget)
+    return current
 
 /--
 One exact connected generation retained for the whole scope of a compound
@@ -4871,8 +4775,6 @@ structure Generation (Resource : Type) where
   private resource : Resource
   private configuration : ManagedChannel.Config
   private scope : GenerationScope
-  /-- Serializes first-budget selection with authoritative scope admission. -/
-  private admission : AdmissionQueue
   private beforeScopeAdmission : Async Unit
   /--
   The setup budget is consumed by exactly the first admitted invocation.  It
@@ -4886,192 +4788,93 @@ private structure AdmittedInvocation where
   ticket : GenerationInvocationTicket
   budget : InvocationBudget
 
-private def takeBudget
-    (generation : Generation Resource)
-    (requestedAt : MonoInstantNs)
-    (deadline : RpcDeadline)
-    (cancellation : Option Cancellation) :
-    IO (Except CallError InvocationBudget) := do
-  let prepared ← generation.firstBudget.atomically do
+private def takeBudget (generation : Generation Resource)
+    (requestedAt : MonoInstantNs) (options : InvocationOptions) :
+    Async (Except CallError InvocationBudget) := do
+  let deadline := options.deadline.getD generation.configuration.deadline
+  let some prepared ← takePreparedBudget generation.firstBudget
+    | return ← InvocationBudget.startAt requestedAt deadline options.scope
+  let budget := prepared.budget
+  let sameCancellation ← match budget.gate.ownerCancellation, options.scope.cancellation with
+    | none, none => pure true
+    | some left, some right => left.same right
+    | _, _ => pure false
+  if budget.declaredDeadline == deadline &&
+      budget.inheritedDeadline == options.scope.deadline && sameCancellation then
+    return .ok budget
+  if prepared.exactPolicy then
+    return ← budget.finish (.error .supervisorInvariant)
+  -- A default setup policy may transfer once. The replacement still
+  -- charges the full time spent in initialization and in the callback.
+  match ← budget.finish (.ok () : Except CallError Unit) with
+  | .error error => return .error error
+  | .ok () => InvocationBudget.startAt budget.startedAt deadline options.scope
+
+/-- Commit sticky failure before yielding the admission turn, including
+when the enclosing callback returned during the policy decision. -/
+private def rejectAdmission (generation : Generation Resource)
+    (error : CallError) : IO (Except CallError AdmittedInvocation) :=
+  generation.scope.state.atomically do
     let current ← get
-    set (none : Option PreparedInvocationBudget)
-    pure current
-  match prepared with
-  | some prepared =>
-      let budget := prepared.budget
-      let sameCancellation ← match budget.ownerCancellation, cancellation with
-        | none, none => pure true
-        | some left, some right => left.same right
-        | _, _ => pure false
-      if budget.declaredDeadline == deadline && sameCancellation then
-        pure (.ok budget)
-      else if prepared.exactPolicy then
-        match ← budget.finish
-            (.error .supervisorInvariant : Except CallError Unit) with
-        | .error error => pure (.error error)
-        | .ok () => pure (.error .supervisorInvariant)
-      else
-        -- The setup owner starts with the channel's default cap because the
-        -- callback has not yet supplied its first call policy.  Transfer it
-        -- exactly once into that policy without restarting time: a longer,
-        -- shorter, or cancellable first call remains anchored at setup entry.
-        match ← budget.finish (.ok () : Except CallError Unit) with
-        | .error error => pure (.error error)
-        | .ok () =>
-            InvocationBudget.startAt budget.startedAt deadline cancellation
-  | none => InvocationBudget.startAt requestedAt deadline cancellation
+    let retirement := mergeRetirement current.retirement (.error error : Except CallError Unit)
+    set { current with retirement }
+    return .error (retirement.getD error)
 
-private def rejectAdmission
-    (generation : Generation Resource)
-    (error : CallError) : IO (Except CallError AdmittedInvocation) := do
-  match ← generation.scope.acquire with
-  | .error scopeError => pure (.error scopeError)
-  | .ok ticket =>
-      if ← generation.scope.release ticket
-          (.error error : Except CallError Unit) then
-        pure (.error error)
-      else
-        pure (.error .supervisorInvariant)
-
-private def admitAt
-    (generation : Generation Resource)
-    (requestedAt : Except CallError MonoInstantNs)
-    (deadline : RpcDeadline)
-    (cancellation : Option Cancellation) :
+private def admitAt (generation : Generation Resource)
+    (requestedAt : MonoInstantNs) (options : InvocationOptions) :
     Async (Except CallError AdmittedInvocation) :=
-  generation.admission.withTurn do
-    let .ok requestedAt := requestedAt
-      | return ← generation.rejectAdmission .supervisorInvariant
-    let selected ← generation.takeBudget requestedAt deadline cancellation
-    let hookSucceeded ← try
+  generation.scope.withTurn do
+    let selected ← generation.takeBudget requestedAt options
+    try
       generation.beforeScopeAdmission
-      pure true
     catch _ =>
-      pure false
-    if !hookSucceeded then
-      let error ← match selected with
-        | .error _ => pure CallError.supervisorInvariant
-        | .ok budget =>
-            match ← budget.finish
-                (.error .supervisorInvariant : Except CallError Unit) with
-            | .error error => pure error
-            | .ok () => pure .supervisorInvariant
-      generation.rejectAdmission error
-    else match selected with
-    | .error budgetError =>
-        -- Publish a policy/setup invariant to the sticky generation state
-        -- before a concurrent invocation may select another budget.
-        generation.rejectAdmission budgetError
+      if let .ok budget := selected then
+        discard <| budget.finish (.error .supervisorInvariant : Except CallError Unit)
+      return ← generation.rejectAdmission .supervisorInvariant
+    match selected with
+    | .error error => generation.rejectAdmission error
     | .ok budget =>
-        match ← generation.scope.acquire with
-        | .ok ticket => pure (.ok { ticket, budget })
-        | .error error =>
-            match ← budget.finish (.error error : Except CallError Unit) with
-            | .error classified => pure (.error classified)
-            | .ok () => pure (.error .supervisorInvariant)
+      match ← generation.scope.acquire with
+      | .ok ticket => return .ok { ticket, budget }
+      | .error error => budget.finish (.error error)
 
-private def admit
-    (generation : Generation Resource)
-    (deadline : RpcDeadline)
-    (cancellation : Option Cancellation) :
-    Async (Except CallError AdmittedInvocation) := do
-  -- Queueing behind the serialized first-policy decision consumes this
-  -- invocation's own budget and observes its owner cancellation.
-  let requestedAt ← try
-    pure (Except.ok (← MonoInstantNs.now) : Except CallError MonoInstantNs)
-  catch _ =>
-    pure (.error .supervisorInvariant)
-  generation.admitAt requestedAt deadline cancellation
-
-/--
-Finish the absolute budget before publishing the invocation result to the
-generation scope. Thus deadline provenance and monitor failures participate in
-the same retirement decision as transport errors. Scope admission failure is
-still used to disarm/join the budget before returning.
--/
-private def invokeAdmitted
-    (generation : Generation Resource)
-    (admitted : AdmittedInvocation)
-    (action : Async (Except CallError Response)) :
+private def invokeAt (generation : Generation Resource)
+    (requestedAt : MonoInstantNs) (options : InvocationOptions)
+    (action : InvocationBudget → Async (Except CallError Response)) :
     Async (Except CallError Response) := do
-  let raw : Except CallError Response ← try
-    action
-  catch _ =>
-    pure (.error .actionFailed)
+  let admitted ← match ← generation.admitAt requestedAt options with
+    | .error error => return .error error
+    | .ok admitted => pure admitted
+  let raw ← try action admitted.budget catch _ => pure (.error .actionFailed)
   let result ← admitted.budget.finish raw
-  if ← generation.scope.release admitted.ticket result then
-    pure result
-  else
-    pure (.error .supervisorInvariant)
+  if ← generation.scope.release admitted.ticket result then return result
+  return .error .supervisorInvariant
 
-private def invokeWithPolicy
-    (generation : Generation Resource)
-    (deadline : RpcDeadline)
-    (cancellation : Option Cancellation)
-    (action :
-      Resource → ManagedChannel.Config →
-        IO (Except UnaryCall.Error Response)) :
-    IO (Except CallError Response) := Grpc.Internal.blockOnCaller do
-  let admitted ← match ← generation.admit deadline cancellation with
-    | .error error => return .error error
-    | .ok admitted => pure admitted
-  generation.invokeAdmitted admitted do
-    match ← admitted.budget.claimStart with
-    | none => pure (.error .ownerCancelled)
-    | some _ =>
-        pure ((← action generation.resource generation.configuration)
-          |>.mapError mapCallError)
+/-- Issue one typed unary call on this exact generation. Waiting for an
+admission turn consumes the invocation deadline. -/
+def invokeAsync
+    (generation : Generation Grpc.Client.Connection)
+    (method : Grpc.MethodName)
+    (encode : Request → Except ε ByteArray)
+    (decode : ByteArray → Except δ Response)
+    (request : Request) (options : InvocationOptions := {}) :
+    Async (Except CallError Response) := do
+  generation.invokeAt (← MonoInstantNs.now) options fun budget => do
+    let result ← budget.invoke generation.resource generation.configuration
+      method encode decode request
+    return result.mapError mapCallError
 
-/-- Deterministic test seam with an already-captured invocation timestamp. -/
-private def invokeWithPolicyAt
-    (generation : Generation Resource)
-    (requestedAt : MonoInstantNs)
-    (deadline : RpcDeadline)
-    (cancellation : Option Cancellation)
-    (action :
-      Resource → ManagedChannel.Config →
-        IO (Except UnaryCall.Error Response)) :
-    IO (Except CallError Response) := Grpc.Internal.blockOnCaller do
-  let admitted ← match ←
-      generation.admitAt (.ok requestedAt) deadline cancellation with
-    | .error error => return .error error
-    | .ok admitted => pure admitted
-  generation.invokeAdmitted admitted do
-    match ← admitted.budget.claimStart with
-    | none => pure (.error .ownerCancelled)
-    | some _ =>
-        pure ((← action generation.resource generation.configuration)
-          |>.mapError mapCallError)
-
-private def invokeWith
-    (generation : Generation Resource)
-    (action :
-      Resource → ManagedChannel.Config →
-        IO (Except UnaryCall.Error Response)) :
-    IO (Except CallError Response) :=
-  generation.invokeWithPolicy generation.configuration.deadline none action
-
-/-- Issue one typed unary call on the exact retained generation. -/
+/-- Synchronous boundary for an existing generation callback. -/
 def invoke
     (generation : Generation Grpc.Client.Connection)
     (method : Grpc.MethodName)
-    (encode : Request → Except EncodeError ByteArray)
-    (decode : ByteArray → Except DecodeError Response)
+    (encode : Request → Except ε ByteArray)
+    (decode : ByteArray → Except δ Response)
     (deadline : Option RpcDeadline)
     (cancellation : Option Cancellation)
     (request : Request) : IO (Except CallError Response) :=
-  Grpc.Internal.blockOnCaller do
-    let effectiveDeadline := deadline.getD generation.configuration.deadline
-    let admitted ← match ← generation.admit effectiveDeadline cancellation with
-      | .error error => return .error error
-      | .ok admitted => pure admitted
-    generation.invokeAdmitted admitted do
-      let call ← UnaryCall.unaryCancellableWithPermit
-        generation.resource { generation.configuration with
-          deadline := effectiveDeadline }
-        admitted.budget.cancellation.signal admitted.budget.claimStart
-        method encode decode request (admitted.budget.ownerCancellation.map (·.signal))
-      pure (call.mapError mapCallError)
+  Grpc.Internal.blockOnCaller <| generation.invokeAsync method encode decode request
+    { deadline, scope := { cancellation := cancellation.map (·.signal) } }
 
 end Generation
 
@@ -5081,92 +4884,86 @@ enclosing result before its current supervisor scope is released.
 -/
 private def finishPreparedBudget
     (prepared : Std.Mutex (Option PreparedInvocationBudget))
-    (result : Except CallError Response) :
-    IO (Except CallError Response) := do
-  let leftover ← prepared.atomically do
-    let current ← get
-    set (none : Option PreparedInvocationBudget)
-    pure current
-  match leftover with
+    (result : Except CallError Response) : Async (Except CallError Response) := do
+  match ← takePreparedBudget prepared with
   | some prepared => prepared.budget.finish result
   | none => pure result
 
-/--
-Implementation shared by the legacy default-policy scope and the explicit
-first-policy scope.
--/
-private def withGenerationUsingPolicy
-    (shared : ManagedChannel Resource)
-    (deadline : RpcDeadline)
-    (cancellation : Option Cancellation)
-    (exactPolicy : Bool)
-    (action : Generation Resource →
-      IO (Except CallError Response)) : Async (Except CallError Response) := do
-  let budget ← match ← InvocationBudget.start deadline cancellation with
+private def runGeneration (shared : ManagedChannel Resource)
+    (connected : Subchannel Resource)
+    (prepared : Std.Mutex (Option PreparedInvocationBudget))
+    (action : Generation Resource → Async (Except CallError Response)) :
+    Async (Except CallError Response) := do
+  match ← connected.owner.withResourceCheckedDeferredAsync fun resource => do
+      let scope ← GenerationScope.create
+      let generation := Generation.mk resource connected.configuration
+        scope shared.dependencies.beforeGenerationScopeAdmission prepared
+      let callback ← try action generation catch _ => pure (.error .actionFailed)
+      let result := match ← scope.closeAndDrain with
+        | .error error => mergeRetirementResult (some error) callback
+        | .ok retirement => mergeRetirementResult retirement callback
+      match ← finishPreparedBudget prepared result with
+      | .error .cleanupUncertain => pure .cleanupUncertain
+      | result => pure (.release result) with
+  | .error error => pure (.error (mapUseError error))
+  | .ok result => pure result
+
+private def withGenerationUsingPolicy (shared : ManagedChannel Resource)
+    (options : InvocationOptions) (exactPolicy : Bool)
+    (action : Generation Resource → Async (Except CallError Response)) :
+    Async (Except CallError Response) := do
+  let startedAt ← MonoInstantNs.now
+  let deadline := options.deadline.getD shared.configuration.deadline
+  let budget ← match ← InvocationBudget.startAt startedAt deadline options.scope with
     | .error error => return .error error
     | .ok budget => pure budget
   let prepared ← try
     Std.Mutex.new (some { budget, exactPolicy })
   catch _ =>
     return ← budget.finish (.error .supervisorInvariant)
-  let result ← shared.withLease do
-    let result ←
-    shared.useGeneration (cancellation := some budget.cancellation.signal) fun connected => do
-      match ← connected.owner.withResourceCheckedDeferredAsync fun resource => do
-          let scope ← GenerationScope.create
-          let admission ← AdmissionQueue.create
-          let generation := Generation.mk resource connected.configuration
-            scope admission shared.dependencies.beforeGenerationScopeAdmission
-            prepared
-          let callback : Except CallError Response ← try
-            action generation
-          catch _ =>
-            pure (.error .actionFailed)
-          let drained ← scope.closeAndDrain
-          let result := match drained with
-            | .error error => mergeRetirementResult (some error) callback
-            | .ok retirement => mergeRetirementResult retirement callback
-          let result ← finishPreparedBudget prepared result
-          match result with
-          | .error .cleanupUncertain => pure .cleanupUncertain
-          | result => pure (.release result) with
-      | Except.error error => pure (Except.error (mapUseError error))
-      | Except.ok result => pure result
-    finishPreparedBudget prepared result
+  -- Each enclosing owner takes the budget only if the nested operation
+  -- could not run. This covers failed initialization and rejected leases.
+  let result ← try
+    shared.withLease do
+      let result ← shared.useGeneration (cancellation := some budget.cancellation.signal)
+        fun connected => shared.runGeneration connected prepared action
+      finishPreparedBudget prepared result
+  catch _ =>
+    pure (.error .supervisorInvariant)
   finishPreparedBudget prepared result
 
-/--
-Run a compound action while retaining one exact connection generation, with
-an explicitly declared policy governing setup and the first invocation from
-the same monotonic start.  That first invocation must present the same
-deadline and cancellation capability; a mismatch is a sticky supervisor
-invariant and never reaches the transport.
--/
+/-- Setup and the first invocation share a clock, relative deadline,
+inherited instant and signal identity. A mismatch is a sticky supervisor
+invariant. Further invocations supply independent policies. -/
+def withGenerationWithFirstPolicyAsync (shared : ManagedChannel Resource)
+    (options : InvocationOptions)
+    (action : Generation Resource → Async (Except CallError Response)) :
+    Async (Except CallError Response) :=
+  shared.withGenerationUsingPolicy options true action
+
+/-- Hold one connection lease through the callback and all admitted calls.
+The default setup budget transfers to the first invocation from setup entry.
+Use `withGenerationWithFirstPolicyAsync` to propagate a scope during setup. -/
+def withGenerationAsync (shared : ManagedChannel Resource)
+    (action : Generation Resource → Async (Except CallError Response)) :
+    Async (Except CallError Response) :=
+  shared.withGenerationUsingPolicy {} false action
+
 def withGenerationWithFirstPolicy
     (shared : ManagedChannel Resource)
     (deadline : RpcDeadline)
     (cancellation : Option Cancellation)
-    (action : Generation Resource →
-      IO (Except CallError Response)) : IO (Except CallError Response) :=
-  Grpc.Internal.blockOnCaller <| shared.withGenerationUsingPolicy deadline cancellation true action
+    (action : Generation Resource → IO (Except CallError Response)) :
+    IO (Except CallError Response) :=
+  Grpc.Internal.blockOnCaller <|
+    shared.withGenerationWithFirstPolicyAsync (.ofPolicy deadline cancellation)
+      fun generation => do action generation
 
-/--
-Run a compound action while retaining both the shared call lease and the exact
-inner connection-generation lease.  Setup uses the channel default policy.
-If the callback's first invocation selects another policy, its clock is
-transferred without restarting, but cancellation selected only inside the
-callback cannot retroactively govern setup.  Callers requiring that stronger
-contract use `withGenerationWithFirstPolicy`.
-
-Any transport-class error returned by the action is still visible to
-`useGeneration`, so retirement semantics are unchanged and the ambiguous call
-is never replayed.
--/
-def withGeneration
-    (shared : ManagedChannel Resource)
-    (action : Generation Resource →
-      IO (Except CallError Response)) : IO (Except CallError Response) :=
-  Grpc.Internal.blockOnCaller <| shared.withGenerationUsingPolicy shared.configuration.deadline none false action
+def withGeneration (shared : ManagedChannel Resource)
+    (action : Generation Resource → IO (Except CallError Response)) :
+    IO (Except CallError Response) :=
+  Grpc.Internal.blockOnCaller <| shared.withGenerationAsync fun generation => do
+    action generation
 
 /-! Generic resource access exists only in an explicitly named test surface. -/
 
@@ -5810,7 +5607,7 @@ def unaryWithInvocationDeadline
     (deadline : RpcDeadline)
     (action : Resource → ManagedChannel.Config → Async (Except UnaryCall.Error Response)) :
     IO (Except CallError Response) :=
-  Grpc.Internal.blockOnCaller <| shared.withInvocationDeadline deadline none fun generation _ =>
+  Grpc.Internal.blockOnCaller <| shared.withInvocationDeadline (.ofPolicy deadline) fun generation _ =>
     generation.unaryWithDeferredAsync action
 
 /--
@@ -5825,7 +5622,7 @@ def unaryWithInvocationPermit
       Resource → ManagedChannel.Config → IO (Option MonoInstantNs) →
         IO (Except UnaryCall.Error Response)) :
     IO (Except CallError Response) :=
-  Grpc.Internal.blockOnCaller <| shared.withInvocationDeadline deadline none fun generation budget =>
+  Grpc.Internal.blockOnCaller <| shared.withInvocationDeadline (.ofPolicy deadline) fun generation budget =>
     Subchannel.unaryWithDeferred generation fun resource configuration =>
       action resource configuration budget.claimStart
 
@@ -5838,7 +5635,7 @@ def unaryWithInvocationDeadlineAndCancellation
       Resource → ManagedChannel.Config →
         IO (Except UnaryCall.Error Response)) :
     IO (Except CallError Response) :=
-  Grpc.Internal.blockOnCaller <| shared.withInvocationDeadline deadline (some cancellation)
+  Grpc.Internal.blockOnCaller <| shared.withInvocationDeadline (.ofPolicy deadline (some cancellation))
     fun generation _ =>
       Subchannel.unaryWithDeferred generation action
 
@@ -5865,18 +5662,35 @@ structure GenerationInvoker (Resource InvocationResponse : Type) where
         IO (Except UnaryCall.Error InvocationResponse)) →
       IO (Except CallError InvocationResponse)
 
+/-- Deterministic resource action using the production admission, permit
+and monitor. A supplied timestamp also charges time spent waiting to enter. -/
+def invokeAsync (generation : Generation Resource) (options : InvocationOptions)
+    (action : Resource → ManagedChannel.Config → Async (Except UnaryCall.Error Response))
+    (requestedAt : Option MonoInstantNs := none) :
+    Async (Except CallError Response) := do
+  generation.invokeAt (requestedAt.getD (← MonoInstantNs.now)) options fun budget => do
+    let some _ ← budget.claimStart | return .error .ownerCancelled
+    return (← action generation.resource generation.configuration).mapError mapCallError
+
+private def invokeWith (generation : Generation Resource) (options : InvocationOptions)
+    (requestedAt : Option MonoInstantNs)
+    (action : Resource → ManagedChannel.Config → IO (Except UnaryCall.Error Response)) :
+    IO (Except CallError Response) :=
+  Grpc.Internal.blockOnCaller <| invokeAsync generation options
+    (fun resource configuration => do action resource configuration) requestedAt
+
 private def generationInvoker
     (generation : Generation Resource) :
     GenerationInvoker Resource InvocationResponse := {
-  invoke := generation.invokeWith
+  invoke := invokeWith generation {} none
   invokeWithDeadline := fun deadline =>
-    generation.invokeWithPolicy deadline none
-  invokeWithPolicy := generation.invokeWithPolicy
+    invokeWith generation (.ofPolicy deadline) none
+  invokeWithPolicy := fun deadline cancellation =>
+    invokeWith generation (.ofPolicy deadline cancellation) none
   invokeWithDeadlineAt := fun requestedAt deadline =>
-    generation.invokeWithPolicyAt requestedAt deadline none
+    invokeWith generation (.ofPolicy deadline) (some requestedAt)
 }
 
-/-- Exercise an exact-generation scope without exposing its production type. -/
 def withGeneration
     (shared : ManagedChannel Resource)
     (action : GenerationInvoker Resource InvocationResponse →
@@ -5901,14 +5715,33 @@ Trusted generic seam used by deterministic lazy/reconnection tests. The outer
 lease covers initialization, the exact inner call lease, and staging retirement.
 The last generation user joins cleanup. Production callers use the typed functions below.
 -/
+def unaryWithAsync
+    (shared : ManagedChannel Resource)
+    (action : Resource → ManagedChannel.Config → Async (Except UnaryCall.Error Response)) :
+    Async (Except CallError Response) :=
+  shared.withLease <| shared.useGeneration fun generation =>
+    generation.unaryWithDeferredAsync action
+
 def unaryWith
     (shared : ManagedChannel Resource)
-    (action :
-      Resource → ManagedChannel.Config →
-        IO (Except UnaryCall.Error Response)) :
+    (action : Resource → ManagedChannel.Config → IO (Except UnaryCall.Error Response)) :
     IO (Except CallError Response) :=
-  Grpc.Internal.blockOnCaller <| shared.withLease <| shared.useGeneration fun generation =>
-    Subchannel.unaryWithDeferred generation action
+  Grpc.Internal.blockOnCaller <| shared.unaryWithAsync fun resource config => do
+    action resource config
+
+/-- Invoke a typed unary RPC. The earliest of the inherited absolute
+deadline and the relative policy applies to setup, credentials, capacity
+and the call. Only configured credentials supply outbound metadata. -/
+def unaryAsync
+    (shared : ManagedChannel Grpc.Client.Connection)
+    (method : Grpc.MethodName)
+    (encode : Request → Except ε ByteArray)
+    (decode : ByteArray → Except δ Response)
+    (request : Request) (options : InvocationOptions := {}) :
+    Async (Except CallError Response) :=
+  shared.withInvocationDeadline options fun generation budget =>
+    generation.unaryWithDeferredAsync fun connection configuration =>
+      budget.invoke connection configuration method encode decode request
 
 def unaryWithDeadline
     (shared : ManagedChannel Grpc.Client.Connection)
@@ -5918,8 +5751,8 @@ def unaryWithDeadline
     (decode : ByteArray → Except δ Response)
     (request : Request) :
     IO (Except CallError Response) :=
-  Grpc.Internal.blockOnCaller <| shared.withInvocationDeadline deadline none fun generation budget =>
-    unaryWithBudget generation budget deadline method encode decode request
+  Grpc.Internal.blockOnCaller <|
+    shared.unaryAsync method encode decode request (.ofPolicy deadline)
 
 def unaryWithDeadlineAndCancellation
     (shared : ManagedChannel Grpc.Client.Connection)
@@ -5930,9 +5763,8 @@ def unaryWithDeadlineAndCancellation
     (decode : ByteArray → Except δ Response)
     (request : Request) :
     IO (Except CallError Response) :=
-  Grpc.Internal.blockOnCaller <| shared.withInvocationDeadline deadline (some cancellation)
-    fun generation budget =>
-      unaryWithBudget generation budget deadline method encode decode request
+  Grpc.Internal.blockOnCaller <|
+    shared.unaryAsync method encode decode request (.ofPolicy deadline (some cancellation))
 
 def unaryWithCancellation
     (shared : ManagedChannel Grpc.Client.Connection)

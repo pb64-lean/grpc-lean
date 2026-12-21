@@ -916,20 +916,22 @@ private def testStartPermitControlsRemainingBudget : IO Unit := do
       (← deniedEvents.get).isEmpty)
     "denied call-start permit armed or started transport work"
 
-  let instant : MonoInstantNs := ⟨1_234_567_891⟩
+  -- An absolute instant with sub-millisecond precision and high bits.
+  -- Neither the permit nor the lifecycle may narrow it to a native timer.
+  let instant : MonoInstantNs := ⟨2 ^ 64 + 1_234_567_891⟩
   let armedWith ← IO.mkRef (none : Option MonoInstantNs)
   let startedWith ← IO.mkRef (none : Option MonoInstantNs)
   let admittedDriver : DeadlineDriver := {
-    arm := fun remaining => do
-      armedWith.set (some remaining)
+    arm := fun deadline => do
+      armedWith.set (some deadline)
       pure { selector := neverSelector, disarm := pure () }
   }
   let admittedEvents ← IO.mkRef #[]
   let admittedCall ← scriptedCall admittedEvents ["response".toUTF8]
   let admitted ← Async.block <|
     unaryWithCancellationAndPermit admittedDriver none (pure (some instant))
-      (fun remaining => do
-        startedWith.set (some remaining)
+      (fun deadline => do
+        startedWith.set (some deadline)
         pure (.ok admittedCall)) scriptedPrimitives
       encodeString decodeString "request"
   match admitted with
@@ -937,7 +939,7 @@ private def testStartPermitControlsRemainingBudget : IO Unit := do
   | other => fail s!"admitted call-start permit returned {repr other}"
   expect ((← armedWith.get) == some instant &&
       (← startedWith.get) == some instant)
-    "remaining absolute budget diverged between local timer and transport start"
+    "absolute nanosecond instant diverged between local timer and transport start"
 
   let cancelled ← Cancellation.create
   cancelled.cancel

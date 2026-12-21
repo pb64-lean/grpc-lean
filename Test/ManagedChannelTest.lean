@@ -8,6 +8,18 @@ namespace ManagedChannelTest
 open Grpc
 open Grpc.ManagedChannel
 
+-- Prove the negative checks use the real interfaces with positive controls.
+example (shared : ManagedChannel Unit) (client : Client.Connection)
+    (ns : MonoInstantNs) (ms : CloseDeadlineMs) : True := by
+  have _ := shared.awaitCloseUntil ms
+  have _ := shared.awaitCloseUntilAsync ms
+  have _ := Client.startBefore client "/" ns none (fun _ => {})
+  fail_if_success have _ := shared.awaitCloseUntil ns
+  fail_if_success have _ := shared.awaitCloseUntilAsync ns
+  fail_if_success have _ := Client.startBefore client "/" ms none (fun _ => {})
+  fail_if_success have _ : InvocationOptions := { scope := { deadline := some ms } }
+  trivial
+
 private def fail [MonadExceptOf IO.Error m] (detail : String) : m α :=
   throwThe IO.Error (IO.userError detail)
 
@@ -3916,6 +3928,165 @@ private def testCloseOwnsCancelledCompositeOpenFailure : IO Unit := do
       (← closes.get) == #[1_340, 1_341])
     "close-owned composite retried rollback or reached the action"
 
+private def testCallErrorStatus : IO Unit := do
+  let peer := Status.error .permissionDenied "downstream peer message"
+  expect ((CallError.rpc peer (some "details".toUTF8)).toStatus == peer)
+    "forwarding rewrote an authoritative peer status"
+  expect (CallError.localDeadlineExceeded.toStatus == Deadline.exceededStatus &&
+      CallError.ownerCancelled.toStatus.code == .cancelled)
+    "forwarding lost the origin of a local stop"
+  for error in [CallError.channelClosed, .channelDraining, .scopeClosed] do
+    expect (error.toStatus.code == .unavailable) "closed channel was not unavailable"
+  for error in [CallError.cleanupUncertain, .supervisorInvariant, .actionFailed,
+      .callActionFailed, .requestEncoding, .responseDecoding] do
+    expect (error.toStatus == Status.internal "downstream call failed")
+      "forwarding exposed infrastructure diagnostics"
+
+private def testAsyncSetupObservers : IO Unit := do
+  let configuration ← apiConfiguration "http://localhost:50051"
+  let started ← IO.Promise.new
+  let release ← IO.Promise.new
+  let attempts ← IO.mkRef 0
+  let dependencies := { ManagedChannel.Dependencies.production with
+    beforeInitializationOpen := do
+      attempts.modify (· + 1)
+      started.resolve (some ())
+      awaitAsyncSignal release
+      fail "injected owner-free setup failure" }
+  let shared ← ManagedChannel.createWith dependencies configuration
+  let codec := fun data => (Except.ok data : Except Unit ByteArray)
+  let invoke := fun scope => Std.Async.Async.toIO <|
+    shared.unaryAsync ⟨"scope.test.Channel", "Observe"⟩ codec codec .empty { scope }
+  let first ← Cancellation.create
+  let waiting ← invoke { cancellation := some first.signal }
+  awaitSignal started
+  try
+    waitForInitializationCompletionWaiters shared 1
+    for reason in [CancellationReason.deadline, .shutdown, .peerReset, .disconnected] do
+      let owner ← Cancellation.create
+      let caller ← invoke { cancellation := some owner.signal }
+      waitForInitializationCompletionWaiters shared 2
+      discard <| owner.cancelWith reason
+      waitForTask caller
+      match ← IO.wait caller with
+      | .ok (.error .localDeadlineExceeded) =>
+          expect (reason == .deadline) "owner reset was reported as a deadline"
+      | .ok (.error .ownerCancelled) =>
+          expect (reason != .deadline) "inherited deadline was reported as a reset"
+      | _ => fail "managed setup observer did not preserve cancellation"
+      waitForInitializationCompletionWaiters shared 1
+    let parent ← Cancellation.create
+    let deadline := (← MonoInstantNs.now).add (.ofMilliseconds 80)
+    let caller ← invoke { deadline := some deadline, cancellation := some parent.signal }
+    waitForTask caller
+    let .ok (.error .localDeadlineExceeded) ← IO.wait caller
+      | fail "managed setup ignored the inherited absolute deadline"
+    expect (deadline.expiredAt (← MonoInstantNs.now) &&
+        (← Cancellation.TestSupport.registeredWaiters parent) == 0 && !(← parent.isCancelled))
+      "expired setup retained or cancelled the parent"
+    waitForInitializationCompletionWaiters shared 1
+    expect (!(← IO.hasFinished waiting) && (← attempts.get) == 1)
+      "a departing observer cancelled or duplicated the shared initializer"
+    first.cancel
+    waitForTask waiting
+    let .ok (.error .ownerCancelled) ← IO.wait waiting | fail "remaining observer lost cancellation"
+    waitForInitializationCompletionWaiters shared 0
+  finally
+    release.resolve (some ())
+  let .ok () ← shared.closeAsync.block | fail "managed setup close failed"
+
+private def testAsyncGenerationPolicy : IO Unit := do
+  let configuration ← apiConfiguration "http://localhost:50051"
+  let destinations ← addresses configuration #["127.0.0.1"]
+  let closes ← IO.mkRef 0
+  let dependencies : ManagedChannel.Dependencies Nat := {
+    resolve := fun _ => pure (.ok destinations)
+    loadTrust := fail "plaintext generation prepared trust"
+    connector := {
+      connect := fun _ register => registered register 42
+      selectedAlpn := fun _ => fail "plaintext generation inspected ALPN"
+      close := fun _ => closes.modify (· + 1)
+    }
+  }
+  let shared ← ManagedChannel.createWith dependencies configuration
+  let owner ← Cancellation.create
+  let limit := (← MonoInstantNs.now).add (.ofMilliseconds 60_000)
+  let options : InvocationOptions := {
+    scope := { deadline := some limit, cancellation := some owner.signal } }
+  let calls ← IO.mkRef 0
+  let action := fun (resource : Nat) (_ : ManagedChannel.Config) =>
+    (do calls.modify (· + 1); return .ok resource :
+      Std.Async.Async (Except UnaryCall.Error Nat))
+  let first ← Std.Async.Async.toIO <| shared.withGenerationWithFirstPolicyAsync options
+    fun generation => do
+      let same : InvocationOptions := {
+        deadline := some configuration.deadline
+        scope := { deadline := some limit, cancellation := some owner.signal } }
+      ManagedChannel.TestSupport.invokeAsync generation same action
+  let .ok 42 ← first.block | fail "equivalent generation policy failed signal identity"
+  expect ((← Cancellation.TestSupport.registeredWaiters owner) == 0)
+    "consumed generation budget left a parent observer"
+  -- Both inherited limits exceed the local cap. They are still different
+  -- declared policies, and the first mismatch must stay sticky.
+  let changed := { options with scope := {
+    options.scope with deadline := some (limit.add ⟨1⟩) } }
+  let rejected ← Std.Async.Async.toIO <| shared.withGenerationWithFirstPolicyAsync options
+    fun generation => do
+      discard <| ManagedChannel.TestSupport.invokeAsync generation changed action
+      discard <| ManagedChannel.TestSupport.invokeAsync generation options action
+      return .ok ()
+  let .error .supervisorInvariant ← rejected.block | fail "inherited deadline mismatch was masked"
+  expect ((← calls.get) == 1 && (← closes.get) == 1 &&
+      (← Cancellation.TestSupport.registeredWaiters owner) == 0)
+    "mismatched setup admitted work, leaked a waiter or lost retirement"
+  let .ok () ← shared.closeAsync.block | fail "async policy channel failed to close"
+
+private def testAsyncAdmissionDrain : IO Unit := do
+  let configuration ← apiConfiguration "http://localhost:50051"
+  let destinations ← addresses configuration #["127.0.0.1"]
+  let selected ← IO.Promise.new
+  let released ← IO.Promise.new
+  let returned ← IO.Promise.new
+  let invoked ← IO.mkRef false
+  let owner ← Cancellation.create
+  let options : InvocationOptions := { scope := { cancellation := some owner.signal } }
+  let dependencies : ManagedChannel.Dependencies Nat := {
+    resolve := fun _ => pure (.ok destinations)
+    loadTrust := fail "plaintext drain prepared trust"
+    connector := {
+      connect := fun _ register => registered register 43
+      selectedAlpn := fun _ => fail "plaintext drain inspected ALPN"
+      close := fun _ => pure ()
+    }
+    beforeGenerationScopeAdmission := do
+      selected.resolve (some ())
+      awaitAsyncSignal released
+  }
+  let shared ← ManagedChannel.createWith dependencies configuration
+  let scopeTask ← Std.Async.Async.toIO <| shared.withGenerationWithFirstPolicyAsync options
+    fun generation => do
+      let task ← Std.Async.Async.toIO <|
+        ManagedChannel.TestSupport.invokeAsync generation options fun _ _ => do
+          invoked.set true
+          return .ok ()
+      awaitAsyncSignal selected
+      returned.resolve (some ())
+      return .ok task
+  awaitSignal returned
+  try
+    expect (!(← (Grpc.Internal.waitTaskWithin scopeTask 30).block))
+      "generation released its lease while a policy decision owned the setup budget"
+    expect ((← Cancellation.TestSupport.registeredWaiters owner) == 1)
+      "pending admission lost its exact setup monitor"
+  finally
+    released.resolve (some ())
+  waitForTask scopeTask
+  let .ok task ← scopeTask.block | fail "queued admission changed the callback result"
+  let .error .scopeClosed ← task.block | fail "a pending decision entered a revoked scope"
+  expect (!(← invoked.get) && (← Cancellation.TestSupport.registeredWaiters owner) == 0)
+    "revoked admission touched the transport or retained its budget"
+  let .ok () ← shared.closeAsync.block | fail "admission drain close failed"
+
 private def testInvocationDeadlineStartsBeforeInitialization : IO Unit := do
   let configuration ← apiConfiguration "http://localhost:50051"
   let destinations ← addresses configuration #["127.0.0.1"]
@@ -6508,6 +6679,10 @@ def run : IO Unit := do
   testConnectorInvariantPoisonsSharedClose
   testConnectorInvariantCleanupPreservesBothCauses
   testCloseOwnsCancelledCompositeOpenFailure
+  testCallErrorStatus
+  testAsyncSetupObservers
+  testAsyncGenerationPolicy
+  testAsyncAdmissionDrain
   testInvocationDeadlineStartsBeforeInitialization
   testInvocationOwnerCancellationPrecedesDeadline
   testGenerationSetupUsesFirstInvocationBudget

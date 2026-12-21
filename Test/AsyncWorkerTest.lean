@@ -109,7 +109,59 @@ private def runBatch (timed effectful : Bool) : IO Unit := do
     release.resolve ()
     discard <| (Grpc.Http2.Connection.cancelActiveSharedOwned state).block
 
+private def codec (bytes : ByteArray) : Except Unit ByteArray := .ok bytes
+
+/-- Hold all 48 calls inside real server handlers. Each managed monitor
+must be live at the measurement point and detached by the joined result. -/
+private def runManagedBatch : IO Unit := do
+  let count := 48
+  let release ← IO.Promise.new (α := Unit)
+  let entered ← IO.mkRef 0
+  let parent ← Cancellation.create
+  let registry ← unwrap <| Registry.empty.registerUnary echo fun request => do
+    unless request.data.isEmpty do
+      entered.modify (· + 1)
+      request.toRequestContext.awaitPromise release
+    return { data := request.data }
+  let server ← Server.serve registry {
+    address := Server.loopback 0, maxConcurrentStreams := some count }
+  try
+    let .v4 address := server.localAddress | throw (IO.userError "expected IPv4 loopback")
+    let endpoint ← unwrap <| Endpoint.parse s!"http://127.0.0.1:{address.port}"
+    let channel ← ManagedChannel.create { endpoint }
+    try
+      -- Warm the initial connection and native timer loop before sampling.
+      discard <| unwrap (← (channel.unaryAsync echo codec codec .empty).block)
+      let baseline ← numberOfThreads
+      let mut tasks := #[]
+      for i in [:count] do
+        let task ← Async.toIO <| channel.unaryAsync echo codec codec (toString i).toUTF8
+          { scope := { cancellation := some parent.signal } }
+        tasks := tasks.push task
+      waitFor "managed invocations starved the two-worker pool" do
+        return (← entered.get) == count
+      expect ((← Cancellation.TestSupport.registeredWaiters parent) == count)
+        "managed monitors did not retain one parent registration per active call"
+      if let some before := baseline then
+        if let some after ← numberOfThreads then
+          expect (after ≤ before + 8)
+            s!"48 managed calls grew the two-worker pool from {before} to {after}"
+      release.resolve ()
+      for task in tasks, i in [:count] do
+        let response ← unwrap (← task.block)
+        expect (response == (toString i).toUTF8) "managed batch returned the wrong response"
+      expect ((← Cancellation.TestSupport.registeredWaiters parent) == 0)
+        "completed managed calls retained parent registrations"
+    finally
+      release.resolve ()
+      parent.cancel
+      discard <| unwrap (← channel.closeAsync.block)
+  finally
+    Server.shutdown server
+    Server.wait server (some 0)
+
 def run : IO Unit := do
+  runManagedBatch
   for effectful in [false, true] do
     for timed in [false, true] do runBatch timed effectful
 

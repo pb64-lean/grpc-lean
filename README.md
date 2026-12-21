@@ -252,6 +252,37 @@ the resolved addresses in order through connection attempts: TLS attempts
 require an exact `h2` ALPN result, while plaintext attempts speak
 prior-knowledge h2c with no ALPN step.
 
+Use `ManagedChannel.unaryAsync` in a handler. The optional
+`ManagedChannel.InvocationOptions` defaults to the channel's relative RPC
+deadline and an empty scope. Passing `ctx.downstream` propagates the absolute
+monotonic deadline and read-only cancellation signal. Only the channel's
+configured credentials supply outbound metadata.
+
+```lean
+def forward (channel : Grpc.ManagedChannel Grpc.Client.Connection)
+    (ctx : Grpc.RequestContext) (payload : ByteArray) : Grpc.GrpcM ByteArray :=
+  Grpc.GrpcM.ofAsyncExcept do
+    let codec := fun data => (Except.ok data : Except Unit ByteArray)
+    let result ← channel.unaryAsync ctx.method codec codec payload
+      { scope := ctx.downstream }
+    return result.mapError Grpc.CallError.toStatus
+```
+
+The earlier of the inherited deadline and the local deadline covers setup,
+credentials, capacity and the RPC itself. The monitor suspends in `Async`
+and releases its parent registration before returning. `CallError.toStatus`
+preserves peer status, maps local stops to `CANCELLED` or
+`DEADLINE_EXCEEDED` and uses fixed messages for infrastructure failures.
+
+Use `withGenerationAsync` to pin one connection across multiple
+`generation.invokeAsync` calls. The first call pays for setup. To apply an
+inherited scope during setup, pass the same options to
+`withGenerationWithFirstPolicyAsync` and the first `invokeAsync`. The channel
+checks the relative deadline, inherited instant and signal identity. Later
+calls have independent budgets. Returning from the callback revokes admission
+and waits for outstanding calls. Synchronous IO entry points join these same
+operations at the caller boundary.
+
 Callers share a connection generation. Each RPC holds an outer channel
 lease and an inner connection lease. Both use the certified
 `Grpc.ChannelLease` transitions, so close waits for the exact active call set.
@@ -271,7 +302,7 @@ supervisor invariants, and cleanup uncertainty are terminal and drain the
 channel. After an RPC settles with a transport-ambiguous status code
 (`rpcCodeRequiresGenerationRetirement`), its generation is retired and the
 next call reconnects — the settled RPC is never replayed. A nested RPC can
-return while an enclosing `withGeneration` scope still pins the old connection.
+return while an enclosing `withGenerationAsync` scope still pins the old connection.
 The last user of that generation joins its transport cleanup.
 
 Use `requestCloseAsync` to stop admission and `closeAsync` to join cleanup.

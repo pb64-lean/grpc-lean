@@ -703,6 +703,8 @@ lean_test(
 lean_test(
     name = "async_worker_test",
     srcs = ["Test/AsyncWorkerTest.lean"],
+    # The two-worker child also exercises the real loopback channel.
+    tags = ["no-sandbox", "exclusive"],
     deps = [":grpc_lean"],
     size = "small",
 )
