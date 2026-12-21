@@ -55,6 +55,20 @@ private def rawWire (flag : UInt8) (declaredLength : Nat)
 private def encodeMessage (message : Message) : IO ByteArray :=
   expectOk (Message.encode message) "encode gRPC message"
 
+private def runCandidate (registry : Registry) (preflight : Headers.RequestPreflight)
+    (handler : UnaryHandler) (body : ByteArray) (now? : Option (BaseIO Nat) := none) :
+    IO (Except Status UnaryResponse) := do
+  let context : RequestContext := {
+    method, metadata, timeout := preflight.timeout, deadline := now?.map fun _ => ⟨100⟩,
+    cancellation := (← Cancellation.create).signal
+  }
+  let entry : MethodEntry := { name := method, shape := .unary, handler }
+  let now := MonoInstantNs.mk <$> now?.getD IO.monoNanosNow
+  match ← (registry.invoke context entry preflight (.body body) now).run with
+  | .error status => pure (.error status)
+  | .ok (.unary response) => pure (.ok response)
+  | .ok _ => fail "unexpected streaming response"
+
 private def runReference (registry : Registry) (preflight : Headers.RequestPreflight)
     (handler : UnaryHandler) (body : ByteArray) : IO (Except Status UnaryResponse) := do
   if let .error status := Headers.validateContentLengthValue preflight.contentLength body.size then
@@ -63,14 +77,8 @@ private def runReference (registry : Registry) (preflight : Headers.RequestPrefl
       registry.maxReceiveMessageSize body with
   | .error status => pure (.error status)
   | .ok normalized =>
-      Std.Async.Async.block <|
-        registry.dispatchManagedUnaryAsync metadata normalized
-          { preflight with contentLength := none } handler none
-
-private def runCandidate (registry : Registry) (preflight : Headers.RequestPreflight)
-    (handler : UnaryHandler) (body : ByteArray) : IO (Except Status UnaryResponse) := do
-  Std.Async.Async.block <|
-    registry.dispatchManagedUnaryTransportBodyAsync metadata body preflight handler none
+      runCandidate registry { preflight with contentLength := none, requestUsesGzip := false }
+        handler normalized
 
 private inductive Expected where
   | ok (data : ByteArray)
@@ -116,29 +124,36 @@ private def validateCase (label : String) (body : ByteArray)
 
 private def validateCompressedAggregates (headers : _root_.Http2.Headers)
     (wire data : ByteArray) : IO Unit := do
-  -- All four managed handlers receive wire bodies via the same HTTP/2 adapter.
+  -- The HTTP/2 reader decompresses streaming DATA before invoking a handler.
+  let normalized ← expectOk (Message.decompressBody true none wire) "normalize stream"
+  let decoded ← expectOk (Message.decodeAllWithLimit none normalized) "decode stream"
   let registries := [
     Registry.empty.registerUnary method fun request => pure { data := request.data },
-    Registry.empty.registerServerStreamingStream method fun request => do
+    Registry.empty.registerServerStreaming method fun request => do
       pure { messages := ← MessageStream.ofArray #[request.data] },
-    Registry.empty.registerClientStreamingStream method fun request => do
+    Registry.empty.registerClientStreaming method fun request => do
       let some data ← request.messages.recv? | throw (Status.internal "missing request")
       pure { data },
-    Registry.empty.registerBidirectionalStreamingStream method fun request =>
+    Registry.empty.registerBidirectionalStreaming method fun request =>
       pure { messages := request.messages }]
-  for registry in registries do
+  for registration in registries do
+    let registry ← IO.ofExcept registration
     let .accept entry checked := Grpc.Http2.Transport.preflightRequest registry headers
       | fail "compressed request preflight failed"
-    let request : Grpc.Http2.Transport.ManagedRequest := {
-      metadata := headers, body := wire, streamId := 1, deadline := none
+    let context : RequestContext := {
+      method, metadata := headers, cancellation := (← Cancellation.create).signal
     }
-    let result ← Std.Async.Async.block <|
-      Grpc.Http2.Transport.dispatchManagedRequestWithAsync registry request entry checked
+    let input ← match entry.shape with
+      | .unary | .serverStreaming => pure (Registry.Input.body wire)
+      | .clientStreaming | .bidirectionalStreaming => do
+          let messages ← expectOk (← (MessageStream.ofArray (decoded.map (·.data))).run) "input stream"
+          pure (Registry.Input.stream messages)
+    let result ← (registry.invoke context entry checked input).run
     match ← expectOk result "compressed aggregate dispatch" with
     | .unary response =>
         expect (response.status.isOk && response.data == data)
           "compressed aggregate returned incorrect unary result"
-    | .streaming response _ =>
+    | .streaming response =>
         let messages ← expectOk (← response.messages.collect.run) "collect aggregate result"
         expect (response.status.isOk && messages == #[data])
           "compressed aggregate returned incorrect streaming result"
@@ -244,9 +259,9 @@ private def validateDispatchCorpus : IO Nat := do
     |>.insert "grpc-encoding" "gzip"
     |>.insert "content-length" (toString compressedWire.size)
   validateCompressedAggregates headers compressedWire large
-  let response ← Std.Async.Async.block <|
-    Registry.empty.dispatchUnaryTransportBodyAsync headers compressedWire
-      (some fun request => pure { data := request.data })
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun request =>
+    pure { data := request.data }
+  let response ← (registry.dispatchUnary headers compressedWire).run
   expect ((← expectOk response "compressed HTTP request").data == large)
     "raw metadata dispatch lost the gzip payload"
   pure cases
@@ -274,9 +289,7 @@ private def validateInlineDeadlineBoundary : IO Unit := do
     calls.modify (fun count => count + 1)
     pure { data := request.data, status := Status.ok }
   let (now, observed) ← scriptedClock #[99, 99]
-  let result ← Std.Async.Async.block <|
-    Registry.empty.dispatchManagedUnaryTransportBodyInlineUntilAsync
-      metadata body (preflight false) handler 100 now
+  let result ← runCandidate Registry.empty (preflight false) handler body (some now)
   match result with
   | .ok response => expect (response.data == data) "inline identity payload changed"
   | .error status => fail s!"inline identity dispatch failed: {status.messageD}"
@@ -284,9 +297,7 @@ private def validateInlineDeadlineBoundary : IO Unit := do
   expect ((← observed) == #[99, 99]) "inline identity clock brackets changed"
 
   let (lateNow, lateObserved) ← scriptedClock #[100]
-  let late ← Std.Async.Async.block <|
-    Registry.empty.dispatchManagedUnaryTransportBodyInlineUntilAsync
-      metadata ByteArray.empty (preflight false) handler 100 lateNow
+  let late ← runCandidate Registry.empty (preflight false) handler ByteArray.empty (some lateNow)
   match late with
   | .error status =>
       expect (status.code == .deadlineExceeded)

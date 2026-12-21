@@ -969,7 +969,7 @@ private def testNestedUnaryRetirement : IO Unit := do
   let method : MethodName := { service := "test.Nested", method := "Unavailable" }
   let status := Status.error .unavailable "retire the scoped generation"
   let calls ← IO.mkRef 0
-  let registry := Registry.empty.registerUnary method fun _ => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun _ => do
     calls.modify (· + 1)
     throw status
   let server ← Grpc.Server.serve registry { address := Grpc.Server.loopback 0 }

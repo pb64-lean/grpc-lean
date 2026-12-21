@@ -174,8 +174,8 @@ def localRun (r : Resolver) (mode : Mode) (clients ms : Nat) : IO Unit := do
 /-- The two pipe messages bracket measurement, after warmup and before close.
 Verify the number of independently connected clients at both boundaries. -/
 def serve (r : Resolver) (mode : Mode) (connections : Nat) : IO Unit := do
-  let registry := Registry.empty.registerUnaryCodec echoMethod codec codec
-    fun data => do echo r mode data
+  let registry ← IO.ofExcept <| Registry.empty.registerUnaryCodec echoMethod codec codec
+    fun _ data => do echo r mode data
   let server ← Server.serve registry { address := Server.loopback 0 }
   try
     let some active := server.activeConnections | throw (IO.userError "unmanaged server")

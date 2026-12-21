@@ -583,7 +583,7 @@ private def expectProductionGrpcStatus (label : String) (registry : Registry)
       fail s!"{label}: production preflight unexpectedly accepted the request"
 
 private def testProductionPath : IO Nat := do
-  let registry := Registry.empty.registerUnary method fun request =>
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun request =>
     pure { data := request.data, status := Status.ok }
   let acceptedMetadata := minimalAccepted
     |>.insert "grpc-timeout" "250m"

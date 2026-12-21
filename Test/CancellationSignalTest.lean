@@ -145,6 +145,15 @@ private def testLinked : Async Unit := do
   expectWaiters parent 0
 
 def main : IO Unit := do
+  let owner ← Cancellation.create
+  let other ← Cancellation.create
+  let signal := owner.signal
+  expect (← signal.same owner.signal) "fresh views disagree on source identity"
+  expect (!(← signal.same other.signal)) "distinct cancellation sources compare equal"
+  owner.cancel
+  other.cancel
+  expect (← signal.same owner.signal) "cancellation changed source identity"
+  expect (!(← signal.same other.signal)) "identity compared reasons instead of sources"
   testClocks
   testBroadcast
   testRegistrationRace

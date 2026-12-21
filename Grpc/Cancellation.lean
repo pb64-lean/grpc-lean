@@ -28,8 +28,13 @@ structure CancellationSignal where
   -- field, so the writable event must stay on the owner.
   reason? : BaseIO (Option CancellationReason)
   selector : Selector CancellationReason
+  private identity : IO.Ref Unit
 
 namespace CancellationSignal
+
+/-- Compare cancellation sources without acquiring the ability to signal them. -/
+def same (left right : CancellationSignal) : BaseIO Bool :=
+  left.identity.ptrEq right.identity
 
 def isCancelled (signal : CancellationSignal) : BaseIO Bool := do
   return (← signal.reason?).isSome
@@ -51,7 +56,7 @@ def create : IO Cancellation := do
   return .mk (← Internal.OneShot.new) (← IO.mkRef ())
 
 def signal (owner : Cancellation) : CancellationSignal :=
-  .mk owner.event.peek? owner.event.selector
+  .mk owner.event.peek? owner.event.selector owner.identity
 
 /-- Commit the first reason and deliver it outside the event's mutex. -/
 def cancelWith (owner : Cancellation) (reason : CancellationReason) : BaseIO Bool :=

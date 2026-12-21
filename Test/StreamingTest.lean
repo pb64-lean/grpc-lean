@@ -33,11 +33,10 @@ def pathOf (m : String) : String := s!"/{service}/{m}"
 
 def bigMessageSize : Nat := 100000
 
-def testRegistry : Registry :=
-  Registry.empty
-    |>.registerUnary (methodNamed "Echo") (fun request => do
+def testRegistry : Except DuplicateMethod Registry := do
+  let registry ← Registry.empty.registerUnary (methodNamed "Echo") (fun request => do
         pure { data := request.data, status := Status.ok })
-    |>.registerServerStreamingStream (methodNamed "Range") (fun request => do
+  let registry ← registry.registerServerStreaming (methodNamed "Range") (fun request => do
         let count := (request.data[0]?.getD 0).toNat
         let items := Array.ofFn (n := count) fun i => s!"item-{i.val}".toUTF8
         pure {
@@ -45,21 +44,21 @@ def testRegistry : Registry :=
           messages := ← MessageStream.ofArray items,
           status := Status.ok
         })
-    |>.registerServerStreamingStream (methodNamed "BigRange") (fun _ => do
+  let registry ← registry.registerServerStreaming (methodNamed "BigRange") (fun _ => do
         let items := Array.ofFn (n := 4) fun i =>
           repeatByte bigMessageSize (UInt8.ofNat (0x40 + i.val))
         pure { messages := ← MessageStream.ofArray items, status := Status.ok })
-    |>.registerServerStreamingStream (methodNamed "FailAfterTwo") (fun _ => do
+  let registry ← registry.registerServerStreaming (methodNamed "FailAfterTwo") (fun _ => do
         let items := #["one".toUTF8, "two".toUTF8]
         pure {
           messages := ← MessageStream.ofArray items,
           status := Status.invalidArgument "stream failed mid-way"
         })
-    |>.registerClientStreamingStream (methodNamed "Sum") (fun request => do
+  let registry ← registry.registerClientStreaming (methodNamed "Sum") (fun request => do
         let messages ← request.messages.collect
         let total := messages.foldl (fun acc message => acc + message.size) 0
         pure { data := (toString total).toUTF8, status := Status.ok })
-    |>.registerBidirectionalStreamingStream (methodNamed "PingPong") (fun request => do
+  registry.registerBidirectionalStreaming (methodNamed "PingPong") (fun request => do
         pure {
           messages := request.messages.mapM fun message =>
             pure ("ack:".toUTF8.append message),
@@ -304,7 +303,7 @@ def testManyConnections (server : Grpc.Server.Instance) (port : UInt16) : IO Uni
 def main : IO Unit := do
   let health ← Health.Service.new
   health.setServing "svc"
-  let server ← Grpc.Server.serve (health.registerWith testRegistry)
+  let server ← Grpc.Server.serve (← IO.ofExcept (testRegistry >>= health.registerWith))
     { address := Http2.Server.loopback 0 }
   let port := match server.localAddress with
     | .v4 addr => addr.port

@@ -488,7 +488,7 @@ def testProtocol : IO Unit := do
 
 def testDispatch : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "Echo" }
-  let registry := Registry.empty.registerUnary method fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     pure {
       metadata := _root_.Http2.Headers.empty.insert "handled-by" "lean",
       data := request.data,
@@ -509,10 +509,10 @@ def testDispatch : IO Unit := do
 
 def testServerStreamingDispatch : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "List" }
-  let registry := Registry.empty.registerServerStreaming method fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerServerStreaming method fun request => do
     pure {
       metadata := _root_.Http2.Headers.empty.insert "handled-by" "server-streaming",
-      messages := #[request.data, (bytes [4, 5, 6])],
+      messages := ← MessageStream.ofArray #[request.data, (bytes [4, 5, 6])],
       status := Status.ok
     }
   let requestMessage : Message := { data := bytes [1, 2, 3] }
@@ -520,18 +520,19 @@ def testServerStreamingDispatch : IO Unit := do
   let headers := requestHeadersForPath "/lean.example.proto.NoteService/List"
   let response ← runGrpcM (registry.dispatchServerStreaming headers body)
   expectEq response.status.code Code.ok "server-streaming response status should be OK"
-  expectEq response.messages.size 2 "server-streaming response should contain two messages"
-  expectEq response.messages[0]! requestMessage.data "first streamed response should echo payload"
-  expectEq response.messages[1]! (bytes [4, 5, 6]) "second streamed response should preserve payload"
+  let messages ← runGrpcM response.messages.collect
+  expectEq messages.size 2 "server-streaming response should contain two messages"
+  expectEq messages[0]! requestMessage.data "first streamed response should echo payload"
+  expectEq messages[1]! (bytes [4, 5, 6]) "second streamed response should preserve payload"
   expectEq (response.metadata.get? "handled-by") (some "server-streaming")
     "server-streaming handler metadata should be preserved"
 
 def testClientStreamingDispatch : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "Collect" }
-  let registry := Registry.empty.registerClientStreaming method fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerClientStreaming method fun request => do
     pure {
       metadata := _root_.Http2.Headers.empty.insert "handled-by" "client-streaming",
-      data := request.messages.foldl (fun out message => out.append message) ByteArray.empty,
+      data := (← request.messages.collect).foldl (fun out message => out.append message) ByteArray.empty,
       status := Status.ok
     }
   let first : Message := { data := bytes [1, 2] }
@@ -540,62 +541,62 @@ def testClientStreamingDispatch : IO Unit := do
   let secondBody ← expectStatusOk second.encode
   let requestBody := firstBody.append secondBody
   let headers := requestHeadersForPath "/lean.example.proto.NoteService/Collect"
-  let response ← runGrpcM (registry.dispatchClientStreaming headers requestBody)
+  let response ← runGrpcM (registry.dispatchClientStreaming headers
+    (← runGrpcM (MessageStream.ofArray #[first.data, second.data])))
   expectEq response.status.code Code.ok "client-streaming response status should be OK"
   expectEq response.data (bytes [1, 2, 3, 4])
     "client-streaming handler should receive all request messages"
   expectEq (response.metadata.get? "handled-by") (some "client-streaming")
     "client-streaming handler metadata should be preserved"
-  let lengthResponse ← runGrpcM
-    (registry.dispatchClientStreaming (headers.insert "content-length" (toString requestBody.size)) requestBody)
-  expectEq lengthResponse.status.code Code.ok "matching client-streaming content-length should be accepted"
-  let lengthStatus ← expectGrpcMError <|
-    registry.dispatchClientStreaming (headers.insert "content-length" (toString (requestBody.size - 1))) requestBody
+  -- Content-Length applies to the framed wire body before stream conversion.
+  expectStatusOk (Headers.validateContentLength
+    (headers.insert "content-length" (toString requestBody.size)) requestBody.size)
+  let lengthStatus ← expectStatusError (Headers.validateContentLength
+    (headers.insert "content-length" (toString (requestBody.size - 1))) requestBody.size)
   expectEq lengthStatus.code Code.invalidArgument
     "mismatched client-streaming content-length should reject"
 
 def testBidirectionalStreamingDispatch : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "Chat" }
-  let registry := Registry.empty.registerBidirectionalStreaming method fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerBidirectionalStreaming method fun request => do
     pure {
       metadata := _root_.Http2.Headers.empty.insert "handled-by" "bidirectional-streaming",
-      messages := request.messages.map (fun message => message.append (bytes [9])),
+      messages := request.messages.mapM (fun message => pure (message.append (bytes [9]))),
       status := Status.ok
     }
   let first : Message := { data := bytes [1, 2] }
   let second : Message := { data := bytes [3, 4] }
-  let firstBody ← expectStatusOk first.encode
-  let secondBody ← expectStatusOk second.encode
   let headers := requestHeadersForPath "/lean.example.proto.NoteService/Chat"
-  let response ← runGrpcM (registry.dispatchBidirectionalStreaming headers (firstBody.append secondBody))
+  let response ← runGrpcM (registry.dispatchBidirectionalStreaming headers
+    (← runGrpcM (MessageStream.ofArray #[first.data, second.data])))
   expectEq response.status.code Code.ok "bidirectional-streaming response status should be OK"
-  expectEq response.messages.size 2 "bidirectional-streaming response should contain two messages"
-  expectEq response.messages[0]! (bytes [1, 2, 9])
+  let messages ← runGrpcM response.messages.collect
+  expectEq messages.size 2 "bidirectional-streaming response should contain two messages"
+  expectEq messages[0]! (bytes [1, 2, 9])
     "first bidirectional-streaming response should transform first request"
-  expectEq response.messages[1]! (bytes [3, 4, 9])
+  expectEq messages[1]! (bytes [3, 4, 9])
     "second bidirectional-streaming response should transform second request"
   expectEq (response.metadata.get? "handled-by") (some "bidirectional-streaming")
     "bidirectional-streaming handler metadata should be preserved"
 
 def reflectionBody (request : Services.Reflection.Request) : IO ByteArray := do
-  let data ← expectProtoOk (Services.Reflection.Request.encode request)
-  expectStatusOk (Message.encode { data := data })
+  expectProtoOk (Services.Reflection.Request.encode request)
 
 def dispatchReflection (registry : Registry) (serviceName : String)
     (request : Services.Reflection.Request) : IO Services.Reflection.Response := do
   let body ← reflectionBody request
   let method := Services.Reflection.methodNameForService serviceName
   let response ← runGrpcM (registry.dispatchBidirectionalStreaming
-    (requestHeadersForPath method.path) body)
-  expectEq response.messages.size 1 "reflection request should emit one response"
-  expectProtoOk (Services.Reflection.Response.decode response.messages[0]!)
+    (requestHeadersForPath method.path) (← runGrpcM (MessageStream.ofArray #[body])))
+  let messages ← runGrpcM response.messages.collect
+  expectEq messages.size 1 "reflection request should emit one response"
+  expectProtoOk (Services.Reflection.Response.decode messages[0]!)
 
 def testReflectionService : IO Unit := do
   let echoMethod : MethodName := { service := "lean.example.proto.NoteService", method := "Echo" }
-  let registry :=
-    Services.Reflection.register <|
-      Registry.empty.registerUnary echoMethod fun request => do
-        pure { data := request.data }
+  let base ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun request =>
+    pure { data := request.data }
+  let registry ← IO.ofExcept (Services.Reflection.register base)
 
   for reflectionService in Services.Reflection.reflectionServiceNames do
     let response ← dispatchReflection registry reflectionService {
@@ -612,10 +613,9 @@ def testReflectionService : IO Unit := do
           "reflection list_services should include the v1alpha reflection service"
     | _ => throw (IO.userError "reflection list_services returned the wrong response kind")
 
-  let stableRegistry := Services.Reflection.registerV1With {
+  let stableRegistry ← IO.ofExcept <| Services.Reflection.registerV1With {
     serviceNames := #[Services.Reflection.v1alphaServiceName]
-  } <| Registry.empty.registerUnary echoMethod fun request => do
-    pure { data := request.data }
+  } base
   let stableResponse ← dispatchReflection stableRegistry Services.Reflection.v1ServiceName {
     kind := some (.listServices "")
   }
@@ -631,14 +631,15 @@ def testReflectionService : IO Unit := do
   | _ => throw (IO.userError "stable reflection list_services returned the wrong response kind")
   let alphaBody ← reflectionBody { kind := some (.listServices "") }
   let alphaResult ← (stableRegistry.dispatchBidirectionalStreaming
-    (requestHeadersForPath Services.Reflection.v1alphaMethodName.path) alphaBody).run
+    (requestHeadersForPath Services.Reflection.v1alphaMethodName.path)
+    (← runGrpcM (MessageStream.ofArray #[alphaBody]))).run
   let alphaStatus ← expectStatusError alphaResult
   expectEq alphaStatus.code Code.unimplemented
     "stable reflection unexpectedly registered the v1alpha route"
 
   let rootDescriptor := bytes [1, 2, 3]
   let dependencyDescriptor := bytes [4, 5, 6]
-  let registry := Services.Reflection.registerWith {
+  let registry ← IO.ofExcept <| Services.Reflection.registerWith {
     serviceNames := #["lean.example.proto.NoteService"],
     files := #[
       {
@@ -746,50 +747,51 @@ def testStreamNativeDispatch : IO Unit := do
     method := "AsyncStreamList"
   }
 
-  let serverStreamingRegistry := Registry.empty.registerServerStreamingStreamCodec
-    listMethod rawByteCodec rawByteCodec fun input => do
+  let serverStreamingRegistry ← IO.ofExcept <| Registry.empty.registerServerStreamingCodec
+    listMethod rawByteCodec rawByteCodec fun _ input => do
       MessageStream.ofArray #[input.append (bytes [9]), bytes [4, 5, 6]]
   let requestMessage : Message := { data := bytes [1, 2, 3] }
   let body ← expectStatusOk requestMessage.encode
   let listHeaders := requestHeadersForPath "/lean.example.proto.NoteService/StreamList"
   let listResponse ← runGrpcM (serverStreamingRegistry.dispatchServerStreaming listHeaders body)
   expectEq listResponse.status.code Code.ok "stream-native server-streaming status should be OK"
-  expectEq listResponse.messages.size 2 "stream-native server-streaming should emit two messages"
-  expectEq listResponse.messages[0]! (bytes [1, 2, 3, 9])
+  let messages ← runGrpcM listResponse.messages.collect
+  expectEq messages.size 2 "stream-native server-streaming should emit two messages"
+  expectEq messages[0]! (bytes [1, 2, 3, 9])
     "stream-native server-streaming should transform the unary request"
-  expectEq listResponse.messages[1]! (bytes [4, 5, 6])
+  expectEq messages[1]! (bytes [4, 5, 6])
     "stream-native server-streaming should emit subsequent stream values"
 
-  let clientStreamingRegistry := Registry.empty.registerClientStreamingStreamCodec
-    collectMethod rawByteCodec rawByteCodec fun input => do
+  let clientStreamingRegistry ← IO.ofExcept <| Registry.empty.registerClientStreamingCodec
+    collectMethod rawByteCodec rawByteCodec fun _ input => do
       let messages ← input.collect
       pure (messages.foldl (fun out message => out.append message) ByteArray.empty)
-  let firstBody ← expectStatusOk (Message.encode { data := bytes [1, 2] })
-  let secondBody ← expectStatusOk (Message.encode { data := bytes [3, 4] })
+  let inputs := MessageStream.ofArray #[bytes [1, 2], bytes [3, 4]]
   let collectHeaders := requestHeadersForPath "/lean.example.proto.NoteService/StreamCollect"
   let collectResponse ← runGrpcM
-    (clientStreamingRegistry.dispatchClientStreaming collectHeaders (firstBody.append secondBody))
+    (clientStreamingRegistry.dispatchClientStreaming collectHeaders (← runGrpcM inputs))
   expectEq collectResponse.status.code Code.ok "stream-native client-streaming status should be OK"
   expectEq collectResponse.data (bytes [1, 2, 3, 4])
     "stream-native client-streaming should let handlers consume request streams"
 
-  let bidiRegistry := Registry.empty.registerBidirectionalStreamingStreamCodec
-    chatMethod rawByteCodec rawByteCodec fun input => do
+  let bidiRegistry ← IO.ofExcept <| Registry.empty.registerBidirectionalStreamingCodec
+    chatMethod rawByteCodec rawByteCodec fun _ input => do
       let messages ← input.collect
       MessageStream.ofArray (messages.map fun message => message.append (bytes [8]))
   let chatHeaders := requestHeadersForPath "/lean.example.proto.NoteService/StreamChat"
   let chatResponse ← runGrpcM
-    (bidiRegistry.dispatchBidirectionalStreaming chatHeaders (firstBody.append secondBody))
+    (bidiRegistry.dispatchBidirectionalStreaming chatHeaders (← runGrpcM inputs))
   expectEq chatResponse.status.code Code.ok "stream-native bidi status should be OK"
-  expectEq chatResponse.messages.size 2 "stream-native bidi should emit response stream messages"
-  expectEq chatResponse.messages[0]! (bytes [1, 2, 8])
+  let messages ← runGrpcM chatResponse.messages.collect
+  expectEq messages.size 2 "stream-native bidi should emit response stream messages"
+  expectEq messages[0]! (bytes [1, 2, 8])
     "stream-native bidi should transform the first request message"
-  expectEq chatResponse.messages[1]! (bytes [3, 4, 8])
+  expectEq messages[1]! (bytes [3, 4, 8])
     "stream-native bidi should transform the second request message"
 
   let incrementalSeenFirst ← IO.mkRef false
-  let incrementalRegistry := Registry.empty.registerClientStreamingStreamCodec
-    incrementalCollectMethod rawByteCodec rawByteCodec fun input => do
+  let incrementalRegistry ← IO.ofExcept <| Registry.empty.registerClientStreamingCodec
+    incrementalCollectMethod rawByteCodec rawByteCodec fun _ input => do
       match ← input.recv? with
       | some first =>
           incrementalSeenFirst.set true
@@ -799,7 +801,7 @@ def testStreamNativeDispatch : IO Unit := do
   let incrementalHeaders :=
     requestHeadersForPath "/lean.example.proto.NoteService/IncrementalStreamCollect"
   let incrementalTask ← IO.asTask do
-    runGrpcM (incrementalRegistry.dispatchClientStreamingMessageStream
+    runGrpcM (incrementalRegistry.dispatchClientStreaming
       incrementalHeaders incrementalProducer.stream)
   runGrpcM (incrementalProducer.send (bytes [6, 7]))
   waitUntil "stream-native client-streaming handler did not observe first message before close" observeTimeoutMs
@@ -809,13 +811,13 @@ def testStreamNativeDispatch : IO Unit := do
     "stream-native client-streaming message-stream dispatch should not wait for request close"
   runGrpcM incrementalProducer.cancel
 
-  let lazyBidiRegistry := Registry.empty.registerBidirectionalStreamingStreamCodec
-    lazyChatMethod rawByteCodec rawByteCodec fun input => do
+  let lazyBidiRegistry ← IO.ofExcept <| Registry.empty.registerBidirectionalStreamingCodec
+    lazyChatMethod rawByteCodec rawByteCodec fun _ input => do
       pure (input.mapM fun message => pure (message.append (bytes [7])))
   let lazyProducer ← runGrpcM (MessageStream.pipe (α := ByteArray) (capacity := some 1))
   let lazyHeaders := requestHeadersForPath "/lean.example.proto.NoteService/LazyStreamChat"
   let lazyResponse ← runGrpcM
-    (lazyBidiRegistry.dispatchBidirectionalStreamingMessageStream lazyHeaders lazyProducer.stream)
+    (lazyBidiRegistry.dispatchBidirectionalStreaming lazyHeaders lazyProducer.stream)
   let lazyRecvTask ← IO.asTask do
     lazyResponse.messages.recv?.run
   runGrpcM (lazyProducer.send (bytes [8, 8]))
@@ -828,8 +830,8 @@ def testStreamNativeDispatch : IO Unit := do
   runGrpcM lazyProducer.cancel
 
   let asyncProducerTask ← IO.mkRef (none : Option (Task (Except IO.Error Unit)))
-  let asyncRegistry := Registry.empty.registerServerStreamingStreamCodec
-    asyncListMethod rawByteCodec rawByteCodec fun input => do
+  let asyncRegistry ← IO.ofExcept <| Registry.empty.registerServerStreamingCodec
+    asyncListMethod rawByteCodec rawByteCodec fun _ input => do
       let producer ← MessageStream.pipe (α := ByteArray) (capacity := some 1)
       let task ← IO.asTask do
         runGrpcM do
@@ -842,10 +844,11 @@ def testStreamNativeDispatch : IO Unit := do
   let asyncHeaders := requestHeadersForPath "/lean.example.proto.NoteService/AsyncStreamList"
   let asyncResponse ← runGrpcM (asyncRegistry.dispatchServerStreaming asyncHeaders body)
   expectEq asyncResponse.status.code Code.ok "producer-backed server-streaming status should be OK"
-  expectEq asyncResponse.messages.size 2 "producer-backed server-streaming should emit two messages"
-  expectEq asyncResponse.messages[0]! (bytes [1, 2, 3, 7])
+  let messages ← runGrpcM asyncResponse.messages.collect
+  expectEq messages.size 2 "producer-backed server-streaming should emit two messages"
+  expectEq messages[0]! (bytes [1, 2, 3, 7])
     "producer-backed server-streaming should transform the unary request"
-  expectEq asyncResponse.messages[1]! (bytes [8, 9])
+  expectEq messages[1]! (bytes [8, 9])
     "producer-backed server-streaming should emit asynchronous stream values"
   match ← asyncProducerTask.get with
   | none => throw (IO.userError "expected producer task to start")
@@ -889,7 +892,7 @@ def testDeadlineExceededDispatch : IO Unit := do
   let listMethod : MethodName := { service := "lean.example.proto.NoteService", method := "List" }
   let collectMethod : MethodName := { service := "lean.example.proto.NoteService", method := "Collect" }
   let chatMethod : MethodName := { service := "lean.example.proto.NoteService", method := "Chat" }
-  let registry := Registry.empty
+  let registry ← IO.ofExcept <| Registry.empty
     |>.registerUnary echoMethod (fun request => do
       IO.sleep 20
       pure {
@@ -897,21 +900,21 @@ def testDeadlineExceededDispatch : IO Unit := do
         data := request.data,
         status := Status.ok
       })
-    |>.registerServerStreaming listMethod (fun request => do
+  let registry ← IO.ofExcept <| registry.registerServerStreaming listMethod (fun request => do
       IO.sleep 20
       pure {
         metadata := _root_.Http2.Headers.empty,
-        messages := #[request.data],
+        messages := ← MessageStream.ofArray #[request.data],
         status := Status.ok
       })
-    |>.registerClientStreaming collectMethod (fun request => do
+  let registry ← IO.ofExcept <| registry.registerClientStreaming collectMethod (fun request => do
       IO.sleep 20
       pure {
         metadata := _root_.Http2.Headers.empty,
-        data := request.messages.foldl (fun out message => out.append message) ByteArray.empty,
+        data := (← request.messages.collect).foldl (fun out message => out.append message) ByteArray.empty,
         status := Status.ok
       })
-    |>.registerBidirectionalStreaming chatMethod (fun request => do
+  let registry ← IO.ofExcept <| registry.registerBidirectionalStreaming chatMethod (fun request => do
       IO.sleep 20
       pure {
         metadata := _root_.Http2.Headers.empty,
@@ -921,7 +924,7 @@ def testDeadlineExceededDispatch : IO Unit := do
 
   let requestMessage : Message := { data := bytes [1, 2, 3] }
   let body ← expectStatusOk requestMessage.encode
-  let secondBody ← expectStatusOk (Message.encode { data := bytes [4, 5, 6] })
+  let inputs := MessageStream.ofArray #[requestMessage.data, bytes [4, 5, 6]]
 
   let echoStatus ← expectGrpcMError <|
     registry.dispatchUnary (requestHeaders.insert "grpc-timeout" "1m") body
@@ -936,8 +939,8 @@ def testDeadlineExceededDispatch : IO Unit := do
     "server-streaming handlers should respect grpc-timeout deadlines"
 
   let streamCancelled ← IO.mkRef false
-  let streamDeadlineRegistry := Registry.empty
-    |>.registerServerStreamingStream listMethod (fun _request => do
+  let streamDeadlineRegistry ← IO.ofExcept <| Registry.empty
+    |>.registerServerStreaming listMethod (fun _request => do
       let stream : MessageStream ByteArray := {
         recv? := do
           IO.sleep 20
@@ -950,18 +953,19 @@ def testDeadlineExceededDispatch : IO Unit := do
         messages := stream,
         status := Status.ok
       })
-  let streamDeadlineStatus ← expectGrpcMError <|
-    streamDeadlineRegistry.dispatchServerStreaming
+  let streamDeadlineStatus ← expectGrpcMError <| do
+    let response ← streamDeadlineRegistry.dispatchServerStreaming
       ((requestHeadersForPath "/lean.example.proto.NoteService/List").insert "grpc-timeout" "1m")
       body
+    response.messages.collect
   expectEq streamDeadlineStatus.code Code.deadlineExceeded
     "server-streaming response streams should respect grpc-timeout deadlines"
   expect (← streamCancelled.get)
     "deadline-expired response streams should be cancelled"
 
   let cumulativeStreamCancelled ← IO.mkRef false
-  let cumulativeStreamDeadlineRegistry := Registry.empty
-    |>.registerServerStreamingStream listMethod (fun request => do
+  let cumulativeStreamDeadlineRegistry ← IO.ofExcept <| Registry.empty
+    |>.registerServerStreaming listMethod (fun request => do
       let sent ← IO.mkRef false
       let stream : MessageStream ByteArray := {
         recv? := do
@@ -980,10 +984,11 @@ def testDeadlineExceededDispatch : IO Unit := do
         messages := stream,
         status := Status.ok
       })
-  let cumulativeStreamDeadlineStatus ← expectGrpcMError <|
-    cumulativeStreamDeadlineRegistry.dispatchServerStreaming
+  let cumulativeStreamDeadlineStatus ← expectGrpcMError <| do
+    let response ← cumulativeStreamDeadlineRegistry.dispatchServerStreaming
       ((requestHeadersForPath "/lean.example.proto.NoteService/List").insert "grpc-timeout" "100m")
       body
+    response.messages.collect
   expectEq cumulativeStreamDeadlineStatus.code Code.deadlineExceeded
     "server-streaming response streams should use one cumulative grpc-timeout deadline"
   expect (← cumulativeStreamCancelled.get)
@@ -992,12 +997,12 @@ def testDeadlineExceededDispatch : IO Unit := do
   let collectStatus ← expectGrpcMError <|
     registry.dispatchClientStreaming
       ((requestHeadersForPath "/lean.example.proto.NoteService/Collect").insert "grpc-timeout" "1m")
-      (body.append secondBody)
+      (← runGrpcM inputs)
   expectEq collectStatus.code Code.deadlineExceeded
     "client-streaming handlers should respect grpc-timeout deadlines"
 
-  let streamCollectRegistry := Registry.empty
-    |>.registerClientStreamingStream collectMethod (fun request => do
+  let streamCollectRegistry ← IO.ofExcept <| Registry.empty
+    |>.registerClientStreaming collectMethod (fun request => do
       let messages ← request.messages.collect
       pure {
         metadata := _root_.Http2.Headers.empty,
@@ -1016,7 +1021,7 @@ def testDeadlineExceededDispatch : IO Unit := do
         pure (some (bytes [9, 9, 9]))
   }
   let streamCollectStatus ← expectGrpcMError <|
-    streamCollectRegistry.dispatchClientStreamingMessageStream
+    streamCollectRegistry.dispatchClientStreaming
       ((requestHeadersForPath "/lean.example.proto.NoteService/Collect").insert "grpc-timeout" "100m")
       slowInputStream
   expectEq streamCollectStatus.code Code.deadlineExceeded
@@ -1025,7 +1030,7 @@ def testDeadlineExceededDispatch : IO Unit := do
   let chatStatus ← expectGrpcMError <|
     registry.dispatchBidirectionalStreaming
       ((requestHeadersForPath "/lean.example.proto.NoteService/Chat").insert "grpc-timeout" "1m")
-      (body.append secondBody)
+      (← runGrpcM inputs)
   expectEq chatStatus.code Code.deadlineExceeded
     "bidirectional-streaming handlers should respect grpc-timeout deadlines"
 
@@ -1035,7 +1040,7 @@ therefore completes under one shared observation budget, far ahead of its wire
 deadline. -/
 def testConcurrentAsyncDeadlineDispatch : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "Echo" }
-  let registry := Registry.empty.registerUnary method fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     pure { metadata := _root_.Http2.Headers.empty, data := request.data, status := Status.ok }
   let payload := bytes [1, 2, 3]
   let body ← expectStatusOk (Message.encode { data := payload })
@@ -1043,7 +1048,7 @@ def testConcurrentAsyncDeadlineDispatch : IO Unit := do
   let callCount : Nat := 64
   let mut tasks : Array (Task (Except IO.Error (Except Status UnaryResponse))) := #[]
   for _ in [0:callCount] do
-    tasks := tasks.push (← Std.Async.Async.toIO (registry.dispatchUnaryAsync metadata body))
+    tasks := tasks.push (← IO.asTask (registry.dispatchUnary metadata body).run)
 
   let allFinished : IO Bool := do
     let mut finished := true
@@ -1073,12 +1078,12 @@ def testDeadlineSchedulerShutdown : IO Unit := do
   let expiredCount ← IO.mkRef 0
   let liveFailureCount ← IO.mkRef 0
   let futureFailureCount ← IO.mkRef 0
-  let deadline := (← IO.monoNanosNow) + 60000000000
+  let deadline := (← MonoInstantNs.now).add (.ofMilliseconds 60000)
   let expire : IO Unit := expiredCount.modify fun count => count + 1
   let failLive : IO Unit := liveFailureCount.modify fun count => count + 1
 
   let unregisterFirst ← scheduler.register deadline expire failLive
-  let unregisterSecond ← scheduler.register (deadline + 1) expire failLive
+  let unregisterSecond ← scheduler.register (deadline.add ⟨1⟩) expire failLive
   Std.Async.Async.block scheduler.shutdown
 
   expectEq (← liveFailureCount.get) 2
@@ -1095,7 +1100,7 @@ def testDeadlineSchedulerShutdown : IO Unit := do
     "idempotent unregister should not repeat shutdown failure callbacks"
 
   let failFuture : IO Unit := futureFailureCount.modify fun count => count + 1
-  let unregisterFuture ← scheduler.register (deadline + 2) expire failFuture
+  let unregisterFuture ← scheduler.register (deadline.add ⟨2⟩) expire failFuture
   expectEq (← futureFailureCount.get) 1
     "registration after shutdown should fail synchronously"
   expectEq (← expiredCount.get) 0
@@ -1110,12 +1115,12 @@ has already elapsed, dispatch rejects the call before scheduling the handler. -/
 def testExpiredInjectedDeadlineSkipsHandler : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "Echo" }
   let invoked ← IO.mkRef false
-  let registry := Registry.empty.registerUnary method fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     invoked.set true
     pure { metadata := _root_.Http2.Headers.empty, data := request.data, status := Status.ok }
   let body ← expectStatusOk (Message.encode { data := bytes [4, 5, 6] })
-  let result ← (registry.dispatchUnaryAsync
-    (requestHeaders.insert "grpc-timeout" "30S") body (headerDeadline := some 0)).block
+  let result ← (registry.dispatchUnary
+    (requestHeaders.insert "grpc-timeout" "30S") body (headerDeadline := some ⟨0⟩)).run
   let status ← expectStatusError result
   expectEq status.code Code.deadlineExceeded
     "an already-expired injected deadline should return DEADLINE_EXCEEDED"
@@ -1126,18 +1131,18 @@ def testExpiredInjectedDeadlineSkipsHandler : IO Unit := do
 exact value to the handler rather than restarting the metadata duration. -/
 def testInjectedHeaderDeadlinePreserved : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "Echo" }
-  let seenDeadline ← IO.mkRef (none : Option (Option Nat))
-  let registry := Registry.empty.registerUnary method fun request => do
+  let seenDeadline ← IO.mkRef (none : Option (Option MonoInstantNs))
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     seenDeadline.set (some request.deadline)
     pure { metadata := _root_.Http2.Headers.empty, data := request.data, status := Status.ok }
   let body ← expectStatusOk (Message.encode { data := bytes [7, 8, 9] })
   let now ← IO.monoNanosNow
-  let injectedDeadline := now + 60000000000
+  let injectedDeadline : MonoInstantNs := ⟨now + 60000000000⟩
   -- Deliberately disagree with the one-hour metadata duration: equality with
   -- this injected instant proves dispatch did not recompute the deadline.
-  let result ← (registry.dispatchUnaryAsync
+  let result ← (registry.dispatchUnary
     (requestHeaders.insert "grpc-timeout" "1H") body
-    (headerDeadline := some injectedDeadline)).block
+    (headerDeadline := some injectedDeadline)).run
   let response ← expectStatusOk result
   expectEq response.data (bytes [7, 8, 9])
     "a live injected deadline should allow an immediate handler to complete"
@@ -1146,7 +1151,7 @@ def testInjectedHeaderDeadlinePreserved : IO Unit := do
 
 def testHandlerExceptionDispatch : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "Echo" }
-  let registry := Registry.empty.registerUnary method fun _request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun _request => do
     throwGrpcIo "handler exploded"
   let requestMessage : Message := { data := bytes [1, 2, 3] }
   let body ← expectStatusOk requestMessage.encode
@@ -1160,7 +1165,7 @@ def testResponseMetadataValidationDispatch : IO Unit := do
   let requestMessage : Message := { data := bytes [1, 2, 3] }
   let body ← expectStatusOk requestMessage.encode
 
-  let reservedInitial := Registry.empty.registerUnary method fun request => do
+  let reservedInitial ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     pure {
       metadata := _root_.Http2.Headers.empty.insert "content-type" "text/plain",
       data := request.data,
@@ -1172,7 +1177,7 @@ def testResponseMetadataValidationDispatch : IO Unit := do
   expectEq initialStatus.message (some "reserved gRPC response metadata name content-type")
     "reserved response metadata error should identify the header"
 
-  let reservedInitialDetails := Registry.empty.registerUnary method fun request => do
+  let reservedInitialDetails ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     pure {
       metadata := Grpc.Metadata.insertBinary _root_.Http2.Headers.empty
         "grpc-status-details-bin" (bytes [1, 2]),
@@ -1186,7 +1191,7 @@ def testResponseMetadataValidationDispatch : IO Unit := do
     (some "reserved gRPC response metadata name grpc-status-details-bin")
     "initial grpc-status-details-bin error should identify the header"
 
-  let reservedTrailer := Registry.empty.registerUnary method fun request => do
+  let reservedTrailer ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     pure {
       metadata := _root_.Http2.Headers.empty,
       data := request.data,
@@ -1199,7 +1204,7 @@ def testResponseMetadataValidationDispatch : IO Unit := do
   expectEq trailerStatus.message (some "reserved gRPC trailer metadata name grpc-status")
     "reserved response trailer error should identify the header"
 
-  let connectionSpecific := Registry.empty.registerUnary method fun request => do
+  let connectionSpecific ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     pure {
       metadata := _root_.Http2.Headers.empty.insert "connection" "close",
       data := request.data,
@@ -1212,7 +1217,7 @@ def testResponseMetadataValidationDispatch : IO Unit := do
     (some "HTTP/2 connection-specific metadata is forbidden: connection")
     "connection-specific response metadata error should identify the header"
 
-  let statusDetailsTrailer := Registry.empty.registerUnary method fun _request => do
+  let statusDetailsTrailer ← IO.ofExcept <| Registry.empty.registerUnary method fun _request => do
     pure {
       metadata := _root_.Http2.Headers.empty,
       data := ByteArray.empty,
@@ -1226,7 +1231,7 @@ def testResponseMetadataValidationDispatch : IO Unit := do
   expectEq (detailsResponse.trailers.get? "grpc-status-details-bin") (some "AQI")
     "grpc-status-details-bin trailer should use unpadded base64"
 
-  let okStatusDetailsTrailer := Registry.empty.registerUnary method fun request => do
+  let okStatusDetailsTrailer ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     pure {
       metadata := _root_.Http2.Headers.empty,
       data := request.data,
@@ -1242,7 +1247,7 @@ def testResponseMetadataValidationDispatch : IO Unit := do
     (some "grpc-status-details-bin is only valid for non-OK statuses")
     "OK grpc-status-details-bin rejection should explain the status constraint"
 
-  let invalidAscii := Registry.empty.registerUnary method fun request => do
+  let invalidAscii ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     pure {
       metadata := _root_.Http2.Headers.empty.push (_root_.Http2.Header.of "x-meta" "bad\nvalue"),
       data := request.data,
@@ -1254,7 +1259,7 @@ def testResponseMetadataValidationDispatch : IO Unit := do
 
 def testMessageSizeLimits : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "Echo" }
-  let registry := Registry.empty.registerUnary method fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     pure {
       metadata := _root_.Http2.Headers.empty,
       data := request.data,
@@ -1268,7 +1273,7 @@ def testMessageSizeLimits : IO Unit := do
   expectEq receiveStatus.code Code.resourceExhausted
     "oversized inbound unary messages should fail with RESOURCE_EXHAUSTED"
 
-  let sendLimited := Registry.empty
+  let sendLimited ← IO.ofExcept <| Registry.empty
     |>.withMaxSendMessageSize 2
     |>.registerUnary method (fun _request => do
       pure {
@@ -1281,7 +1286,7 @@ def testMessageSizeLimits : IO Unit := do
   expectEq sendStatus.code Code.resourceExhausted
     "oversized outbound unary messages should fail with RESOURCE_EXHAUSTED"
 
-  let nonOkSendLimited := Registry.empty
+  let nonOkSendLimited ← IO.ofExcept <| Registry.empty
     |>.withMaxSendMessageSize 2
     |>.registerUnary method (fun _request => do
       pure {
@@ -1296,23 +1301,24 @@ def testMessageSizeLimits : IO Unit := do
     "non-OK unary responses should preserve handler status messages"
 
   let streamMethod : MethodName := { service := "lean.example.proto.NoteService", method := "List" }
-  let streamSendLimited := Registry.empty
+  let streamSendLimited ← IO.ofExcept <| Registry.empty
     |>.withMaxSendMessageSize 2
     |>.registerServerStreaming streamMethod (fun request => do
       pure {
         metadata := _root_.Http2.Headers.empty,
-        messages := #[request.data],
+        messages := ← MessageStream.ofArray #[request.data],
         status := Status.ok
       })
   let streamHeaders := requestHeadersForPath "/lean.example.proto.NoteService/List"
-  let streamSendStatus ← expectGrpcMError
-    (streamSendLimited.dispatchServerStreaming streamHeaders body)
+  let streamSendStatus ← expectGrpcMError do
+    let stream ← streamSendLimited.dispatchServerStreaming streamHeaders body
+    stream.messages.collect
   expectEq streamSendStatus.code Code.resourceExhausted
     "oversized outbound server-streaming messages should fail with RESOURCE_EXHAUSTED"
 
 def testHttp2H2CServer : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "Echo" }
-  let registry := Registry.empty.registerUnary method fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     pure {
       metadata := _root_.Http2.Headers.empty.insert "handled-by" "h2c-server",
       data := request.data,
@@ -1403,7 +1409,7 @@ def testHttp2H2CServer : IO Unit := do
 
 def testHttp2ServeManagedLifecycle : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "Echo" }
-  let registry := Registry.empty.registerUnary method fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     pure {
       metadata := _root_.Http2.Headers.empty.insert "handled-by" "managed-h2c-server",
       data := request.data,
@@ -1530,7 +1536,7 @@ which the remote half can drain and the connection can serve another stream. -/
 def testHttp2H2CServerExpiresIncompleteUnaryBody : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "Echo" }
   let handled ← IO.mkRef (none : Option ByteArray)
-  let registry := Registry.empty.registerUnary method fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     handled.set (some request.data)
     pure { metadata := _root_.Http2.Headers.empty, data := request.data, status := Status.ok }
 
@@ -1658,7 +1664,7 @@ def testHttp2H2CServerExpiresIncompleteUnaryBody : IO Unit := do
 def testHttp2H2CServerReadsWhileStreamOpen : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "OpenStream" }
   let producerRef ← IO.mkRef (none : Option (MessageStream.Producer ByteArray))
-  let registry := Registry.empty.registerServerStreamingStream method fun _request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerServerStreaming method fun _request => do
     let producer ← MessageStream.pipe (α := ByteArray) (capacity := some 1)
     producerRef.set (some producer)
     pure {
@@ -1750,7 +1756,7 @@ def testHttp2H2CServerReadsWhileStreamOpen : IO Unit := do
 def testHttp2H2CServerFlushesActiveStreamOnWindowUpdate : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "FlowControlledStream" }
   let producerRef ← IO.mkRef (none : Option (MessageStream.Producer ByteArray))
-  let registry := Registry.empty.registerServerStreamingStream method fun _request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerServerStreaming method fun _request => do
     let producer ← MessageStream.pipe (α := ByteArray) (capacity := some 1)
     producerRef.set (some producer)
     pure {
@@ -1856,7 +1862,7 @@ def testHttp2H2CServerFlushesActiveStreamOnWindowUpdate : IO Unit := do
 
 def testHttp2H2CServerBidirectionalRespondsBeforeClientEndStream : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "EarlyChat" }
-  let registry := Registry.empty.registerBidirectionalStreamingStream method fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerBidirectionalStreaming method fun request => do
     pure {
       metadata := _root_.Http2.Headers.empty.insert "handled-by" "h2c-early-bidi",
       messages := request.messages.mapM fun message => pure (message.append (bytes [7])),
@@ -1950,7 +1956,7 @@ def testHttp2H2CCompletedBidirectionalFlushesPendingTerminalOnWindowUpdate : IO 
     method := "FlowControlledChat"
   }
   let responseData := bytes [9, 8, 7, 6]
-  let registry := Registry.empty.registerBidirectionalStreamingStream method fun _request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerBidirectionalStreaming method fun _request => do
     let messages ← MessageStream.ofArray #[responseData]
     pure {
       metadata := _root_.Http2.Headers.empty.insert "handled-by" "h2c-flow-bidi",
@@ -2033,7 +2039,7 @@ def testHttp2H2CServerCancelsStreamOnRst : IO Unit := do
   let startedRef ← IO.mkRef false
   let cancelledRef ← IO.mkRef false
   let cancelCountRef ← IO.mkRef 0
-  let registry := Registry.empty.registerServerStreamingStream method fun _request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerServerStreaming method fun _request => do
     startedRef.set true
     let stream : MessageStream ByteArray := {
       recv? := cancelledRecvLoop cancelledRef,
@@ -2127,7 +2133,7 @@ def testHttp2H2CServerCancelsStreamOnDisconnect : IO Unit := do
   let attemptSendRef ← IO.mkRef false
   let producerTaskRef ← IO.mkRef (none : Option (Task (Except IO.Error Unit)))
   let producerSendResultRef ← IO.mkRef (none : Option (Except Status Unit))
-  let registry := Registry.empty.registerServerStreamingStream method fun _request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerServerStreaming method fun _request => do
     startedRef.set true
     let producer ← MessageStream.pipe (α := ByteArray) (capacity := some 1)
     let producerTask ← IO.asTask do
@@ -2211,7 +2217,7 @@ def testHttp2H2CServerCancelsPipeStreamOnRst : IO Unit := do
   let attemptSendRef ← IO.mkRef false
   let producerTaskRef ← IO.mkRef (none : Option (Task (Except IO.Error Unit)))
   let producerSendResultRef ← IO.mkRef (none : Option (Except Status Unit))
-  let registry := Registry.empty.registerServerStreamingStream method fun _request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerServerStreaming method fun _request => do
     startedRef.set true
     let producer ← MessageStream.pipe (α := ByteArray) (capacity := some 1)
     let producerTask ← IO.asTask do
@@ -2315,7 +2321,7 @@ and keep serving.  Before this was contained, the same frame produced
 GOAWAY(INTERNAL_ERROR) and killed every other stream on the connection. -/
 def testHttp2StreamErrorContainment : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "Echo" }
-  let registry := Registry.empty.registerUnary method fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     pure { metadata := _root_.Http2.Headers.empty, data := request.data, status := Status.ok }
 
   let server ← Grpc.Server.serve registry { address := Grpc.Server.loopback 0 }
@@ -2417,7 +2423,7 @@ RST_STREAM(FRAME_SIZE_ERROR) on that stream — no GOAWAY — and the connection
 then serves a fresh request. -/
 def testHttp2PriorityFrameSizeContainment : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "Echo" }
-  let registry := Registry.empty.registerUnary method fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     pure { metadata := _root_.Http2.Headers.empty, data := request.data, status := Status.ok }
 
   let server ← Grpc.Server.serve registry { address := Grpc.Server.loopback 0 }
@@ -2537,13 +2543,13 @@ def testDeadlinePropagation : IO Unit := do
   | _ => throw (IO.userError "a request without a deadline should propagate none")
 
   -- A deadline already in the past refuses the downstream call.
-  match ← Deadline.remaining? (some 0) with
+  match ← Deadline.remaining? (some ⟨0⟩) with
   | .exceeded => pure ()
   | _ => throw (IO.userError "an expired deadline should report exceeded")
 
   -- A live deadline yields a timeout no longer than what remains.
   let now ← IO.monoNanosNow
-  match ← Deadline.remaining? (some (now + 5000000000)) with
+  match ← Deadline.remaining? (some ⟨now + 5000000000⟩) with
   | .remaining timeout =>
       expect (timeout.toNanoseconds <= 5000000000 + timeout.unit.nanoseconds)
         "propagated timeout should not exceed the remaining time by more than one unit"
@@ -2558,7 +2564,7 @@ def testDeadlinePropagation : IO Unit := do
         "propagating must preserve the caller's metadata"
   | .error status => throw (IO.userError s!"unexpected error: {status.messageD}")
   let now ← IO.monoNanosNow
-  match ← base.propagating (some (now + 2000000000)) with
+  match ← base.propagating (some ⟨now + 2000000000⟩) with
   | .ok options =>
       match options.timeout with
       | none => throw (IO.userError "a live deadline should set a downstream grpc-timeout")
@@ -2569,7 +2575,7 @@ def testDeadlinePropagation : IO Unit := do
               expect (timeout.toNanoseconds <= 2000000000 + timeout.unit.nanoseconds)
                 "downstream grpc-timeout should not exceed the caller's remaining time"
   | .error status => throw (IO.userError s!"unexpected error: {status.messageD}")
-  match ← base.propagating (some 0) with
+  match ← base.propagating (some ⟨0⟩) with
   | .ok _ => throw (IO.userError "an expired deadline should not produce call options")
   | .error status =>
       expectEq status.code Code.deadlineExceeded
@@ -2577,8 +2583,8 @@ def testDeadlinePropagation : IO Unit := do
 
   -- The server hands the absolute deadline to the handler.
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "Echo" }
-  let seenDeadline ← IO.mkRef (none : Option (Option Nat))
-  let registry := Registry.empty.registerUnary method fun request => do
+  let seenDeadline ← IO.mkRef (none : Option (Option MonoInstantNs))
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
     seenDeadline.set (some request.deadline)
     pure { metadata := _root_.Http2.Headers.empty, data := request.data, status := Status.ok }
   let body ← expectStatusOk (Message.encode { data := bytes [1] })

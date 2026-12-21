@@ -36,7 +36,7 @@ def repeatByte (count : Nat) (value : UInt8) : ByteArray :=
 def echoMethod : MethodName :=
   { service := "lean.example.proto.NoteService", method := "Echo" }
 
-def echoRegistry : Registry :=
+def echoRegistry : Except DuplicateMethod Registry :=
   Registry.empty.registerUnary echoMethod fun request => do
     pure { metadata := _root_.Http2.Headers.empty, data := request.data, status := Status.ok }
 
@@ -99,7 +99,7 @@ def sharedConnection : IO (Std.Mutex Grpc.Http2.Connection.State × IO.Ref (Arra
 
 /-- A handler that dies with an IO error still produces a gRPC status response. -/
 def testHandlerCrashReturnsStatus : IO Unit := do
-  let registry := Registry.empty.registerUnary echoMethod fun _ =>
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun _ =>
     ExceptT.mk (throw (IO.userError "handler crashed") : IO (Except Status UnaryResponse))
   let headerBlock ← encodedRequestHeaderBlock
   let headersWire ← frameWire _root_.Http2.FrameType.headers _root_.Http2.FrameFlag.endHeaders 1 headerBlock
@@ -237,7 +237,7 @@ END_STREAM, retaining the request, invoking the handler, or returning stream
 receive credit that could let the peer continue an unbounded upload. -/
 def testAggregateRequestLimitBeforeEndStream : IO Unit := do
   let handlerInvoked ← IO.mkRef false
-  let registry := Registry.empty
+  let registry ← IO.ofExcept <| Registry.empty
     |>.withMaxReceiveMessageSize 8
     |>.registerUnary echoMethod (fun request => do
       handlerInvoked.set true
@@ -313,7 +313,7 @@ def testAggregateDecodedRetentionBound : IO Unit := do
     "exact decoded aggregate limit should be admitted"
 
   let handlerInvoked ← IO.mkRef false
-  let registry := Registry.empty
+  let registry ← IO.ofExcept <| Registry.empty
     |>.withMaxReceiveMessageSize decodedLimit
     |>.registerUnary echoMethod (fun request => do
       handlerInvoked.set true
@@ -349,9 +349,9 @@ def testStreamingDecodedRetentionBound : IO Unit := do
     service := "lean.example.proto.NoteService"
     method := "Collect"
   }
-  let registry := Registry.empty
+  let registry ← IO.ofExcept <| Registry.empty
     |>.withMaxReceiveMessageSize decodedLimit
-    |>.registerClientStreamingStream method (fun request => do
+    |>.registerClientStreaming method (fun request => do
       let messages ← request.messages.collect
       pure {
         metadata := _root_.Http2.Headers.empty
@@ -442,9 +442,10 @@ authorization IO on another stream may occupy that loop indefinitely. -/
 def testPendingBodyDeadlineIndependentOfBlockedAuthorization : IO Unit := do
   let authorizationBlocked ← IO.mkRef false
   let releaseAuthorization ← IO.mkRef false
-  let registry := (Registry.empty.registerUnary echoMethod fun request => do
-      pure { metadata := _root_.Http2.Headers.empty, data := request.data, status := Status.ok })
-    |>.withRequestHeaderAuthorizer (fun entry metadata => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun request => do
+      pure { metadata := _root_.Http2.Headers.empty, data := request.data, status := Status.ok }
+  let registry := registry.withRequestHeaderAuthorizer (fun entry context => do
+      let metadata := context.metadata
       if _root_.Http2.Headers.get? metadata "authorization" == some "block" then
         authorizationBlocked.set true
         while !(← releaseAuthorization.get) do
@@ -484,6 +485,8 @@ def testPendingBodyDeadlineIndependentOfBlockedAuthorization : IO Unit := do
       throw (IO.userError status.message)
   | .ok () => pure ()
   let pendingState ← stateMutex.atomically get
+  let some committed := pendingState.streams[0]?.bind (·.authorization)
+    | throw (IO.userError "pending body lost its authorization")
   expect (Grpc.Http2.Connection.nextPendingDeadline? pendingState).isSome
     "timed request should be waiting for its incomplete body"
   expect (Grpc.Http2.Connection.nextPendingDeadlineFallback? pendingState).isNone
@@ -505,6 +508,8 @@ def testPendingBodyDeadlineIndependentOfBlockedAuthorization : IO Unit := do
     unless ← awaitFlag deadlineEmitted 2000 do
       throw (IO.userError
         "pending-body deadline was delayed by another stream's blocking authorizer")
+    expectEq (← committed.context.request.cancellation.wait.block) CancellationReason.deadline
+      "authorization signal did not expire with the incomplete request"
     expect (!(← IO.hasFinished processing))
       "deadline test requires the other stream's authorizer to remain blocked"
     let blocks ← decodeServerHeaderBlocks (← emittedRef.get)
@@ -533,7 +538,7 @@ def testManagedH2CDeadlineThenConnectionReuse : IO Unit := do
   let slowStarted ← IO.mkRef false
   let slowFinishedNaturally ← IO.mkRef false
   let fastHandled ← IO.mkRef false
-  let registry := Registry.empty.registerUnary echoMethod fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun request => do
     if request.data == slowPayload then
       slowStarted.set true
       IO.sleep 2000
@@ -608,13 +613,14 @@ def testManagedH2CAuthorizerDeadlineThenConnectionReuse : IO Unit := do
   let fastAuthorized ← IO.mkRef false
   let slowHandlerInvoked ← IO.mkRef false
   let fastHandlerInvoked ← IO.mkRef false
-  let registry := (Registry.empty.registerUnary echoMethod fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun request => do
       if request.data == slowPayload then
         slowHandlerInvoked.set true
       else if request.data == fastPayload then
         fastHandlerInvoked.set true
-      pure { metadata := _root_.Http2.Headers.empty, data := request.data, status := Status.ok })
-    |>.withRequestHeaderAuthorizer (fun entry metadata => do
+      pure { metadata := _root_.Http2.Headers.empty, data := request.data, status := Status.ok }
+  let registry := registry.withRequestHeaderAuthorizer (fun entry context => do
+      let metadata := context.metadata
       match _root_.Http2.Headers.get? metadata "authorization" with
       | some "slow-deadline" =>
           authorizerStarted.set true
@@ -691,7 +697,7 @@ def testManagedH2CAuthorizerDeadlineThenConnectionReuse : IO Unit := do
 dispatch and removes stream state without echoing a second RST_STREAM after the
 cancelled handler unwinds. -/
 def testPeerRstCancelsDispatchWithoutEchoReset : IO Unit := do
-  let registry := Registry.empty.registerUnary echoMethod fun _ =>
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun _ =>
     ExceptT.mk cancellableHandlerLoop
   let headerBlock ← encodedRequestHeaderBlock
   let headersWire ← frameWire _root_.Http2.FrameType.headers _root_.Http2.FrameFlag.endHeaders 1 headerBlock
@@ -721,7 +727,7 @@ the polling handler observes cancellation, the dispatch retires without waiting
 for its long deadline, and the peer's terminal RST is not echoed. -/
 def testPeerRstCancelsDeadlineHandlerWithoutEchoReset : IO Unit := do
   let sawCancellation ← IO.mkRef false
-  let registry := Registry.empty.registerUnary echoMethod fun _ =>
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun _ =>
     ExceptT.mk (observedCancellableHandlerLoop sawCancellation)
   let timedHeaders := requestHeaders.insert "grpc-timeout" "1H"
   let encodedHeaders ← expectStatusOk (_root_.Http2.Hpack.encodeHeaderBlock {} timedHeaders)
@@ -797,7 +803,7 @@ private def testResponseHpackCommitOrder : IO Unit := do
       parked.resolve ()
       discard <| IO.wait release.result?
     output.modify (·.append frames)
-  let registry := Registry.empty.registerUnary echoMethod fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun request => do
     if request.data == "second".toUTF8 then discard <| IO.wait parked.result?
     pure { data := request.data, status := Status.ok }
   let process := processShared registry state emit
@@ -851,7 +857,7 @@ exhausting the pending budget or a protocol reset by a zero window increment. -/
 private def testResetAfterCommittedData (automatic : Bool) : IO Unit := do
   let (state, output) ← sharedConnection
   let producer ← expectStatusOk <| ← (MessageStream.pipe (α := ByteArray)).run
-  let registry := (Registry.empty.withMaxSendMessageSize 1).registerServerStreamingStream
+  let registry ← IO.ofExcept <| (Registry.empty.withMaxSendMessageSize 1).registerServerStreaming
     echoMethod fun _ => pure { messages := producer.stream, status := Status.ok }
   state.atomically do
     modify fun s => { s with maxPendingResponseBytes := Message.prefixLength + 1 }
@@ -919,7 +925,7 @@ private def testResetBeforeDataAdmission : IO Unit := do
       return some data
     cancel := do release.resolve ()
   }
-  let registry := Registry.empty.registerServerStreamingStream echoMethod fun _ =>
+  let registry ← IO.ofExcept <| Registry.empty.registerServerStreaming echoMethod fun _ =>
     pure { messages, status := Status.ok }
   let process := processShared registry state (fun frames => output.modify (·.append frames))
   let settings ← expectStatusOk <| _root_.Http2.Settings.frame #[{
@@ -944,7 +950,7 @@ private def testResetBeforeDataAdmission : IO Unit := do
 chunk, but before gRPC handles the reset event for stream 1. -/
 private def testResetInRejectionChunk : IO Unit := do
   let (state, output) ← sharedConnection
-  let process := processShared echoRegistry state (fun frames => output.modify (·.append frames))
+  let process := processShared (← IO.ofExcept echoRegistry) state (fun frames => output.modify (·.append frames))
   let settings ← expectStatusOk <| _root_.Http2.Settings.frame #[{
     id := .initialWindowSize, value := 0 }]
   process (← expectStatusOk settings.encode)
@@ -992,7 +998,7 @@ private def testWindowUpdateDuringResponseAdmission : IO Unit := do
       parked.set true
       while !(← release.get) do IO.sleep 1
     output.modify (·.append frames)
-  let process := processShared echoRegistry state emit
+  let process := processShared (← IO.ofExcept echoRegistry) state emit
   let settings ← expectStatusOk <| _root_.Http2.Settings.frame #[{
     id := .initialWindowSize, value := 0 }]
   process (← expectStatusOk settings.encode)
@@ -1027,7 +1033,7 @@ private def testPendingBodyDeadlineRemoval : IO Unit := do
   let (state, output) ← sharedConnection
   let scheduler ← Grpc.Http2.Connection.DeadlineScheduler.new
   state.atomically do modify fun state => { state with deadlineScheduler := some scheduler }
-  let process := processShared echoRegistry state (fun frames => output.modify (·.append frames))
+  let process := processShared (← IO.ofExcept echoRegistry) state (fun frames => output.modify (·.append frames))
   let headers := requestHeaders.insert "grpc-timeout" "1H"
   try
     for streamId in [1, 3, 5, 7] do
@@ -1060,7 +1066,7 @@ private def testAuthorizationDeadlineFallback : IO Unit := do
   let entered ← IO.mkRef false
   let release ← IO.mkRef false
   let sawCancel ← IO.mkRef false
-  let registry := echoRegistry.withRequestHeaderAuthorizer fun entry _ => do
+  let registry := (← IO.ofExcept echoRegistry).withRequestHeaderAuthorizer fun entry _ => do
     entered.set true
     while !(← release.get) && !(← IO.checkCanceled) do IO.sleep 1
     sawCancel.set (← IO.checkCanceled)
@@ -1089,7 +1095,7 @@ private def testRequestStreamCancellationIsolation : IO Unit := do
   let cancelled ← IO.mkRef false
   let release ← IO.mkRef false
   let method := { echoMethod with method := "Collect" }
-  let registry := echoRegistry.registerClientStreamingStream method fun request => do
+  let registry ← IO.ofExcept <| (← IO.ofExcept echoRegistry).registerClientStreaming method fun request => do
     request.messages.cancel
     cancelled.set true
     while !(← release.get) do IO.sleep 1
@@ -1119,7 +1125,7 @@ private def testRequestStreamCancellationIsolation : IO Unit := do
 
 private def testStreamingRequestTrailers : IO Unit := do
   let (state, output) ← sharedConnection
-  let registry := Registry.empty.registerClientStreamingStream echoMethod fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerClientStreaming echoMethod fun request => do
     let messages ← request.messages.collect
     pure { metadata := {}, data := (toString messages.size).toUTF8, status := Status.ok }
   let process := processShared registry state (fun frames => output.modify (·.append frames))
@@ -1145,10 +1151,11 @@ private def testPlaintextWriterOverflow : IO Unit := do
   let entered ← IO.mkRef false
   let release ← IO.mkRef false
   let sawCancel ← IO.mkRef false
-  let registry := (Registry.empty.registerUnary echoMethod fun _ => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun _ => do
       while !(← entered.get) && !(← release.get) do IO.sleep 1
-      pure { metadata := {}, data := repeatByte 4096 42, status := Status.ok })
-    |>.withRequestHeaderAuthorizer (fun entry metadata => do
+      pure { metadata := {}, data := repeatByte 4096 42, status := Status.ok }
+  let registry := registry.withRequestHeaderAuthorizer (fun entry context => do
+      let metadata := context.metadata
       if metadata.get? "authorization" == some "block" then
         entered.set true
         while !(← release.get) && !(← IO.checkCanceled) do IO.sleep 1

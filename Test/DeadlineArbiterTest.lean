@@ -61,6 +61,17 @@ private def scriptedClock (values : Array Nat) : IO (BaseIO Nat × IO (Array Nat
     pure value
   pure (now, observed.get)
 
+private def invoke (body : ByteArray) (handler : UnaryHandler) (now : BaseIO Nat) :
+    IO (Except Status UnaryResponse) := do
+  let request : RequestContext := {
+    method, metadata, deadline := some ⟨100⟩, cancellation := (← Cancellation.create).signal
+  }
+  let entry : MethodEntry := { name := method, shape := .unary, handler }
+  match ← (Registry.empty.invoke request entry preflight (.body body) (MonoInstantNs.mk <$> now)).run with
+  | .error status => pure (.error status)
+  | .ok (.unary response) => pure (.ok response)
+  | .ok _ => throw (IO.userError "unary handler produced a streaming response")
+
 /-- The inline handler accepts a response only when both exact clock brackets
 are strictly before the absolute deadline. -/
 private def testInlineSuccessBeforeDeadline : IO Unit := do
@@ -70,9 +81,7 @@ private def testInlineSuccessBeforeDeadline : IO Unit := do
     handlerCalls.modify (fun calls => calls + 1)
     pure { data := request.data, status := Status.ok }
   let (now, observed) ← scriptedClock #[99, 99]
-  let result ← Std.Async.Async.block <|
-    Registry.empty.dispatchManagedUnaryInlineUntilAsync
-      metadata body preflight handler 100 now
+  let result ← invoke body handler now
   let response ← expectOk result "dispatch before deadline"
   expect (response.data == ByteArray.mk #[1, 2, 3])
     "before-deadline dispatch changed the handler response"
@@ -90,9 +99,7 @@ private def testInlinePostHandlerExactDeadlineSelfExpiry : IO Unit := do
     handlerCalls.modify (fun calls => calls + 1)
     pure { data := request.data, status := Status.ok }
   let (now, observed) ← scriptedClock #[99, 100]
-  let result ← Std.Async.Async.block <|
-    Registry.empty.dispatchManagedUnaryInlineUntilAsync
-      metadata body preflight handler 100 now
+  let result ← invoke body handler now
   discard <| expectStatus result .deadlineExceeded
     "post-handler exact-deadline self-expiry"
   expect ((← handlerCalls.get) == 1)
@@ -108,9 +115,7 @@ private def testInlineExactDeadlineSuppressesHandler : IO Unit := do
     handlerCalls.modify (fun calls => calls + 1)
     pure { data := request.data, status := Status.ok }
   let (now, observed) ← scriptedClock #[100]
-  let result ← Std.Async.Async.block <|
-    Registry.empty.dispatchManagedUnaryInlineUntilAsync
-      metadata body preflight handler 100 now
+  let result ← invoke body handler now
   discard <| expectStatus result .deadlineExceeded
     "pre-handler exact-deadline self-expiry"
   expect ((← handlerCalls.get) == 0)
@@ -125,9 +130,7 @@ private def testInlineDecodeErrorAtDeadlineSelfExpires : IO Unit := do
     handlerCalls.modify (fun calls => calls + 1)
     pure { status := Status.ok }
   let (now, observed) ← scriptedClock #[100]
-  let result ← Std.Async.Async.block <|
-    Registry.empty.dispatchManagedUnaryInlineUntilAsync
-      metadata ByteArray.empty preflight handler 100 now
+  let result ← invoke ByteArray.empty handler now
   discard <| expectStatus result .deadlineExceeded
     "decode error at exact deadline self-expiry"
   expect ((← handlerCalls.get) == 0)
@@ -143,9 +146,7 @@ private def testTransportFramingErrorAtDeadlineSelfExpires : IO Unit := do
     handlerCalls.modify (fun calls => calls + 1)
     pure { status := Status.ok }
   let (now, observed) ← scriptedClock #[100]
-  let result ← Std.Async.Async.block <|
-    Registry.empty.dispatchManagedUnaryTransportBodyInlineUntilAsync
-      metadata malformed preflight handler 100 now
+  let result ← invoke malformed handler now
   discard <| expectStatus result .deadlineExceeded
     "transport framing error at exact deadline self-expiry"
   expect ((← handlerCalls.get) == 0)

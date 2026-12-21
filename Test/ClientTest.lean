@@ -85,17 +85,16 @@ private def testRetainedDecodedResponseBound : IO Unit := do
         _root_.Http2.ErrorCode.enhanceYourCalm
         "decoded response queue overflow used the wrong HTTP/2 reset code"
 
-def testRegistry : Registry :=
-  Registry.empty
-    |>.registerUnary echoMethod (fun request => do
+def testRegistry : Except DuplicateMethod Registry := do
+  let registry ← Registry.empty.registerUnary echoMethod (fun request => do
         pure {
           metadata := _root_.Http2.Headers.empty.insert "handled-by" "lean-http2",
           data := request.data,
           status := Status.ok
         })
-    |>.registerUnary failMethod (fun _ => do
+  let registry ← registry.registerUnary failMethod (fun _ => do
         throw (Status.invalidArgument "nope"))
-    |>.registerUnary bigMethod (fun _ => do
+  registry.registerUnary bigMethod (fun _ => do
         pure { metadata := _root_.Http2.Headers.empty, data := repeatByte 200000 7, status := Status.ok })
 
 partial def waitUntil (description : String) (remainingMilliseconds : Nat)
@@ -608,7 +607,7 @@ public def main : IO Unit := do
   testProtocolErrorRetiresClient
   IO.println "client protocol-error retirement ok"
 
-  let server ← Grpc.Server.serve testRegistry {
+  let server ← Grpc.Server.serve (← IO.ofExcept testRegistry) {
     address := Http2.Server.loopback 0
   }
   let port := match server.localAddress with

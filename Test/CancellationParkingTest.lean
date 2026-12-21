@@ -182,16 +182,17 @@ private def testResetWaitsForUncooperativeHandler : IO Unit := do
   let slowMethod := methodNamed "SlowUnary"
   let fastMethod := methodNamed "FastAfterUnaryReset"
   let handlerEntered ← IO.Promise.new
+  let observed ← IO.mkRef (none : Option CancellationSignal)
   let releaseHandler ← IO.Promise.new
   let fastEntered ← IO.Promise.new
-  let registry := Registry.empty
-    |>.registerUnary slowMethod (fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary slowMethod (fun request => do
+      observed.set (some request.cancellation)
       handlerEntered.resolve ()
       match ← IO.wait releaseHandler.result? with
       | none => throw (Status.internal "slow unary release gate was dropped")
       | some () =>
           pure { data := request.data, status := Status.ok })
-    |>.registerUnary fastMethod (fun request => do
+  let registry ← IO.ofExcept <| registry.registerUnary fastMethod (fun request => do
       fastEntered.resolve ()
       pure { data := request.data, status := Status.ok })
   let harness ← ConnectionHarness.new
@@ -210,6 +211,9 @@ private def testResetWaitsForUncooperativeHandler : IO Unit := do
     processingRef.set (some processing)
 
     expectResetCleanupEntered harness
+    let some signal ← observed.get | throw (IO.userError "handler context was not captured")
+    awaitCondition "handler did not observe peer reset" watchdogMilliseconds do
+      pure ((← signal.reason?) == some .peerReset)
     expect (!(← IO.hasFinished processing))
       "frame processing escaped an uncooperative cancelled handler"
     expect (!(← fastEntered.isResolved))
@@ -236,8 +240,7 @@ private def testResetWaitsForUncooperativeStreamCancel : IO Unit := do
   let releaseCancel ← IO.Promise.new
   let cancelCount ← IO.mkRef 0
   let fastEntered ← IO.Promise.new
-  let registry := Registry.empty
-    |>.registerServerStreamingStream streamMethod (fun _ => do
+  let registry ← IO.ofExcept <| Registry.empty.registerServerStreaming streamMethod (fun _ => do
       pure {
         messages := {
           recv? := do
@@ -255,7 +258,7 @@ private def testResetWaitsForUncooperativeStreamCancel : IO Unit := do
         }
         status := Status.ok
       })
-    |>.registerUnary fastMethod (fun request => do
+  let registry ← IO.ofExcept <| registry.registerUnary fastMethod (fun request => do
       fastEntered.resolve ()
       pure { data := request.data, status := Status.ok })
   let harness ← ConnectionHarness.new
@@ -293,7 +296,35 @@ private def testResetWaitsForUncooperativeStreamCancel : IO Unit := do
     if let some processing ← processingRef.get then settleTask processing
     cancelHarness harness
 
+/-- A completed authorization must remain cancellable before the first DATA
+frame. Closing this gap matters for authenticators that retain a signal. -/
+private def testPendingBodySignal : IO Unit := do
+  let method := methodNamed "PendingBody"
+  for reason in [CancellationReason.peerReset, .disconnected, .shutdown] do
+    let harness ← ConnectionHarness.new
+    let observed ← IO.mkRef (none : Option CancellationSignal)
+    let base ← IO.ofExcept <| Registry.empty.registerUnary method fun _ =>
+      throw (Status.internal "handler entered before DATA")
+    let registry := base.withRequestHeaderAuthorizer fun entry context => do
+      observed.set (some context.cancellation)
+      pure (.accept entry.handler)
+    try
+      let encoded ← expectOk (_root_.Http2.Hpack.encodeHeaderBlock {} (requestMetadata method))
+        "encode pending request"
+      let headers ← frameWire .headers _root_.Http2.FrameFlag.endHeaders 1 encoded.1
+      discard <| expectOk (← harness.process registry headers) "authorize pending request"
+      let some signal ← observed.get | throw (IO.userError "authorization did not run")
+      expect (!(← signal.isCancelled)) "pending request was born cancelled"
+      if reason == .peerReset then
+        discard <| expectOk (← harness.process registry (← resetWire 1)) "reset pending request"
+      else
+        Grpc.Http2.Connection.signalCancelActiveShared harness.state reason
+      expectEq (← signal.reason?) (some reason) "lost cancellation while awaiting DATA"
+    finally
+      cancelHarness harness
+
 def run : IO Unit := do
+  testPendingBodySignal
   testResetWaitsForUncooperativeHandler
   IO.println "RST_STREAM parks later frames until cancelled handler retirement"
   testResetWaitsForUncooperativeStreamCancel

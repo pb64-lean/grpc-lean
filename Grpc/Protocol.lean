@@ -7,6 +7,8 @@ import all Init.Data.String.TakeDrop
 public import Std.Sync.Channel
 public import Http2.Bytes
 public import Http2.Header
+public import Grpc.Cancellation
+public import Grpc.Clock
 public import Grpc.Framing
 public import Grpc.Metadata
 
@@ -454,37 +456,37 @@ namespace Deadline
 /-- Convert a validated `grpc-timeout` duration into an absolute instant,
 anchored at `startedAt?` when the transport recorded END_HEADERS or at the
 current monotonic time for standalone callers. -/
-def fromTimeoutAt? (timeout? : Option Timeout) (startedAt? : Option Nat) :
-    IO (Option Nat) := do
+def fromTimeoutAt? (timeout? : Option Timeout) (startedAt? : Option MonoInstantNs) :
+    IO (Option MonoInstantNs) := do
   match timeout? with
   | none => pure none
   | some timeout =>
       let startedAt ← match startedAt? with
         | some startedAt => pure startedAt
-        | none => IO.monoNanosNow
-      pure (some (startedAt + timeout.toNanoseconds))
+        | none => MonoInstantNs.now
+      pure (some (startedAt.add ⟨timeout.toNanoseconds⟩))
 
 /-- Convert a validated `grpc-timeout` duration into an absolute instant on
 `IO.monoNanosNow`'s monotonic clock. -/
-def fromTimeout? (timeout? : Option Timeout) : IO (Option Nat) :=
+def fromTimeout? (timeout? : Option Timeout) : IO (Option MonoInstantNs) :=
   fromTimeoutAt? timeout? none
 
 /-- Time left before `deadline?` (an absolute `IO.monoNanosNow` reading, as
-carried by `UnaryRequest.deadline` and friends), rendered as a `grpc-timeout`
+carried by `RequestContext.deadline` and friends), rendered as a `grpc-timeout`
 duration for a downstream call.
 
 `Timeout.ofNanoseconds` rounds up, so a strictly positive remainder never
 collapses to "no deadline"; a remainder of zero is reported as `.exceeded`
 rather than as a timeout, since the call cannot succeed. -/
-def remaining? (deadline? : Option Nat) : IO Remaining := do
+def remaining? (deadline? : Option MonoInstantNs) : IO Remaining := do
   match deadline? with
   | none => pure .unbounded
   | some deadline =>
-      let now ← IO.monoNanosNow
-      if deadline ≤ now then
+      let now ← MonoInstantNs.now
+      if deadline.expiredAt now then
         pure .exceeded
       else
-        pure (.remaining (Timeout.ofNanoseconds (deadline - now)))
+        pure (.remaining (Timeout.ofNanoseconds (deadline.remainingAt now).nanos))
 
 /-- The `Status` a handler should fail with when its deadline is already
 spent. -/
@@ -493,7 +495,7 @@ def exceededStatus : Status :=
 
 /-- The remaining deadline as a `grpc-timeout` header value: `none` when the
 request carried no deadline, an error when it has already expired. -/
-def remainingHeaderValue? (deadline? : Option Nat) : IO (Except Status (Option String)) := do
+def remainingHeaderValue? (deadline? : Option MonoInstantNs) : IO (Except Status (Option String)) := do
   match ← remaining? deadline? with
   | .unbounded => pure (.ok none)
   | .remaining timeout => pure (.ok (some timeout.render))
@@ -501,33 +503,23 @@ def remainingHeaderValue? (deadline? : Option Nat) : IO (Except Status (Option S
 
 end Deadline
 
-structure UnaryRequest where
+/-- The exact header-time context shared by authorization and application code.
+The transport retains the cancellation owner. A downstream call can observe
+the signal and propagate the time remaining on the same monotonic clock. -/
+structure RequestContext where
   method : MethodName
   metadata : _root_.Http2.Headers
   timeout : Option Timeout := none
-  /-- Absolute deadline on `IO.monoNanosNow`'s clock, set when the request
-  carried a `grpc-timeout`.  Pass it to `Deadline.remaining?` (or
-  `Grpc.Client.CallOptions.propagating`) to give a downstream call the time
-  that is actually left. -/
-  deadline : Option Nat := none
+  deadline : Option MonoInstantNs := none
+  cancellation : CancellationSignal
+
+def RequestContext.remainingDeadline (context : RequestContext) : IO Deadline.Remaining :=
+  Deadline.remaining? context.deadline
+
+structure UnaryRequest extends RequestContext where
   data : ByteArray
 
-structure ClientStreamingRequest where
-  method : MethodName
-  metadata : _root_.Http2.Headers
-  timeout : Option Timeout := none
-  /-- Absolute deadline on `IO.monoNanosNow`'s clock; see
-  `UnaryRequest.deadline`. -/
-  deadline : Option Nat := none
-  messages : Array ByteArray := #[]
-
-structure ClientStreamingStreamRequest where
-  method : MethodName
-  metadata : _root_.Http2.Headers
-  timeout : Option Timeout := none
-  /-- Absolute deadline on `IO.monoNanosNow`'s clock; see
-  `UnaryRequest.deadline`. -/
-  deadline : Option Nat := none
+structure ClientStreamingRequest extends RequestContext where
   messages : MessageStream ByteArray
 
 structure UnaryResponse where
@@ -537,12 +529,6 @@ structure UnaryResponse where
   trailers : _root_.Http2.Headers := _root_.Http2.Headers.empty
 
 structure ServerStreamingResponse where
-  metadata : _root_.Http2.Headers := _root_.Http2.Headers.empty
-  messages : Array ByteArray := #[]
-  status : Status := Status.ok
-  trailers : _root_.Http2.Headers := _root_.Http2.Headers.empty
-
-structure ServerStreamingStreamResponse where
   metadata : _root_.Http2.Headers := _root_.Http2.Headers.empty
   messages : MessageStream ByteArray
   status : Status := Status.ok

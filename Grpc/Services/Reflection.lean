@@ -487,16 +487,16 @@ def respond (config : Config) (request : Request) : Response :=
       | some numbers => allExtensionNumbersResponse request typeName numbers
       | none => errorResponse request .notFound s!"type not found: {typeName}"
 
-def service (config : Config) : TypedBidirectionalStreamingStreamHandler Request Response :=
-  fun requests => do
+def service (config : Config) : TypedBidirectionalStreamingHandler Request Response :=
+  fun _ requests => do
     pure (requests.mapM fun request => pure (respond config request))
 
-def registerWith (config : Config) (registry : Registry) : Registry :=
+def registerWith (config : Config) (registry : Registry) : Except DuplicateMethod Registry := do
   let config := { config with serviceNames := configServiceNames config registry }
-  registry
-    |>.registerBidirectionalStreamingStreamCodec v1MethodName Request.decode Response.encode (service config)
-    |>.registerBidirectionalStreamingStreamCodec v1alphaMethodName Request.decode Response.encode
-      (service config)
+  let registry ← registry.registerBidirectionalStreamingCodec v1MethodName
+    Request.decode Response.encode (service config)
+  registry.registerBidirectionalStreamingCodec v1alphaMethodName
+    Request.decode Response.encode (service config)
 
 /--
 Register only the stable `grpc.reflection.v1.ServerReflection` route. Service
@@ -505,12 +505,12 @@ It filters v1alpha from the advertised service set and never registers that
 legacy route. An alpha route already present in the input registry is not
 removed, but it is not listed by the newly registered v1 service.
 -/
-def registerV1With (config : Config) (registry : Registry) : Registry :=
+def registerV1With (config : Config) (registry : Registry) : Except DuplicateMethod Registry :=
   let config := { config with serviceNames := v1ConfigServiceNames config registry }
-  registry.registerBidirectionalStreamingStreamCodec v1MethodName
+  registry.registerBidirectionalStreamingCodec v1MethodName
     Request.decode Response.encode (service config)
 
-def register (registry : Registry) : Registry :=
+def register (registry : Registry) : Except DuplicateMethod Registry :=
   registerWith {} registry
 
 end Reflection

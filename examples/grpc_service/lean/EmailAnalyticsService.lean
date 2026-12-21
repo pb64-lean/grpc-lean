@@ -12,7 +12,7 @@ private def liftIO (action : IO α) : Grpc.GrpcM α :=
       pure (.error (Grpc.Status.ofIOError e))
 
 def service : _root_.«emailanalytics».«EmailAnalytics» := {
-  handleVerifyUserEmailGroup := fun req =>
+  handleVerifyUserEmailGroup := fun _ req =>
     liftIO <| Analytics.verifyUserEmailGroup req.user_id
 }
 

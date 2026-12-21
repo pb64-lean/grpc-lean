@@ -581,15 +581,11 @@ private inductive ConnectionEvent where
   | stop
   | deadline
 
-private def deadlineMillisecondsFromNow (deadline : Nat) : IO Nat := do
-  let now ← IO.monoNanosNow
-  if deadline <= now then
-    pure 0
-  else
-    pure ((deadline - now + 999999) / 1000000)
+private def deadlineMillisecondsFromNow (deadline : MonoInstantNs) : IO Nat := do
+  return (deadline.remainingAt (← MonoInstantNs.now)).timerChunkMs
 
 private def nextConnectionEvent (config : Config) (client : TCP.Socket.Client)
-    (stopToken : Std.CancellationToken) (deadline? : Option Nat := none) :
+    (stopToken : Std.CancellationToken) (deadline? : Option MonoInstantNs := none) :
     Std.Async.Async ConnectionEvent := do
   let events := #[
     Std.Async.Selectable.case (client.recvSelector config.readSize) fun chunk? =>
@@ -617,7 +613,7 @@ private partial def serveClientLoop (registry : Registry) (config : Config)
     Std.Async.Async Connection.State := do
   let deadline? := Connection.nextPendingDeadlineFallback? (← getConnectionState stateMutex)
   match ← nextConnectionEvent config client stopToken deadline? with
-  | .stop => Connection.cancelActiveSharedOwned stateMutex
+  | .stop => Connection.cancelActiveSharedOwned stateMutex .shutdown
   | .received none => Connection.cancelActiveSharedOwned stateMutex
   | .deadline =>
       match ← Connection.expirePendingDeadlinesEncodedSharedWith stateMutex (sendBytes writer) with
@@ -768,7 +764,7 @@ private partial def serveManagedClientLoop (registry : Registry) (config : Confi
   | ConnectionEvent.stop =>
       -- Whoever cancelled the token recorded why; a bare shutdown did not.
       reportCloseCause closeCause CloseCause.serverShutdown
-      Connection.cancelActiveSharedOwned stateMutex
+      Connection.cancelActiveSharedOwned stateMutex .shutdown
   | ConnectionEvent.received none =>
       reportCloseCause closeCause CloseCause.peerClosed
       Connection.cancelActiveSharedOwned stateMutex
@@ -1049,7 +1045,7 @@ private inductive TlsConnectionEvent where
   | deadline
 
 private def nextTlsConnectionEvent (config : Config) (session : _root_.Http2.Tls.ServerSession)
-    (stopToken : Std.CancellationToken) (deadline? : Option Nat := none) :
+    (stopToken : Std.CancellationToken) (deadline? : Option MonoInstantNs := none) :
     Std.Async.Async TlsConnectionEvent := do
   if ← stopToken.isCancelled then return .stop
   -- A final read can include close_notify, but a local writer failure can
@@ -1329,7 +1325,7 @@ private def forceStopActiveConnections (server : Server) : IO Unit := do
   let connections ← activeConnectionSnapshot server
   for connection in connections do
     reportCloseCause connection.closeCause CloseCause.serverShutdown
-    Connection.signalCancelActiveShared connection.stateMutex
+    Connection.signalCancelActiveShared connection.stateMutex .shutdown
     discard <| _root_.Http2.CancellationToken.cancel connection.stopToken
       (reason := Std.CancellationReason.shutdown)
 

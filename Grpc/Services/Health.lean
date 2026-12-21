@@ -287,18 +287,18 @@ def watch (health : Service) (request : CheckRequest) : GrpcM (MessageStream Che
       producer.cancel
   }
 
-def registerWith (health : Service) (registry : Registry) : Registry :=
-  registry
-    |>.registerUnaryCodec checkMethodName CheckRequest.decode CheckResponse.encode health.check
-    |>.registerServerStreamingStreamCodec watchMethodName CheckRequest.decode CheckResponse.encode
-      health.watch
+def registerWith (health : Service) (registry : Registry) : Except DuplicateMethod Registry := do
+  let registry ← registry.registerUnaryCodec checkMethodName CheckRequest.decode CheckResponse.encode
+    (fun _ => health.check)
+  registry.registerServerStreamingCodec watchMethodName CheckRequest.decode CheckResponse.encode
+    (fun _ => health.watch)
 
 end Service
 
-/-- Create a health service and register its handlers, returning the service handle. -/
-def register (registry : Registry) : IO (Service × Registry) := do
+/-- Create a health service and register both methods atomically. -/
+def register (registry : Registry) : IO (Except DuplicateMethod (Service × Registry)) := do
   let health ← Service.new
-  pure (health, health.registerWith registry)
+  pure ((health.registerWith registry).map fun result => (health, result))
 
 end Health
 end Services

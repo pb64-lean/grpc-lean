@@ -56,24 +56,24 @@ def getUserWithEmailMatches (userId : UInt64) :
     pure resp
 
 def service : _root_.«userservice».«UserService» := {
-  handleCreateUser := fun req =>
+  handleCreateUser := fun _ req =>
     liftRepository <| Handlers.userRepositoryCreateUser req.username req.email
 
-  handleGetUser := fun req =>
+  handleGetUser := fun _ req =>
     liftRepository <| Handlers.userRepositoryGetUser req.user_id
 
-  handleUpdateUser := fun req =>
+  handleUpdateUser := fun _ req =>
     liftRepository <|
       Handlers.userRepositoryUpdateUser req.user_id req.username req.email req.status
 
-  handleDeleteUser := fun req =>
+  handleDeleteUser := fun _ req =>
     liftRepository <| Handlers.userRepositoryDeleteUser req.user_id
 
-  handleListUsers := fun req =>
+  handleListUsers := fun _ req =>
     liftRepository <|
       Handlers.userRepositoryListUsers req.limit req.offset req.status_filter
 
-  handleGetUserWithEmailMatches := fun req =>
+  handleGetUserWithEmailMatches := fun _ req =>
     liftRepository <| getUserWithEmailMatches req.user_id
 }
 

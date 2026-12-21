@@ -210,7 +210,7 @@ def generate_code (request : CodeGeneratorRequest) : ExceptT String IO CodeGener
   let fullServiceName (package service : String) : String :=
     if package.isEmpty then service else package ++ "." ++ service
 
-  let renderUnaryService (fileDescriptorsRef : String) (file : FileDescriptorProto) :
+  let renderService (fileDescriptorsRef : String) (file : FileDescriptorProto) :
       Except String String := do
     let package := file.package.getD ""
     if file.service.isEmpty then
@@ -236,43 +236,23 @@ def generate_code (request : CodeGeneratorRequest) : ExceptT String IO CodeGener
           let outputType := rootTypeName outputType
           let handlerField := leanIdent ("handle" ++ methodName)
           let methodDef := leanIdent (methodName ++ "Method")
-          if isClientStreaming && isServerStreaming then
-            fields := fields.push s!"  {handlerField} : Grpc.TypedBidirectionalStreamingStreamHandler {inputType} {outputType}"
-          else if isClientStreaming then
-            fields := fields.push s!"  {handlerField} : Grpc.TypedClientStreamingStreamHandler {inputType} {outputType}"
-          else if isServerStreaming then
-            fields := fields.push s!"  {handlerField} : Grpc.TypedServerStreamingStreamHandler {inputType} {outputType}"
-          else
-            fields := fields.push s!"  {handlerField} : Grpc.TypedUnaryHandler {inputType} {outputType}"
+          let shape := match isClientStreaming, isServerStreaming with
+            | false, false => "Unary"
+            | false, true => "ServerStreaming"
+            | true, false => "ClientStreaming"
+            | true, true => "BidirectionalStreaming"
+          fields := fields.push s!"  {handlerField} : Grpc.Typed{shape}Handler {inputType} {outputType}"
           methodDefs := methodDefs.push <| String.intercalate "\n" [
             s!"def {methodDef} : Grpc.MethodName := " ++ "{",
             s!"  service := \"{serviceFullName}\",",
             s!"  method := \"{methodName}\"",
             "}"
           ]
-          if isClientStreaming && isServerStreaming then
-            registrations := registrations.push <| String.intercalate "\n" [
-              s!"    |>.registerBidirectionalStreamingStreamCodec {methodDef} {inputType}.decode {outputType}.encode service.{handlerField}"
-            ]
-          else if isClientStreaming then
-            registrations := registrations.push <| String.intercalate "\n" [
-              s!"    |>.registerClientStreamingStreamCodec {methodDef} {inputType}.decode {outputType}.encode service.{handlerField}"
-            ]
-          else if isServerStreaming then
-            registrations := registrations.push <| String.intercalate "\n" [
-              s!"    |>.registerServerStreamingStreamCodec {methodDef} {inputType}.decode {outputType}.encode service.{handlerField}"
-            ]
-          else
-            registrations := registrations.push <| String.intercalate "\n" [
-              s!"    |>.registerUnaryCodec {methodDef} {inputType}.decode {outputType}.encode service.{handlerField}"
-            ]
+          registrations := registrations.push
+            s!"  let registry ← registry.register{shape}Codec {methodDef} {inputType}.decode {outputType}.encode service.{handlerField}"
         let fieldLines := String.intercalate "\n" fields.toList
         let methodDefLines := String.intercalate "\n\n" methodDefs.toList
-        let registerBody :=
-          if registrations.isEmpty then
-            "  registry"
-          else
-            String.intercalate "\n" ("  registry" :: registrations.toList)
+        let registerBody := String.intercalate "\n" (registrations.push "  pure registry").toList
         let fileDescriptorsDef := String.intercalate "\n" [
           "/-- File descriptors (this file plus its transitive imports) to serve gRPC",
           "server reflection for this service, e.g. via",
@@ -286,7 +266,8 @@ def generate_code (request : CodeGeneratorRequest) : ExceptT String IO CodeGener
           methodDefLines,
           fileDescriptorsDef,
           String.intercalate "\n" [
-            s!"def register (registry : Grpc.Registry) (service : {serviceIdent}) : Grpc.Registry :=",
+            s!"def register (registry : Grpc.Registry) (service : {serviceIdent}) :",
+            "    Except Grpc.DuplicateMethod Grpc.Registry := do",
             registerBody
           ],
           s!"end {serviceIdent}"
@@ -525,7 +506,7 @@ def generate_code (request : CodeGeneratorRequest) : ExceptT String IO CodeGener
         pure ""
       else
         liftM (m := Except String) (n := ExceptT String IO) <|
-          renderUnaryService fileDescriptorsRef fileDesc
+          renderService fileDescriptorsRef fileDesc
     let content ← if reflectionDescriptorsOnly then
         pure (renderDescriptorFile descriptors)
       else do

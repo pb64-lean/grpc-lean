@@ -43,24 +43,27 @@ def requestMetadata (method : MethodName) (token? : Option String := none) : _ro
   | none => metadata
   | some token => metadata.insert "authorization" token
 
-def pureAuthenticator : RequestAuthenticator Nat := .pure fun metadata =>
-  match metadata.getLast? "authorization" with
+def context (method : MethodName) (metadata : _root_.Http2.Headers) : IO RequestContext := do
+  pure { method, metadata, cancellation := (← Cancellation.create).signal }
+
+def pureAuthenticator : RequestAuthenticator Nat := .pure fun ctx =>
+  match ctx.metadata.getLast? "authorization" with
   | some "Bearer good" => .ok 23
   | _ => .error (Status.error .unauthenticated "invalid bearer token")
 
-def pureRegistry (interceptorCalls : IO.Ref Nat) : Registry :=
-  let registry := Registry.empty
+def pureRegistry (interceptorCalls : IO.Ref Nat) : IO Registry := do
+  let registry ← IO.ofExcept <| Registry.empty
     |>.registerAuthenticatedUnaryCodec protectedMethod pureAuthenticator
-      identityDecode identityEncode (fun principal input =>
+      identityDecode identityEncode (fun _ principal input =>
         pure (input.push (UInt8.ofNat principal.value)))
-    |>.registerUnary publicMethod (fun request =>
+  let registry ← IO.ofExcept <| registry.registerUnary publicMethod (fun request =>
       pure { data := request.data, status := Status.ok })
-    |>.withPureRequestHeaderAuthorizer (fun entry metadata =>
-      if metadata.getLast? "x-global-deny" == some "true" then
+  let registry := registry.withPureRequestHeaderAuthorizer (fun entry ctx =>
+      if ctx.metadata.getLast? "x-global-deny" == some "true" then
         .reject (Status.error .permissionDenied "global policy rejected request")
       else
         AuthorizationResult.acceptRegistered entry)
-  registry.withHandlerInterceptor fun entry handler =>
+  pure <| registry.withHandlerInterceptor fun entry handler =>
     match entry with
     | { shape := .unary, .. } => fun request => do
         interceptorCalls.modify (fun calls => calls + 1)
@@ -68,20 +71,9 @@ def pureRegistry (interceptorCalls : IO.Ref Nat) : Registry :=
         pure { response with data := response.data.push 99 }
     | _ => handler
 
-private def methodEntryNameViaLegacyCases (entry : MethodEntry) : MethodName := by
-  cases entry with
-  | mk name _ _ => exact name
-
-def testMethodEntryConstructionCompatibility : IO Unit := do
+def testMethodEntryResolver : IO Unit := do
   let handler : UnaryHandler := fun request =>
     pure { data := request.data, status := Status.ok }
-  let constructed : MethodEntry := MethodEntry.mk publicMethod .unary handler
-  expect (methodEntryNameViaLegacyCases constructed == publicMethod)
-    "three-argument MethodEntry.mk or legacy cases construction changed"
-  match constructed.requestHeaderHandlerResolver with
-  | .registered => pure ()
-  | _ => fail "three-argument MethodEntry.mk did not install the default resolver"
-
   let recorded : MethodEntry := {
     name := publicMethod
     shape := .unary
@@ -99,7 +91,7 @@ def testMethodEntryConstructionCompatibility : IO Unit := do
   }
   match explicit.requestHeaderHandlerResolver with
   | .pure resolve =>
-      match resolve _root_.Http2.Headers.empty with
+      match resolve (← context protectedMethod {}) with
       | .ok _ => pure ()
       | .error status => fail s!"explicit method resolver failed: {status.messageD}"
   | _ => fail "explicit MethodEntry resolver initialization changed"
@@ -116,19 +108,22 @@ def expectUnaryHandler (entry : MethodEntry) (decision : AuthorizationResult ent
 
 def testPureAuthenticationAndComposition : IO Unit := do
   let interceptorCalls ← IO.mkRef 0
-  let registry := pureRegistry interceptorCalls
+  let registry ← pureRegistry interceptorCalls
   let some entry := registry.findEntry? protectedMethod
     | fail "protected entry was not registered"
   expect (!registry.usesEffectfulRequestHeaderResolution entry)
     "pure method authentication was classified as effectful"
 
-  let some resolve := registry.pureRequestHeaderAuthorizerFor? entry
-    | fail "pure authenticated entry did not expose an inline resolver"
-  let handler ← expectUnaryHandler entry (resolve (tokenMetadata "Bearer good"))
+  let resolve (metadata : _root_.Http2.Headers) : IO (AuthorizationResult entry) := do
+    let some decision := registry.authorizePure? entry (← context protectedMethod metadata)
+      | fail "pure authenticated entry did not expose an inline resolver"
+    match decision with
+    | .error status => pure (.reject status)
+    | .ok accepted => pure accepted.val
+  let handler ← expectUnaryHandler entry (← resolve (tokenMetadata "Bearer good"))
     "resolve valid pure authentication"
   let response ← expectOk (← handler {
-      method := protectedMethod
-      metadata := tokenMetadata "Bearer good"
+      toRequestContext := ← context protectedMethod (tokenMetadata "Bearer good")
       data := ByteArray.mk #[1, 2]
     } |>.run) "run resolved authenticated handler"
   expect (response.data == ByteArray.mk #[1, 2, 23, 99])
@@ -136,13 +131,13 @@ def testPureAuthenticationAndComposition : IO Unit := do
   expect ((← interceptorCalls.get) == 1)
     "effective-handler interceptor did not wrap the resolved handler"
 
-  match resolve (tokenMetadata "Bearer bad") with
+  match ← resolve (tokenMetadata "Bearer bad") with
   | .reject status =>
       expect (status.code == .unauthenticated)
         "pure authentication failure returned the wrong status"
   | .accept _ => fail "invalid token resolved an authenticated handler"
 
-  match resolve (tokenMetadata "Bearer good" |>.insert "x-global-deny" "true") with
+  match ← resolve (tokenMetadata "Bearer good" |>.insert "x-global-deny" "true") with
   | .reject status =>
       expect (status.code == .permissionDenied)
         "global authorizer did not compose after local authentication"
@@ -151,8 +146,7 @@ def testPureAuthenticationAndComposition : IO Unit := do
   let some fallback := entry.handlerFor? .unary
     | fail "protected fallback entry was not unary"
   let fallbackResult ← fallback {
-    method := protectedMethod
-    metadata := tokenMetadata "Bearer good"
+    toRequestContext := ← context protectedMethod (tokenMetadata "Bearer good")
     data := ByteArray.mk #[7]
   } |>.run
   match fallbackResult with
@@ -163,18 +157,17 @@ def testPureAuthenticationAndComposition : IO Unit := do
 
 def testMethodLocalIsolation : IO Unit := do
   let interceptorCalls ← IO.mkRef 0
-  let registry := pureRegistry interceptorCalls
+  let registry ← pureRegistry interceptorCalls
   let some publicEntry := registry.findEntry? publicMethod
     | fail "public entry was not registered"
   expect (!registry.usesEffectfulRequestHeaderResolution publicEntry)
     "public entry inherited unrelated authentication scheduling"
-  let some resolve := registry.pureRequestHeaderAuthorizerFor? publicEntry
+  let some (.ok decision) := registry.authorizePure? publicEntry (← context publicMethod {})
     | fail "public entry lost the registered-handler fast path"
-  let handler ← expectUnaryHandler publicEntry (resolve _root_.Http2.Headers.empty)
+  let handler ← expectUnaryHandler publicEntry decision.val
     "resolve public entry"
   let response ← expectOk (← handler {
-      method := publicMethod
-      metadata := _root_.Http2.Headers.empty
+      toRequestContext := ← context publicMethod (_root_.Http2.Headers.empty)
       data := ByteArray.mk #[4]
     } |>.run) "run public handler"
   expect (response.data == ByteArray.mk #[4, 99])
@@ -185,23 +178,22 @@ def testEffectfulAuthentication : IO Unit := do
   let authenticator : RequestAuthenticator Nat := .effectful fun _ => do
     calls.modify (fun count => count + 1)
     pure 31
-  let registry := Registry.empty.registerAuthenticatedUnaryCodec protectedMethod authenticator
-    identityDecode identityEncode (fun principal input =>
+  let registry ← IO.ofExcept <| Registry.empty.registerAuthenticatedUnaryCodec protectedMethod authenticator
+    identityDecode identityEncode (fun _ principal input =>
       pure (input.push (UInt8.ofNat principal.value)))
   let some entry := registry.findEntry? protectedMethod
     | fail "effectful protected entry was not registered"
   expect (registry.usesEffectfulRequestHeaderResolution entry)
     "effectful method authentication was not classified per entry"
-  expect (registry.pureRequestHeaderAuthorizerFor? entry).isNone
+  expect (registry.authorizePure? entry (← context protectedMethod {})).isNone
     "effectful method exposed a pure header resolver"
 
   let decision ← expectOk
-    (← registry.authorizeRequestHeaders entry _root_.Http2.Headers.empty |>.run)
+    (← registry.authorizeRequestHeaders entry (← context protectedMethod {}) |>.run)
     "run effectful method authentication"
   let handler ← expectUnaryHandler entry decision "resolve effectful authentication"
   let response ← expectOk (← handler {
-      method := protectedMethod
-      metadata := _root_.Http2.Headers.empty
+      toRequestContext := ← context protectedMethod (_root_.Http2.Headers.empty)
       data := ByteArray.mk #[5]
     } |>.run) "run effectfully authenticated handler"
   expect (response.data == ByteArray.mk #[5, 31])
@@ -210,10 +202,10 @@ def testEffectfulAuthentication : IO Unit := do
     "effectful authenticator did not run exactly once"
 
 def testCheckedRegistrationRejectsShadowing : IO Unit := do
-  let base := Registry.empty.registerUnary protectedMethod fun request =>
+  let base ← IO.ofExcept <| Registry.empty.registerUnary protectedMethod fun request =>
     pure { data := request.data.push 88, status := Status.ok }
-  let checked := base.registerAuthenticatedUnaryCodecChecked protectedMethod pureAuthenticator
-    identityDecode identityEncode (fun principal input =>
+  let checked := base.registerAuthenticatedUnaryCodec protectedMethod pureAuthenticator
+    identityDecode identityEncode (fun _ principal input =>
       pure (input.push (UInt8.ofNat principal.value)))
   match checked with
   | .error duplicate =>
@@ -225,8 +217,7 @@ def testCheckedRegistrationRejectsShadowing : IO Unit := do
   let some original := base.findUnary? protectedMethod
     | fail "original handler disappeared after duplicate rejection"
   let response ← expectOk (← original {
-      method := protectedMethod
-      metadata := _root_.Http2.Headers.empty
+      toRequestContext := ← context protectedMethod (_root_.Http2.Headers.empty)
       data := ByteArray.mk #[1]
     } |>.run) "run original handler after duplicate rejection"
   expect (response.data == ByteArray.mk #[1, 88])
@@ -250,27 +241,27 @@ def testCheckedRegistrationRejectsShadowing : IO Unit := do
   expect (preflighted.entries.isEmpty)
     "successful registration preflight mutated the registry"
 
-def testDirectDispatchAuthenticatedFallbackIsClosed : IO Unit := do
-  let registry := Registry.empty.registerAuthenticatedUnaryCodec
+def testDirectDispatchAuthenticates : IO Unit := do
+  let registry ← IO.ofExcept <| Registry.empty.registerAuthenticatedUnaryCodec
     protectedMethod pureAuthenticator identityDecode identityEncode
-    (fun principal input => pure (input.push (UInt8.ofNat principal.value)))
+    (fun _ principal input => pure (input.push (UInt8.ofNat principal.value)))
   let body ← expectOk (Message.encode { data := ByteArray.mk #[6] })
     "encode direct-dispatch request"
-  let result ← registry.dispatchUnary
-    (requestMetadata protectedMethod (some "Bearer good")) body |>.run
-  match result with
+  let accepted ← expectOk (← registry.dispatchUnary
+    (requestMetadata protectedMethod (some "Bearer good")) body |>.run) "direct authorization"
+  expect (accepted.data == ByteArray.mk #[6, 23]) "direct dispatch lost authenticated principal"
+  match ← registry.dispatchUnary (requestMetadata protectedMethod) body |>.run with
   | .error status =>
-      expect (status.code == .unauthenticated)
-        "direct dispatch of an unresolved authenticated entry did not fail closed"
-  | .ok _ => fail "direct dispatch bypassed END_HEADERS authentication"
+      expect (status.code == .unauthenticated) "missing credentials returned the wrong status"
+  | .ok _ => fail "direct dispatch bypassed authentication"
 
 end Test.AuthenticatedServer
 
 def main : IO Unit := do
-  Test.AuthenticatedServer.testMethodEntryConstructionCompatibility
+  Test.AuthenticatedServer.testMethodEntryResolver
   Test.AuthenticatedServer.testPureAuthenticationAndComposition
   Test.AuthenticatedServer.testMethodLocalIsolation
   Test.AuthenticatedServer.testEffectfulAuthentication
   Test.AuthenticatedServer.testCheckedRegistrationRejectsShadowing
-  Test.AuthenticatedServer.testDirectDispatchAuthenticatedFallbackIsClosed
+  Test.AuthenticatedServer.testDirectDispatchAuthenticates
   IO.println "gRPC authenticated server registration tests passed"

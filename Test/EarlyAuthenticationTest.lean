@@ -89,13 +89,14 @@ def frameData (frames : Array _root_.Http2.Frame) : ByteArray :=
   frames.foldl (init := ByteArray.empty) fun body frame =>
     if frame.header.frameType == .data then body.append frame.payload else body
 
-def authenticatedRegistry (authorizerCalls handlerCalls : IO.Ref Nat) : Registry :=
-  let registry := Registry.empty
+def authenticatedRegistry (authorizerCalls handlerCalls : IO.Ref Nat) : IO Registry := do
+  let registry ← IO.ofExcept <| Registry.empty
     |>.withMaxReceiveMessageSize 1
     |>.registerUnary method (fun _ => do
       handlerCalls.modify (fun calls => calls + 1000)
       throw (Status.internal "registry fallback handler must not run"))
-  registry.withRequestHeaderAuthorizer fun entry metadata => do
+  pure <| registry.withRequestHeaderAuthorizer fun entry context => do
+    let metadata := context.metadata
     authorizerCalls.modify (fun calls => calls + 1)
     if entry.name != method then
       throw (Status.internal "authorizer received the wrong method")
@@ -107,6 +108,8 @@ def authenticatedRegistry (authorizerCalls handlerCalls : IO.Ref Nat) : Registry
             pure (.accept fun request => do
               unless request.metadata == metadata do
                 throw (Status.internal "dispatch changed authorized metadata")
+              unless ← request.cancellation.same context.cancellation do
+                throw (Status.internal "dispatch changed authorized cancellation signal")
               handlerCalls.modify (fun calls => calls + 1)
               pure {
                 data := request.data.push (UInt8.ofNat resolvedSession)
@@ -115,13 +118,14 @@ def authenticatedRegistry (authorizerCalls handlerCalls : IO.Ref Nat) : Registry
         | _ => throw (Status.internal "authorizer expected a unary method entry")
     | _ => throw (Status.error .unauthenticated "invalid local access token")
 
-def pureAuthenticatedRegistry (handlerCalls : IO.Ref Nat) : Registry :=
-  let registry := Registry.empty
+def pureAuthenticatedRegistry (handlerCalls : IO.Ref Nat) : IO Registry := do
+  let registry ← IO.ofExcept <| Registry.empty
     |>.withMaxReceiveMessageSize 1
     |>.registerUnary method (fun _ => do
       handlerCalls.modify (fun calls => calls + 1000)
       throw (Status.internal "registry fallback handler must not run"))
-  registry.withPureRequestHeaderAuthorizer fun entry requestMetadata =>
+  pure <| registry.withPureRequestHeaderAuthorizer fun entry context =>
+    let requestMetadata := context.metadata
     if entry.name != method then
       .reject (Status.internal "pure authorizer received the wrong method")
     else
@@ -133,6 +137,8 @@ def pureAuthenticatedRegistry (handlerCalls : IO.Ref Nat) : Registry :=
               .accept fun request => do
                 unless request.metadata == requestMetadata do
                   throw (Status.internal "dispatch changed authorized metadata")
+                unless ← request.cancellation.same context.cancellation do
+                  throw (Status.internal "dispatch changed authorized cancellation signal")
                 handlerCalls.modify (fun calls => calls + 1)
                 pure {
                   data := request.data.push (UInt8.ofNat resolvedSession)
@@ -151,7 +157,7 @@ partial def waitUntil (description : String) (remaining : Nat)
     IO.sleep 1
     waitUntil description (remaining - 1) condition
 def testAuthorizerInstallersAreLastWins : IO Unit := do
-  let base := Registry.empty.registerUnary method fun request =>
+  let base ← IO.ofExcept <| Registry.empty.registerUnary method fun request =>
     pure { data := request.data, status := Status.ok }
   let some entry := base.findEntry? method
     | fail "registered unary entry was not found"
@@ -160,10 +166,12 @@ def testAuthorizerInstallersAreLastWins : IO Unit := do
   let bounded : PureRequestHeaderAuthorizer := fun _ _ =>
     .reject (Status.error .permissionDenied "pure")
 
+  let context : RequestContext := {
+    method, metadata := metadata none, cancellation := (← Cancellation.create).signal }
   let pureLast := (base.withRequestHeaderAuthorizer effectful)
     |>.withPureRequestHeaderAuthorizer bounded
   let pureDecision ← expectOk
-    (← pureLast.authorizeRequestHeaders entry (metadata none) |>.run)
+    (← pureLast.authorizeRequestHeaders entry context |>.run)
     "run last-installed pure authorizer"
   match pureDecision with
   | .reject status =>
@@ -174,7 +182,7 @@ def testAuthorizerInstallersAreLastWins : IO Unit := do
   let effectfulLast := (base.withPureRequestHeaderAuthorizer bounded)
     |>.withRequestHeaderAuthorizer effectful
   let effectfulDecision ← expectOk
-    (← effectfulLast.authorizeRequestHeaders entry (metadata none) |>.run)
+    (← effectfulLast.authorizeRequestHeaders entry context |>.run)
     "run last-installed effectful authorizer"
   match effectfulDecision with
   | .reject status =>
@@ -197,7 +205,7 @@ def readyState : Grpc.Http2.Connection.State :=
 def testOwnedConnectionAuthenticatesAtHeaders (purePolicy : Bool := false) : IO Unit := do
   let rejectedAuthorizerCalls ← IO.mkRef 0
   let rejectedHandlerCalls ← IO.mkRef 0
-  let rejectedRegistry :=
+  let rejectedRegistry ←
     if purePolicy then pureAuthenticatedRegistry rejectedHandlerCalls
     else authenticatedRegistry rejectedAuthorizerCalls rejectedHandlerCalls
   let expectedAuthorizerCalls := if purePolicy then 0 else 1
@@ -243,7 +251,7 @@ def testOwnedConnectionAuthenticatesAtHeaders (purePolicy : Bool := false) : IO 
 
   let acceptedAuthorizerCalls ← IO.mkRef 0
   let acceptedHandlerCalls ← IO.mkRef 0
-  let acceptedRegistry :=
+  let acceptedRegistry ←
     if purePolicy then pureAuthenticatedRegistry acceptedHandlerCalls
     else authenticatedRegistry acceptedAuthorizerCalls acceptedHandlerCalls
   let acceptedState ← Std.Mutex.new readyState
@@ -295,9 +303,10 @@ def testLateAuthorizationCannotDispatch : IO Unit := do
   let started ← IO.mkRef false
   let release ← IO.mkRef false
   let handlerCalls ← IO.mkRef 0
-  let registry := (Registry.empty.registerUnary method fun request => do
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
       handlerCalls.modify (· + 1)
-      pure { data := request.data, status := Status.ok }).withRequestHeaderAuthorizer
+      pure { data := request.data, status := Status.ok }
+  let registry := registry.withRequestHeaderAuthorizer
     fun entry _ => do
       started.set true
       waitUntil "authorization release timed out" 5000 release.get

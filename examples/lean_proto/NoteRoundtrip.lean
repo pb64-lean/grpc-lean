@@ -57,21 +57,23 @@ def testRoundTrip : IO Unit := do
 
 def testGeneratedService : IO Unit := do
   let service : _root_.lean.example.proto.NoteService := {
-    handleEcho := fun note => do
+    handleEcho := fun ctx note => do
+      unless ctx.method == _root_.lean.example.proto.NoteService.EchoMethod do
+        throw (Grpc.Status.internal "generated handler received the wrong context")
       pure { note with title := note.title ++ " echoed" }
-    handleSlow := fun note => do
+    handleSlow := fun _ note => do
       IO.sleep 20
       pure { note with title := note.title ++ " slow" }
-    handleFail := fun _note => do
+    handleFail := fun _ _note => do
       throw (Grpc.Status.invalidArgument "invalid note from generated service")
-    handleMeta := fun metaValue => do
+    handleMeta := fun _ metaValue => do
       pure { metaValue with owner := metaValue.owner ++ " echoed" }
-    handleList := fun note => do
+    handleList := fun _ note => do
       Grpc.MessageStream.ofArray #[
         { note with title := note.title ++ " one" },
         { note with title := note.title ++ " two" }
       ]
-    handleCollect := fun noteStream => do
+    handleCollect := fun _ noteStream => do
       let notes ← noteStream.collect
       let title := String.intercalate "," (notes.toList.map (fun note => note.title))
       let priority := notes.foldl (fun total note => total + note.priority) (0 : Int32)
@@ -85,11 +87,15 @@ def testGeneratedService : IO Unit := do
         details := none,
         «meta» := "collected"
       }
-    handleChat := fun noteStream => do
-      let notes ← noteStream.collect
-      Grpc.MessageStream.ofArray <| notes.map fun note => { note with title := note.title ++ " chat" }
+    handleChat := fun _ noteStream => do
+      pure (noteStream.mapM fun note => pure { note with title := note.title ++ " chat" })
   }
-  let registry := _root_.lean.example.proto.NoteService.register Grpc.Registry.empty service
+  let registry ← IO.ofExcept <| _root_.lean.example.proto.NoteService.register Grpc.Registry.empty service
+  match _root_.lean.example.proto.NoteService.register registry service with
+  | .error duplicate =>
+      assertEq duplicate.name _root_.lean.example.proto.NoteService.EchoMethod
+        "generated registration must report the first duplicate"
+  | .ok _ => throw (IO.userError "duplicate service registration succeeded")
   let request : _root_.lean.example.proto.Note := {
     title := "lean proto",
     priority := 11,
@@ -180,9 +186,10 @@ def testGeneratedService : IO Unit := do
     |>.insert "content-type" "application/grpc"
     |>.insert "te" "trailers"
   let streamResponse ← runGrpcM (registry.dispatchServerStreaming streamHeaders requestBody)
-  assertEq streamResponse.messages.size 2 "generated server-streaming handler should emit two messages"
-  let first ← ofExcept (_root_.lean.example.proto.Note.decode streamResponse.messages[0]!)
-  let second ← ofExcept (_root_.lean.example.proto.Note.decode streamResponse.messages[1]!)
+  let streamMessages ← runGrpcM streamResponse.messages.collect
+  assertEq streamMessages.size 2 "generated server-streaming handler should emit two messages"
+  let first ← ofExcept (_root_.lean.example.proto.Note.decode streamMessages[0]!)
+  let second ← ofExcept (_root_.lean.example.proto.Note.decode streamMessages[1]!)
   assertEq first.title "lean proto one" "first generated server-streaming response did not decode"
   assertEq second.title "lean proto two" "second generated server-streaming response did not decode"
   assertEq streamResponse.status.code Grpc.Code.ok "generated server-streaming response should be OK"
@@ -195,10 +202,8 @@ def testGeneratedService : IO Unit := do
     |>.insert "te" "trailers"
   let request2 : _root_.lean.example.proto.Note := { request with title := "second", priority := 13 }
   let request2Data ← ofExcept (_root_.lean.example.proto.Note.encode request2)
-  let request2Body ← match (Grpc.Message.encode { data := request2Data }) with
-    | .ok body => pure body
-    | .error status => throw (IO.userError status.messageD)
-  let collectResponse ← runGrpcM (registry.dispatchClientStreaming collectHeaders (requestBody.append request2Body))
+  let inputs := Grpc.MessageStream.ofArray #[requestData, request2Data]
+  let collectResponse ← runGrpcM (registry.dispatchClientStreaming collectHeaders (← runGrpcM inputs))
   let collected ← ofExcept (_root_.lean.example.proto.Note.decode collectResponse.data)
   assertEq collected.title "lean proto,second collected" "generated client-streaming response title mismatch"
   assertEq collected.priority (24 : Int32) "generated client-streaming response should aggregate priority"
@@ -210,10 +215,11 @@ def testGeneratedService : IO Unit := do
     |>.insert ":path" "/lean.example.proto.NoteService/Chat"
     |>.insert "content-type" "application/grpc"
     |>.insert "te" "trailers"
-  let chatResponse ← runGrpcM (registry.dispatchBidirectionalStreaming chatHeaders (requestBody.append request2Body))
-  assertEq chatResponse.messages.size 2 "generated bidirectional-streaming handler should emit two messages"
-  let chatFirst ← ofExcept (_root_.lean.example.proto.Note.decode chatResponse.messages[0]!)
-  let chatSecond ← ofExcept (_root_.lean.example.proto.Note.decode chatResponse.messages[1]!)
+  let chatResponse ← runGrpcM (registry.dispatchBidirectionalStreaming chatHeaders (← runGrpcM inputs))
+  let chatMessages ← runGrpcM chatResponse.messages.collect
+  assertEq chatMessages.size 2 "generated bidirectional-streaming handler should emit two messages"
+  let chatFirst ← ofExcept (_root_.lean.example.proto.Note.decode chatMessages[0]!)
+  let chatSecond ← ofExcept (_root_.lean.example.proto.Note.decode chatMessages[1]!)
   assertEq chatFirst.title "lean proto chat" "first generated bidirectional-streaming response did not decode"
   assertEq chatSecond.title "second chat" "second generated bidirectional-streaming response did not decode"
   assertEq chatResponse.status.code Grpc.Code.ok "generated bidirectional-streaming response should be OK"

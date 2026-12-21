@@ -75,7 +75,7 @@ def testWireRoundTrip : IO Unit := do
   expectEq unknownWire.size 0 "UNKNOWN (0) status should be omitted on the wire"
 
 def testCheck : IO Unit := do
-  let (health, registry) ← Health.register Registry.empty
+  let (health, registry) ← IO.ofExcept (← Health.register Registry.empty)
   expectCheck registry "" .serving "overall server status should default to SERVING"
 
   health.setStatus "lean.example.proto.NoteService" .serving
@@ -112,7 +112,7 @@ def recvResponse (stream : MessageStream ByteArray) : IO Health.CheckResponse :=
 
 def dispatchWatch (registry : Registry) (service : String) : IO (MessageStream ByteArray) := do
   let body ← healthBody { service := service }
-  let response ← runGrpcM (registry.dispatchServerStreamingStream
+  let response ← runGrpcM (registry.dispatchServerStreaming
     (requestHeadersForPath Health.watchMethodName.path) body)
   expectEq response.status.code Code.ok "health watch status should be OK"
   pure response.messages
@@ -121,7 +121,7 @@ def expectWatcherCount (health : Health.Service) (expected : Nat) (msg : String)
   expectEq (← health.activeWatcherCount) expected msg
 
 def testWatch : IO Unit := do
-  let (health, registry) ← Health.register Registry.empty
+  let (health, registry) ← IO.ofExcept (← Health.register Registry.empty)
 
   -- Registered service: initial status, then updates on every change.
   health.setStatus "svc" .serving
@@ -182,12 +182,12 @@ def testWatch : IO Unit := do
 
 /-- With no status changes, only cancellation can wake the second receive. -/
 def testBlockedWatchDeadline : IO Unit := do
-  let (health, registry) ← Health.register Registry.empty
-  let some watch := registry.findServerStreamingStream? Health.watchMethodName
+  let (health, registry) ← IO.ofExcept (← Health.register Registry.empty)
+  let some watch := registry.findServerStreaming? Health.watchMethodName
     | throw (IO.userError "missing watch handler")
   let closed ← IO.mkRef false
   let cancellations ← IO.mkRef 0
-  let observed : ServerStreamingStreamHandler := fun request => do
+  let observed : ServerStreamingHandler := fun request => do
     let response ← watch request
     let stream := response.messages
     let messages : MessageStream ByteArray := {
@@ -202,7 +202,7 @@ def testBlockedWatchDeadline : IO Unit := do
     return { response with messages }
   let headers := (requestHeadersForPath Health.watchMethodName.path).insert "grpc-timeout" "250m"
   let body ← healthBody {}
-  let response ← runGrpcM (registry.dispatchServerStreamingStream headers body (some observed))
+  let response ← runGrpcM ((← IO.ofExcept (Registry.empty.registerServerStreaming Health.watchMethodName observed)).dispatchServerStreaming headers body)
   let stream := response.messages
   expectEq (← recvResponse stream).status .serving "missing initial watch status"
   let receive ← IO.asTask do
@@ -222,29 +222,30 @@ def testBlockedWatchDeadline : IO Unit := do
 
 /-- Acquire the real health watcher before losing ownership of the response. -/
 def testDiscardedWatch : IO Unit := do
-  let (health, registry) ← Health.register Registry.empty
-  let some watch := registry.findServerStreamingStream? Health.watchMethodName
+  let (health, registry) ← IO.ofExcept (← Health.register Registry.empty)
+  let some watch := registry.findServerStreaming? Health.watchMethodName
     | throw (IO.userError "missing watch handler")
   let headers := requestHeadersForPath Health.watchMethodName.path
   let body ← healthBody { service := "svc" }
   let acquired ← IO.mkRef false
-  let invalid : ServerStreamingStreamHandler := fun request => do
+  let invalid : ServerStreamingHandler := fun request => do
     let response ← watch request
     acquired.set true
     return { response with metadata := _root_.Http2.Headers.empty.insert "grpc-status" "0" }
-  let status ← expectGrpcMError (registry.dispatchServerStreamingStream headers body (some invalid))
+  let status ← expectGrpcMError ((← IO.ofExcept (Registry.empty.registerServerStreaming Health.watchMethodName invalid)).dispatchServerStreaming headers body)
   expect ((← acquired.get) && status.messageD.contains "grpc-status")
     "expected rejection of reserved response metadata after acquiring watch"
   expectWatcherCount health 0 "invalid response metadata leaked a watcher"
 
   acquired.set false
-  let late : ServerStreamingStreamHandler := fun request => do
+  let late : ServerStreamingHandler := fun request => do
     let response ← watch request
     acquired.set true
     IO.sleep 150
     return response
-  let status ← expectGrpcMError (registry.dispatchServerStreamingStream
-    (headers.insert "grpc-timeout" "100m") body (some late))
+  let status ← expectGrpcMError ((← IO.ofExcept
+    (Registry.empty.registerServerStreaming Health.watchMethodName late)).dispatchServerStreaming
+      (headers.insert "grpc-timeout" "100m") body)
   expect ((← acquired.get) && status.code == .deadlineExceeded)
     "watch must be acquired and discarded on deadline"
   expectWatcherCount health 0 "late response leaked a watcher"
@@ -263,14 +264,17 @@ def testDiscardedWatch : IO Unit := do
       release.resolve ()
       pure (pure ())
   }
-  let raced : ServerStreamingStreamHandler := fun request => do
+  let raced : ServerStreamingHandler := fun request => do
     let response ← watch request
     ready.resolve ()
     discard <| IO.wait release.result?
     return response
-  let .error status ← Std.Async.Async.block <|
-      registry.dispatchServerStreamingStreamAsync (headers.insert "grpc-timeout" "1H")
-        body (some raced) none (some runtime)
+  let owner ← Cancellation.create
+  let deadline ← Deadline.fromTimeout? (some (Timeout.ofNanoseconds 3_600_000_000_000))
+  let .error status ← Std.Async.Async.block <| Registry.runPhase owner deadline
+      (raced { method := Health.watchMethodName, metadata := headers, deadline,
+               cancellation := owner.signal, data := (← IO.ofExcept (Health.CheckRequest.encode {})) })
+      (some runtime) (fun response => discard <| response.messages.cancel.run)
     | throw (IO.userError "managed expiry lost to late successful handler")
   expect (status.code == .deadlineExceeded) "managed expiry returned wrong status"
   let some join ← retained.get | throw (IO.userError "no managed task registered")
@@ -298,7 +302,7 @@ def awaitTask (task : Task (Except IO.Error Unit)) : IO Unit := do
   | .error error => throw error
 
 def testConcurrentShutdownIsTerminal : IO Unit := do
-  let (health, registry) ← Health.register Registry.empty
+  let (health, registry) ← IO.ofExcept (← Health.register Registry.empty)
   health.setServing "svc"
   let setters ← (Array.range 8).mapM fun worker => IO.asTask do
     for i in Array.range 500 do

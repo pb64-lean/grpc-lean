@@ -329,7 +329,7 @@ def testShutdownOwnsCooperativeStreamCancellation : IO Unit := do
   }
   let recvStarted ← IO.mkRef false
   let cancelCount ← IO.mkRef 0
-  let registry := Registry.empty.registerServerStreamingStream method fun _ => do
+  let registry ← IO.ofExcept <| Registry.empty.registerServerStreaming method fun _ => do
     pure {
       messages := {
         recv? := cooperativeResponseWait recvStarted,
@@ -369,7 +369,7 @@ def testFiniteWaitRetainsUncooperativeNestedCancellation : IO Unit := do
   let cancelStarted ← IO.mkRef false
   let cancelCount ← IO.mkRef 0
   let release ← IO.mkRef false
-  let registry := Registry.empty.registerServerStreamingStream method fun _ => do
+  let registry ← IO.ofExcept <| Registry.empty.registerServerStreaming method fun _ => do
     pure {
       messages := {
         recv? := uncooperativeResponseWait recvStarted release,
@@ -660,7 +660,7 @@ private def testOversizedTlsResponse (stopDuringReset : Bool) : IO Unit := do
   let method : MethodName := { service := "grpc.tls.test.EchoService", method := "Oversized" }
   let replyStarted ← IO.mkRef false
   let releaseReply ← IO.mkRef (!stopDuringReset)
-  let registry := (Registry.empty.withResponseCompression false).registerUnary method fun _ => do
+  let registry ← IO.ofExcept <| (Registry.empty.withResponseCompression false).registerUnary method fun _ => do
     replyStarted.set true
     neverReturningStreamCancel releaseReply
     pure { status := Status.ok, data := ByteArray.mk (Array.replicate 8192 7) }
@@ -668,7 +668,7 @@ private def testOversizedTlsResponse (stopDuringReset : Bool) : IO Unit := do
   let recvStarted ← IO.mkRef false
   let cancelCount ← IO.mkRef 0
   let release ← IO.mkRef false
-  let registry := registry.registerServerStreamingStream stream fun _ => do
+  let registry ← IO.ofExcept <| registry.registerServerStreaming stream fun _ => do
     pure {
       messages := {
         recv? := uncooperativeResponseWait recvStarted release

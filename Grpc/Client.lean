@@ -107,7 +107,7 @@ cannot outlive the caller's own deadline.
 burn a connection on work whose result can no longer be used, and a handler
 should return that status instead.  A request with no deadline propagates none,
 leaving `options.timeout` untouched. -/
-def propagating (options : CallOptions) (deadline? : Option Nat) :
+def propagating (options : CallOptions) (deadline? : Option MonoInstantNs) :
     IO (Except Status CallOptions) := do
   match ← Deadline.remaining? deadline? with
   | .unbounded => pure (.ok options)

@@ -6,11 +6,10 @@ import UserService
 
 namespace GrpcServiceExample
 
-def registry : Grpc.Registry :=
-  Grpc.Services.Reflection.register <|
-    _root_.«emailanalytics».«EmailAnalytics».register
-      (_root_.«userservice».«UserService».register Grpc.Registry.empty UserService.service)
-      EmailAnalyticsService.service
+def registry : Except Grpc.DuplicateMethod Grpc.Registry := do
+  let registry ← _root_.«userservice».«UserService».register Grpc.Registry.empty UserService.service
+  let registry ← _root_.«emailanalytics».«EmailAnalytics».register registry EmailAnalyticsService.service
+  Grpc.Services.Reflection.register registry
 
 def portFromArgs (args : List String) : UInt16 :=
   match args with
@@ -21,7 +20,7 @@ end GrpcServiceExample
 
 def main (args : List String) : IO Unit := do
   let port := GrpcServiceExample.portFromArgs args
-  let server ← Grpc.Server.serve GrpcServiceExample.registry {
+  let server ← Grpc.Server.serve (← IO.ofExcept GrpcServiceExample.registry) {
     address := Grpc.Server.anyIPv4 port
   }
   IO.println s!"Lean grpc_service server listening on {server.localAddress}"

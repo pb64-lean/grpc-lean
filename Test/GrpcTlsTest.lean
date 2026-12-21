@@ -8,14 +8,13 @@ open Std.Async
 def echoMethod : MethodName := { service := "grpc.tls.test.EchoService", method := "Echo" }
 def failMethod : MethodName := { service := "grpc.tls.test.EchoService", method := "Fail" }
 
-def registry : Registry :=
-  Registry.empty
-    |>.registerUnary echoMethod (fun request => do
+def registry : Except DuplicateMethod Registry := do
+  let registry ← Registry.empty.registerUnary echoMethod (fun request => do
         let expected := (request.metadata.get? "expected-scheme").getD "https"
         unless request.metadata.get? ":scheme" == some expected do
           throw (Status.invalidArgument s!"wrong TLS :scheme, expected {expected}")
         pure { metadata := _root_.Http2.Headers.empty.insert "served-over" "tls", data := request.data, status := Status.ok })
-    |>.registerUnary failMethod (fun _ => do
+  registry.registerUnary failMethod (fun _ => do
         throw (Status.invalidArgument "denied over TLS"))
 
 def repeatByte (count : Nat) (value : UInt8) : ByteArray :=
@@ -219,7 +218,7 @@ private def testMutualTls : IO Unit := do
   unless wrongOffer.contains "h2 ALPN" do
     throw (IO.userError s!"expected local rejection of incompatible ALPN: {wrongOffer}")
   testMissingAlpn identity policy tls
-  let server ← Grpc.Server.serveTls registry {
+  let server ← Grpc.Server.serveTls (← IO.ofExcept registry) {
     identity? := some identity
     -- This time predates the client certificate. Each handshake must refresh it.
     clientAuth? := some { policy with now := 0 }
@@ -328,7 +327,7 @@ def main : IO Unit := do
   let signingKey ← IO.FS.readBinFile "Test/Fixtures/Tls/server_key.raw"
   let certPem ← IO.FS.readFile "Test/Fixtures/Tls/server_cert.pem"
 
-  let server ← Grpc.Server.serveTls registry
+  let server ← Grpc.Server.serveTls (← IO.ofExcept registry)
     { certificateChain := #[certDer], signingKey := signingKey }
     { address := Http2.Server.loopback 0 }
   let port := match server.localAddress with
