@@ -42,7 +42,7 @@ register_toolchains("@lean4_toolchain//:all")
 # rules_lean_grpc - Lean 4 gRPC / proto codegen rules
 # ============================================================================
 
-bazel_dep(name = "rules_lean_grpc", version = "0.2.0")
+bazel_dep(name = "rules_lean_grpc", version = "0.3.0")
 local_path_override(
     module_name = "rules_lean_grpc",
     path = "../..",
@@ -64,13 +64,13 @@ archive_override(
     urls = ["https://github.com/pb64-lean/tls13-lean/archive/025ec49c68e3a6ef5f1745d3e3e52258b44a54c7.tar.gz"],
 )
 
-bazel_dep(name = "grpc_lean_protobuf", version = "0.2.0")
+bazel_dep(name = "grpc_lean_protobuf", version = "0.3.0")
 local_path_override(
     module_name = "grpc_lean_protobuf",
     path = "../../third_party/Lean-zh/protobuf",
 )
 
-bazel_dep(name = "grpc_lean_protobuf_binary", version = "0.2.0")
+bazel_dep(name = "grpc_lean_protobuf_binary", version = "0.3.0")
 local_path_override(
     module_name = "grpc_lean_protobuf_binary",
     path = "../../third_party/Lean-zh/binary",

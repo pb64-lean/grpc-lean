@@ -617,8 +617,8 @@ def waitCancelled (context : RequestContext) : GrpcM CancellationReason := do
 suspension to cover a delayed scheduler callback. Selector continuations
 return immediately so cleanup finishes before onCancel or application IO. -/
 private def await (context : RequestContext) (selector : Selector α)
-    (onCancel : BaseIO Unit) : GrpcM α := do
-  let stop : CancellationReason → GrpcM α := fun reason => do
+    (decode : α → Except Status β) (onCancel : BaseIO Unit) : GrpcM β := do
+  let stop : CancellationReason → GrpcM β := fun reason => do
     onCancel
     throw reason.toStatus
   if let some reason ← context.stopped? then return ← stop reason
@@ -630,24 +630,25 @@ private def await (context : RequestContext) (selector : Selector α)
   | .error reason => stop reason
   | .ok value =>
       if let some reason ← context.stopped? then return ← stop reason
-      pure value
+      -- Decode in the same continuation as the final clock check.
+      GrpcM.ofExcept (decode value)
 
 def awaitSelector (context : RequestContext) (selector : Selector α) : GrpcM α :=
-  context.await selector (pure ())
+  context.await selector Except.ok (pure ())
 
 /-- Observe a shared task without cancelling the task when this call ends. -/
 def awaitTask (context : RequestContext) (task : AsyncTask α) : GrpcM α := do
-  match ← context.awaitSelector (← Internal.taskSelector task) with
-  | .ok value => pure value
-  | .error error => throw (Status.ofIOError error)
+  context.await (← Internal.taskSelector task) (·.mapError Status.ofIOError) (pure ())
 
 /-- A lost race drops the waiter and runs onCancel once. The completion
 callback left on the promise result holds only an empty cell. -/
 def awaitPromise (context : RequestContext) (promise : IO.Promise α)
     (onCancel : BaseIO Unit := pure ()) : GrpcM α := do
-  match ← context.await (← Internal.taskSelector promise.result?) onCancel with
-  | some value => pure value
-  | none => throw (Status.internal "gRPC promise was dropped")
+  context.await (← Internal.taskSelector promise.result?) decode onCancel
+where
+  decode : Option α → Except Status α
+    | some value => .ok value
+    | none => .error (Status.internal "gRPC promise was dropped")
 
 def sleep (context : RequestContext) (milliseconds : Nat) : GrpcM Unit := do
   context.checkActive

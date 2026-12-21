@@ -1,4 +1,7 @@
+module
+
 import Grpc
+import all Grpc.Http2.Server
 
 open Std.Async
 
@@ -102,7 +105,43 @@ private def testClosedAdmission : IO Unit := do
     (Grpc.Client.close connection).block
     try peer.shutdown.block catch _ => pure ()
 
-def main : IO Unit := do
+/-- Preload enough distinct buffers for two full vectored sends and a
+tail. Closing admission must drain every byte in FIFO order and return
+each individual reservation. -/
+private def testServerBatch : IO Unit := do
+  let listener ← TCP.Socket.Server.mk
+  listener.bind (Grpc.Server.loopback 0)
+  listener.listen 1
+  let accepted ← Async.toIO listener.accept
+  let peer ← TCP.Socket.Client.mk
+  (peer.connect (← listener.getSockName)).block
+  let client ← accepted.block
+  try
+    let outbound ← Std.CloseableChannel.new
+    let budget ← Http2.WriterBudget.create { maxItems := 33 }
+    let mut expected := ByteArray.empty
+    for i in [:33] do
+      let bytes := ByteArray.mk (Array.replicate (i + 1) i.toUInt8)
+      check (← budget.reserve bytes.size) "batch fixture exceeded budget"
+      check (← outbound.trySend bytes) "batch fixture rejected write"
+      expected := expected ++ bytes
+    budget.close
+    discard <| outbound.close.toBaseIO
+    (Grpc.Http2.Server.socketWriterLoop client outbound budget (fun e => throw e)).block
+    client.shutdown.block
+    let mut actual := ByteArray.empty
+    while true do
+      let some bytes ← (peer.recv? 4096).block | break
+      actual := actual ++ bytes
+    check (actual == expected) "server batch changed FIFO byte order"
+    let stats ← budget.snapshot
+    check (stats.peakItems == 33 && stats.peakBytes == expected.size &&
+      stats.items == 0 && stats.bytes == 0) "server batch lost a writer reservation"
+  finally
+    try peer.shutdown.block catch _ => pure ()
+
+public def main : IO Unit := do
+  testServerBatch
   testOpeningRollback
   testClosedAdmission
   for limits in #[({ maxBytes := 0 } : _root_.Http2.WriterLimits), { maxItems := 0 }] do

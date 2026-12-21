@@ -30,10 +30,10 @@ outbound channel, so socket writes never happen under the mutex.
 
 The call API (`start` / `Call.send` / `Call.recv?` / `Call.closeSend` /
 `Call.finish` / `Call.cancel` and the `call` / `serverStreaming` / `callRaw`
-wrappers) is in the `Async` monad: when a call must wait (for send-window credit,
-an inbound message, or terminal state) it awaits a `Std.Notify` signal that the
-reader fires on every state change, suspending cooperatively and returning its
-worker to the pool. Connection setup, rollback and retirement are cooperative
+wrappers) uses `Async`. Waiters for capacity and send-window credit observe
+a connection-wide `Std.Notify`. Receivers and finishers use per-stream
+promises so an unrelated frame need not resume every RPC on the connection.
+Connection setup, rollback and retirement are cooperative
 in `connectAsync`, `connectTlsAsync` and `close`. The synchronous `connect` and
 `connectTls` wrappers are available at an `IO` boundary.
 
@@ -127,13 +127,19 @@ private structure CallMonitor where
   terminal : Grpc.Internal.OneShot (Option OutboundTicket)
   task : AsyncTask Unit
 
+private def CallMonitor.join (monitor : CallMonitor) : Async Unit := do
+  if ← IO.hasFinished monitor.task then
+    Async.ofExcept monitor.task.get
+  else
+    Async.ofAsyncTask monitor.task
+
 private def retireMonitor (monitor? : Option CallMonitor) : Async Unit := do
   let some monitor := monitor? | return
   discard <| monitor.terminal.resolve none
-  Async.ofAsyncTask monitor.task
+  monitor.join
 
-/-- Per-stream client-side state, mutated by the connection reader task and
-polled by call handles under the connection mutex. -/
+/-- Per-stream state shared by the reader and call handles under the
+connection mutex. -/
 structure CallRecord where
   streamId : Nat
   decode : Message.DecodeState := {}
@@ -160,6 +166,12 @@ structure CallRecord where
   failure sentinel remains available to the unary owner. -/
   localCancellationReason : Option Grpc.CancellationReason := none
   private monitor : Option CallMonitor := none
+  /-- Shared by this stream's blocked receivers. Replace only after the last
+  wake. A stale reader snapshot cannot resolve a later subscription. -/
+  private responseReady : Option (IO.Promise Unit) := none
+  /-- A finisher waiting on a streaming call needs only the terminal event,
+  even when there are unconsumed messages in the queue. -/
+  private terminalReady : Option (IO.Promise Unit) := none
   /-- The single FIFO writer stops at its first error, so the last request
   ticket covers all earlier HEADERS and DATA, including across chunks. -/
   private requestWrite : Except Status OutboundTicket :=
@@ -208,8 +220,8 @@ structure Connection where
   outbound : Std.CloseableChannel OutboundWrite
   writerBudget : _root_.Http2.WriterBudget
   private completions : _root_.Http2.WriterCompletions
-  /-- Signalled by the reader on any state change (window credit, message delivery,
-  terminal state, death) to wake waiters in `send`/`recv?`/`finish` without polling. -/
+  /-- Changes to connection capacity and request flow control wake senders
+  and callers waiting for a slot. Response waiters are stream-local. -/
   wakeup : Std.Notify
   /-- Cancelled by `close` to stop the background reader task's blocked `recv?`. -/
   stopToken : Std.CancellationToken
@@ -356,7 +368,9 @@ private def enqueueBytesAcknowledged (connection : Connection) (bytes : ByteArra
     return .error (Status.ofIOError error)
 
 private def awaitOutboundTicket (ticket : OutboundTicket) : Async (Except Status Unit) := do
-  match ← Async.ofTask ticket.completion.result? with
+  let result := ticket.completion.result?
+  let completed ← if ← IO.hasFinished result then pure result.get else Async.ofTask result
+  match completed with
   | some (.ok ()) => pure (.ok ())
   | some (.error error) => pure (.error (Status.ofIOError error))
   | none => pure (.error (Status.error .unavailable
@@ -400,6 +414,34 @@ private def replaceCall (calls : Array CallRecord) (call : CallRecord) : Array C
 private def removeCall (calls : Array CallRecord) (streamId : Nat) : Array CallRecord :=
   calls.filter (fun call => call.streamId != streamId)
 
+/-- Test readiness and subscribe under the same connection lock. Waiters
+for the same event share one promise. Only the pure unit conversion runs
+on the notifying thread. -/
+private def responseWaiter (state : ConnState) (record : CallRecord)
+    (terminalOnly := false) : Std.AtomicT ConnState IO (AsyncTask Unit) := do
+  let fresh : Std.AtomicT ConnState IO (IO.Promise Unit) := do
+    let event ← IO.Promise.new
+    let updated := if terminalOnly then { record with terminalReady := some event }
+      else { record with responseReady := some event }
+    set { state with calls := replaceCall state.calls updated }
+    pure event
+  let current := if terminalOnly then record.terminalReady else record.responseReady
+  let event ← match current with
+    | some event => if ← event.isResolved then fresh else pure event
+    | none => fresh
+  return event.result?.map (sync := true) fun _ => .ok ()
+
+private def CallRecord.wakeResponse (record : CallRecord) : BaseIO Unit := do
+  let terminal := record.failure.isSome || record.trailers.isSome
+  if terminal then
+    if let some event := record.terminalReady then event.resolve ()
+  if terminal || !record.inbound.isEmpty then
+    if let some event := record.responseReady then event.resolve ()
+
+/-- Called after releasing the state lock, before joining any scope monitors. -/
+private def wakeResponses (calls : Array CallRecord) : BaseIO Unit := do
+  for record in calls do record.wakeResponse
+
 private def peerStreamCapacityAvailable (state : ConnState) : Bool :=
   match state.protocol.peerSettings.maxConcurrentStreams with
   | none => true
@@ -437,8 +479,9 @@ private def pendingWrite? (record : CallRecord) : BaseIO (Option OutboundTicket)
   if ← ticket.completion.isResolved then return none
   return some ticket
 
-private def pendingOkWrite? (record : CallRecord) : BaseIO (Option OutboundTicket) :=
-  if okTrailers record then pendingWrite? record else pure none
+private def pendingOkWrite? (record : CallRecord) : BaseIO (Option OutboundTicket) := do
+  let some ticket ← pendingWrite? record | return none
+  return if okTrailers record then some ticket else none
 
 /-- The local-cancellation transition is available only before either a
 failure or peer trailers have committed. Used under the connection mutex. -/
@@ -503,24 +546,32 @@ end Call
 /-- Notify outside the connection mutex. Neither an unused incremental
 handle nor an application slow to call finish keeps a parent waiter alive.
 A pending OK stays cancellable until the writer settles the exact ACK. -/
-private def notifyTerminal (record : CallRecord) : Async Unit := do
-  let some monitor := record.monitor | return
-  unless record.failure.isSome || record.trailers.isSome do return
+private def signalTerminal (record : CallRecord) : BaseIO (Option CallMonitor) := do
+  let some monitor := record.monitor | return none
+  unless record.failure.isSome || record.trailers.isSome do return none
   if let some ticket ← Call.pendingOkWrite? record then
     discard <| monitor.terminal.resolve (some ticket)
-  else
-    retireMonitor record.monitor
+    return none
+  discard <| monitor.terminal.resolve none
+  return some monitor
 
+private def notifyTerminal (record : CallRecord) : Async Unit := do
+  if let some monitor ← signalTerminal record then monitor.join
+
+/-- Disarm all completed calls before awaiting any monitor. Otherwise a
+batch of trailers serializes unrelated calls on the reader task. -/
 private def notifyTerminals (calls : Array CallRecord) : Async Unit := do
+  let mut retired := #[]
   for record in calls do
-    if record.monitor.isSome && (record.failure.isSome || record.trailers.isSome) then
-      notifyTerminal record
+    if let some monitor ← signalTerminal record then retired := retired.push monitor
+  for monitor in retired do monitor.join
 
 private def failConnection (connection : Connection) (status : Status) : Async Unit := do
   let calls ← connection.state.atomically do
     modify fun state => failStateLocked state status
     return (← get).calls
   wake connection
+  wakeResponses calls
   notifyTerminals calls
 
 private def requestMetadata (connection : Connection) (path : String)
@@ -871,6 +922,7 @@ private def processInboundChunk (connection : Connection) (chunk : ByteArray) :
           enqueueFrames connection outbound
           pure (terminal?.isNone, state.calls)
   wake connection
+  wakeResponses calls
   notifyTerminals calls
   pure keepGoing
 
@@ -985,11 +1037,13 @@ private def requestTransportRetirement (connection : Connection) : IO Unit := do
 first writer failure at the terminal transition, including after
 feedInbound consumes close_notify. -/
 private def finishReader (connection : Connection) (readError? : Option Status) : IO Unit := do
-  connection.state.atomically do
+  let calls ← connection.state.atomically do
     let cause := (← writerFailure? connection).map Status.ofIOError <|> readError?
     let status := cause.getD (Status.error .unavailable "connection closed by peer")
     modify fun state => failStateLocked state status
+    return (← get).calls
   wake connection
+  wakeResponses calls
   requestTransportRetirement connection
 
 /-- Connection reader. Runs in `Async`: while idle (no inbound bytes) it suspends
@@ -1213,6 +1267,7 @@ private def cancelActive (call : Call) (includePendingOk : Bool)
   -- Resolving the ACK can resume finish, which takes the same mutex.
   let some record := cancelled | return false
   retireRequestWrite call.connection record
+  record.wakeResponse
   wake call.connection
   -- The monitor is itself the caller when a reason is supplied.
   if reason.isNone then retireMonitor record.monitor
@@ -1244,8 +1299,14 @@ inductive StartError where
   | deadlineExceeded
   | failed (status : Status)
 
+/-- Admission can include the complete payload of a fixed single-request
+exchange. Incremental and certified unary calls always start headers-only. -/
+private structure StartedCall where
+  call : Call
+  sentAtAdmission : Bool
+
 private inductive StartStep where
-  | opened (call : Call) (publish : Option (IO.Promise Unit))
+  | opened (started : StartedCall) (publish : Option (IO.Promise Unit))
   | wait
   | failed (error : StartError)
 
@@ -1294,6 +1355,7 @@ private structure Admission where
   scope : CallScope
   owner : Option CancellationSignal := none
   monitor : Bool := false
+  singleRequest : Option ByteArray := none
 
 private def Admission.failure? (admission : Admission) : BaseIO (Option StartError) := do
   if let some signal := admission.owner then
@@ -1313,6 +1375,23 @@ private def waitForCapacity (connection : Connection) (admission : Admission) : 
   if let some owner := admission.owner then
     choices := choices.push (Selectable.case owner.selector fun _ => pure ())
   discard <| Grpc.Internal.selectUntil (← Selectable.combine choices) admission.scope.deadline
+
+/-- A complete small fixed request can share the HEADERS admission and
+its exact FIFO ticket. Stay within one frame of work under the mutex.
+Insufficient credit, larger requests and encoding failures all take the
+normal incremental path with its existing limits and error handling. -/
+private def initialData? (config : Config) (protocol : _root_.Http2.Connection.State)
+    (streamId : Nat) (headers : ByteArray) (request : Option ByteArray) :
+    Option (_root_.Http2.Connection.State × ByteArray) := do
+  let message ← request
+  let size := message.size + Message.prefixLength
+  let total := headers.size + _root_.Http2.frameHeaderSize + size
+  guard (message.size ≤ config.maxSendMessageSize &&
+    total ≤ min config.writerLimits.maxBytes _root_.Http2.defaultMaxFramePayloadLength)
+  let data ← (Message.encode { data := message }).toOption
+  let (protocol, frames) ← (_root_.Http2.Connection.sendData protocol streamId data true).toOption
+  let wire ← (_root_.Http2.Frame.encodeBatch frames).toOption
+  return (protocol, headers ++ wire)
 
 private def tryStart (connection : Connection) (path : String)
     (options : Option String → CallOptions) (admission : Admission) : IO StartStep :=
@@ -1336,6 +1415,10 @@ private def tryStart (connection : Connection) (path : String)
       let wire ← match ofHttp2 <| _root_.Http2.Frame.encodeBatch frames with
         | .error status => return .failed (.failed status)
         | .ok wire => pure wire
+      let (protocol, wire, sentAtAdmission) :=
+        match initialData? connection.config protocol streamId wire admission.singleRequest with
+        | some (next, batch) => (next, batch, true)
+        | none => (protocol, wire, false)
       -- Both signals are sticky. The first successful read of this final
       -- check is the admission point. Never nest the two signal locks.
       if let some failure ← admission.failure? then return .failed failure
@@ -1354,14 +1437,14 @@ private def tryStart (connection : Connection) (path : String)
         else pure (none, none)
       let record : CallRecord := { streamId, requestWrite, remainingResponses, monitor }
       ref.set { state with protocol, calls := state.calls.push record }
-      pure (.opened call publish)
+      pure (.opened { call, sentAtAdmission } publish)
 
 private partial def startLoop (connection : Connection) (path : String)
-    (options : Option String → CallOptions) (admission : Admission) : Async (Except StartError Call) := do
+    (options : Option String → CallOptions) (admission : Admission) : Async (Except StartError StartedCall) := do
   match ← tryStart connection path options admission with
-  | .opened call publish =>
+  | .opened started publish =>
       if let some gate := publish then gate.resolve ()
-      pure (.ok call)
+      pure (.ok started)
   | .failed error => pure (.error error)
   | .wait =>
       waitForCapacity connection admission
@@ -1377,19 +1460,21 @@ def startBefore (connection : Connection) (path : String) (deadline : MonoInstan
     | some token, some signal => do
         if ← token.same signal then pure none else pure owner
     | _, _ => pure owner
-  startLoop connection path options {
+  let result ← startLoop connection path options {
     unaryResponse := true, scope := { deadline := some deadline, cancellation }, owner }
+  return result.map (·.call)
 
 private def startCall (connection : Connection) (path : String) (options : CallOptions)
-    (unaryResponse : Bool) : Async (Except Status Call) := do
+    (unaryResponse : Bool) (singleRequest : Option ByteArray := none) :
+    Async (Except Status StartedCall) := do
   let scope ← match ← options.invocationScope with
     | .ok scope => pure scope
     | .error status => return .error status
   let monitor := scope.deadline.isSome || scope.cancellation.isSome
   let result ← startLoop connection path (fun timeout => { options with timeout })
-    { unaryResponse, scope, monitor }
+    { unaryResponse, scope, monitor, singleRequest }
   match result with
-  | .ok call => return .ok call
+  | .ok started => return .ok started
   | .error (.failed status) => return .error status
   | .error .deadlineExceeded => return .error Deadline.exceededStatus
   | .error .cancelled =>
@@ -1400,8 +1485,8 @@ private def startCall (connection : Connection) (path : String) (options : CallO
 for peer capacity and the whole admitted call. Use `Call.finish` to consume
 the terminal record, or use `withCall` for scoped incremental ownership. -/
 def start (connection : Connection) (path : String) (options : CallOptions := {}) :
-    Async (Except Status Call) :=
-  startCall connection path options false
+    Async (Except Status Call) := do
+  return (← startCall connection path options false).map (·.call)
 
 namespace Call
 
@@ -1452,7 +1537,9 @@ private def sendDataLocked (call : Call) (state : ConnState) (record : CallRecor
 private def observeTerminal (call : Call) : Async Unit := do
   let record ← call.connection.state.atomically do
     return findCall? (← get).calls call.streamId
-  if let some record := record then notifyTerminal record
+  if let some record := record then
+    record.wakeResponse
+    notifyTerminal record
 
 private partial def sendChunks (call : Call) (payload : ByteArray) (offset : Nat) :
     Async (Except Status Unit) := do
@@ -1540,13 +1627,13 @@ def closeSend (call : Call) : Async (Except Status Unit) := do
 
 private inductive RecvStep where
   | message (data : ByteArray)
-  | failedAfterMessage (data : ByteArray) (monitor : Option CallMonitor)
+  | failedAfterMessage (data : ByteArray) (record : CallRecord)
   | done (record : CallRecord)
   | wait (waiter : AsyncTask Unit)
   | failed (status : Status) (monitor : Option CallMonitor)
 
 private partial def recvLoop (call : Call) : Async (Except Status (Option ByteArray)) := do
-  let step ← call.connection.state.atomically do
+  let step ← call.connection.state.atomically (m := IO) do
     let state ← get
     match findCall? state.calls call.streamId with
     | none =>
@@ -1564,7 +1651,7 @@ private partial def recvLoop (call : Call) : Async (Except Status (Option ByteAr
             | .error status =>
                 let record := failCallRecord status record
                 set { state with calls := replaceCall state.calls record }
-                pure (RecvStep.failedAfterMessage data record.monitor)
+                pure (RecvStep.failedAfterMessage data record)
             | .ok (protocol, frames) =>
                 set {
                   state with
@@ -1586,13 +1673,13 @@ private partial def recvLoop (call : Call) : Async (Except Status (Option ByteAr
                 match state.dead with
                   | some status => pure (RecvStep.failed status record.monitor)
                   | none =>
-                      let waiter ← call.connection.wakeup.wait
-                      pure (RecvStep.wait waiter)
+                      pure (RecvStep.wait (← responseWaiter state record))
   match step with
   | .message data => pure (.ok (some data))
-  | .failedAfterMessage data monitor =>
+  | .failedAfterMessage data record =>
+      record.wakeResponse
       wake call.connection
-      retireMonitor monitor
+      retireMonitor record.monitor
       pure (.ok (some data))
   | .done record =>
       notifyTerminal record
@@ -1643,8 +1730,7 @@ partial def finish (call : Call) : Async (Except Status (Status × _root_.Http2.
                     set (← retireCallLocked call.connection state record)
                     pure (FinishStep.failed status record.monitor)
                 | none =>
-                    let waiter ← call.connection.wakeup.wait
-                    pure (FinishStep.wait waiter)
+                    pure (FinishStep.wait (← responseWaiter state record (terminalOnly := true)))
   match step with
   | .finished record trailers =>
       retireMonitor record.monitor
@@ -1713,15 +1799,17 @@ private partial def collectResponses (call : Call) (out : Array ByteArray) :
   | .ok none => pure out
   | .error _ => pure out
 
-private def exchange (call : Call) (requests : Array ByteArray) :
+private def exchange (started : StartedCall) (requests : Array ByteArray) :
     Async (Except Status CallResult) := do
+  let call := started.call
   let mut sendFailure : Option Status := none
-  for request in requests do
-    if let .error status ← call.send request then
-      sendFailure := some status
-      break
-  if sendFailure.isNone then
-    if let .error status ← call.closeSend then sendFailure := some status
+  unless started.sentAtAdmission do
+    for request in requests do
+      if let .error status ← call.send request then
+        sendFailure := some status
+        break
+    if sendFailure.isNone then
+      if let .error status ← call.closeSend then sendFailure := some status
   if let some status := sendFailure then
     -- Only a local rejection (e.g. the send limit) leaves the call active
     -- without END_STREAM. If a failure or peer trailers already won, use
@@ -1740,14 +1828,15 @@ private def exchange (call : Call) (requests : Array ByteArray) :
 
 private def callRawResult (connection : Connection) (path : String) (requests : Array ByteArray)
     (options : CallOptions) (unaryResponse : Bool := false) : Async (Except Status CallResult) := do
-  let started ← try startCall connection path options unaryResponse
+  let singleRequest := if requests.size == 1 then requests[0]? else none
+  let result ← try startCall connection path options unaryResponse singleRequest
     catch error => return .error (Status.ofIOError error)
-  let call ← match started with
-    | .ok call => pure call
+  let started ← match result with
+    | .ok started => pure started
     | .error status => return .error status
-  try exchange call requests
+  try exchange started requests
   catch error =>
-    call.release
+    started.call.release
     return .error (Status.ofIOError error)
 
 /-- Issue a fixed list of requests. Peer trailers are part of the result.

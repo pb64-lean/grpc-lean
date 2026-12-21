@@ -265,11 +265,11 @@ theorem dispatch_enter_requires_authorization {committed : Committed}
 -- Preserve dependent command return types under the pinned compiler.
 set_option backward.do.legacy true in
 private def runGated (committed : Committed) (publication : Publication committed)
-    (action : Admission committed → Async Unit) : Async Unit :=
+    (action : Admission committed → GrpcM Unit) : GrpcM Unit :=
   (dispatchProgram committed).interpretWith (fun command => do
     match command with
     | .awaitPublication => pure (some publication)
-    | .readCancelled => committed.context.request.cancellation.isCancelled
+    | .readCancelled => return ← committed.context.request.cancellation.isCancelled
     | .enter admission => action admission) (fun value _ => value)
 
 /-- A body cannot supply a replacement policy, context or handler. -/
@@ -560,9 +560,12 @@ private def replaceStream (streams : Array StreamState) (stream : StreamState) :
 private def active? (state : State) (ticket : CallLifecycle.Ticket) : Option ActiveDispatch :=
   state.activeDispatches.find? fun d => d.lifecycle.ticket == ticket
 
+/-- Each live ticket has one owner. Update just its slot at each frame
+reservation, preserving the order of the other active calls. -/
 private def replaceActive (state : State) (dispatch : ActiveDispatch) : State :=
-  { state with activeDispatches := state.activeDispatches.map fun d =>
-      if d.lifecycle.ticket == dispatch.lifecycle.ticket then dispatch else d }
+  match state.activeDispatches.findIdx? (·.lifecycle.ticket == dispatch.lifecycle.ticket) with
+  | none => state
+  | some i => { state with activeDispatches := state.activeDispatches.setIfInBounds i dispatch }
 
 private def removeActive (state : State) (ticket : CallLifecycle.Ticket) : State :=
   { state with activeDispatches := state.activeDispatches.filter (·.lifecycle.ticket != ticket) }
@@ -695,7 +698,10 @@ private def commitWithFrames {ε α : Type} (stateMutex : Std.Mutex State)
   | .ok (value, none) => afterCommit value; pure (.ok (value, .ok ()))
   | .ok (value, some (batch, previous, admitted)) =>
       afterCommit value
-      let prior ← if ← IO.hasFinished previous then pure previous.get else Async.ofTask previous
+      -- Only wrap the result inline. A waiting producer still resumes on
+      -- its own worker, outside the previous producer's completion callback.
+      let prior ← if ← IO.hasFinished previous then pure previous.get
+        else Async.ofAsyncTask (previous.map (sync := true) Except.ok)
       let outcome : Except Status Unit ← match prior with
         | none => pure (.error (Status.internal "HTTP/2 writer admission abandoned"))
         | some (.error status) => pure (.error status)
@@ -1482,7 +1488,7 @@ private def commitAuthorization (mutex : Std.Mutex State) (emit : Emit) (call : 
   return ready
 
 private inductive Launch where
-  | inlineResult (result : Except Status Ready)
+  | inlineResult (result : Except Status Ready) (body : Option ByteArray)
   | effectful
   deriving Nonempty
 
@@ -1510,7 +1516,7 @@ private def executeCall (mutex : Std.Mutex State) (emit : Emit) (call : Call)
     (ctx : Authorization.Context) (preflight : Headers.RequestPreflight) (launch : Launch) :
     GrpcM Unit := do
   let prepared ← match launch with
-    | .inlineResult result => pure result
+    | .inlineResult result _ => pure result
     | .effectful => GrpcM.ofAsync (authorizeEffectful mutex emit call ctx preflight).runCatching
   let ready ← match prepared with
     | .error status => return ← sendStatus mutex emit call status
@@ -1519,13 +1525,15 @@ private def executeCall (mutex : Std.Mutex State) (emit : Emit) (call : Call)
     | some messages, _ => pure (Registry.Input.stream messages)
     | none, none => pure (.body .empty)
     | none, some gate =>
-        let some bytes ← GrpcM.awaitPromise gate | return
+        let received ← match launch with
+          | .inlineResult _ body => pure body
+          | .effectful => GrpcM.awaitPromise gate
+        let some bytes := received | return
         pure (.body bytes)
-  GrpcM.ofAsync <| Authorization.runGated ready.committed ready.publication fun admission => do
-    let invocation : Authorization.Invocation := {
-      committed := ready.committed, admission, preflight, input }
-    if let .error _ ← (runInvocation mutex emit call invocation).runCatching then
-      discard <| abortCall mutex emit call.ticket
+  -- Keep entry in the call's GrpcM. runCall already handles an aborted
+  -- publication or invocation, including an IO error after suspension.
+  Authorization.runGated ready.committed ready.publication fun admission =>
+    runInvocation mutex emit call { committed := ready.committed, admission, preflight, input }
 
 /-- The sole logical call task. Admission and cleanup belong to the
 same task unless an external fence has already taken ownership. -/
@@ -1648,12 +1656,20 @@ private def startCall (mutex : Std.Mutex State) (emit : Emit)
     | some (.ok accepted) =>
         let ctx : Authorization.Context := ⟨id, generation, registry, entry, request⟩
         let result ← (commitAuthorization mutex emit call ctx preflight accepted).runCatching
-        gate.resolve (.inlineResult result)
-    | some (.error status) => gate.resolve (.inlineResult (.error status))
+        -- A non-streaming input cannot run until END_STREAM. Keep the exact
+        -- call task published but suspended on its launch gate until DATA
+        -- or a fence supplies the body. The synchronous callback only releases
+        -- that gate. No handler or cleanup runs on the connection reader.
+        if let (some body, .ok _) := (call.body, result) then
+          BaseIO.chainTask body.result? (sync := true) fun value =>
+            gate.resolve (.inlineResult result value.join)
+        else
+          gate.resolve (.inlineResult result none)
+    | some (.error status) => gate.resolve (.inlineResult (.error status) none)
     | none => gate.resolve .effectful
     return .ok ()
   catch error =>
-    gate.resolve (.inlineResult (.error (Status.ofIOError error)))
+    gate.resolve (.inlineResult (.error (Status.ofIOError error)) none)
     return .error (Status.ofIOError error)
 
 private def processProtocolEventShared (registry : Registry) (stateMutex : Std.Mutex State)

@@ -215,20 +215,30 @@ private def expectInline (state : Grpc.Http2.Connection.State) : IO Unit := do
     "inline policy returned with an uncommitted or staged request"
 
 def testInlineMethods : IO Unit := do
-  let plain ← IO.ofExcept <| Registry.empty.registerUnary method fun _ =>
-    throw (Status.internal "registered handler ran before DATA")
+  let entered ← IO.mkRef false
+  let unexpected : UnaryHandler := fun _ => do
+    entered.set true
+    throw (Status.internal "handler ran without a request body")
+  let plain ← IO.ofExcept <| Registry.empty.registerUnary method unexpected
   let auth : RequestAuthenticator Unit := .pure fun _ => .ok ()
   let protectedRegistry ← IO.ofExcept <| Registry.empty.registerAuthenticated method .unary
-    auth fun _ _ => throw (Status.internal "authenticated handler ran before DATA")
+    auth fun _ => unexpected
   for registry in [plain, protectedRegistry] do
     let state ← Std.Mutex.new readyState
-    try
+    let task ← try
       let wire ← expectOk (_root_.Http2.Frame.encode (← headersFrame none)) "encode headers"
       discard <| expectOk (← (Grpc.Http2.Connection.processBytesSharedWithOwned
         registry state wire (fun _ => pure ())).block) "commit inline headers"
-      expectInline (← state.atomically get)
+      let pending ← state.atomically get
+      expectInline pending
+      let some owner := pending.activeDispatches[0]? | fail "missing inline call task"
+      expect (!(← IO.hasFinished owner.task)) "call completed before DATA"
+      pure owner.task
     finally
       discard <| (Grpc.Http2.Connection.cancelActiveSharedOwned state).block
+    expect ((← IO.hasFinished task) && (← state.atomically get).callOwnerCount == 0)
+      "disconnect did not join the pending body owner"
+    expect (!(← entered.get)) "disconnect released an incomplete request into its handler"
 
 def testOwnedConnectionAuthenticatesAtHeaders (purePolicy : Bool := false) : IO Unit := do
   let rejectedAuthorizerCalls ← IO.mkRef 0

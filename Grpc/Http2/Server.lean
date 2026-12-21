@@ -235,20 +235,28 @@ private partial def socketWriterLoop (client : TCP.Socket.Client)
     (outbound : Std.CloseableChannel ByteArray) (budget : _root_.Http2.WriterBudget)
     (onError : IO.Error → IO Unit) :
     Std.Async.Async Unit := do
-  match ← await (← outbound.recv) with
+  let next ← match ← outbound.tryRecv with
+    | some bytes => pure (some bytes)
+    | none => await (← outbound.recv)
+  match next with
   | none => pure ()
   | some bytes =>
-      let outcome ← try client.send bytes; pure (Except.ok ())
+      -- Send up to 16 already-queued buffers in FIFO order. Each keeps
+      -- its byte and item reservation until the vectored write settles.
+      let mut batch := #[bytes]
+      for _ in [1:16] do
+        let some queued ← outbound.tryRecv | break
+        batch := batch.push queued
+      let outcome ← try client.sendAll batch; pure (Except.ok ())
         catch error => pure (Except.error error)
-      budget.release bytes.size
+      -- Stop admission before returning any space from a failed write.
+      if let .error _ := outcome then
+        budget.close
+        discard <| outbound.close.toBaseIO
+      for item in batch do budget.release item.size
       match outcome with
       | .ok () => socketWriterLoop client outbound budget onError
       | .error err =>
-        -- Reject future enqueues and wake the connection owner.  The writer owns
-        -- the socket send side, so no other task can make forward progress after
-        -- this failure.
-        discard <| outbound.close.toBaseIO
-        budget.close
         for _ in [:budget.limits.maxItems] do
           let some queued ← outbound.tryRecv | break
           budget.release queued.size

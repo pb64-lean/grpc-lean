@@ -329,8 +329,9 @@ private def testPrunedUnaryResponse : IO Unit := do
     let .ok message := Message.encode { data := ByteArray.empty }
       | throw (IO.userError "could not encode empty response")
     let startUnary : IO Client.Call := do
-      let .ok call ← (Client.startCall connection echoMethod.path {} (unaryResponse := true)).block
+      let .ok started ← (Client.startCall connection echoMethod.path {} (unaryResponse := true)).block
         | throw (IO.userError "could not start unary call")
+      let call := started.call
       let .ok () ← (call.send ByteArray.empty).block
         | throw (IO.userError "could not send unary request")
       let .ok () ← call.closeSend.block
@@ -403,6 +404,131 @@ private def testProvisionalCancellation : IO Unit := do
       (Client.close connection).block
       try peer.shutdown.block catch _ => pure ()
 
+/-- Wait for the exact subscription so a test can distinguish a spurious
+wakeup from a receiver which woke and immediately registered again. -/
+private def responseSubscription (connection : Client.Connection) (streamId : Nat)
+    (terminalOnly := false) : IO (Task (Option Unit)) := do
+  let observe : IO (Option (IO.Promise Unit)) := connection.state.atomically do
+    let some record := Client.findCall? (← get).calls streamId | return none
+    return if terminalOnly then record.terminalReady else record.responseReady
+  waitUntil s!"no pending response wait on stream {streamId}" 2000 do
+    let some event ← observe | return false
+    return !(← event.isResolved)
+  let some event ← observe | throw (IO.userError "lost response wait")
+  return event.result?
+
+/-- Three calls share a parent. One read completes the last two. Neither
+response should wake the first, which must still observe DATA and then
+cancellation while awaiting trailers. Check the actual request bytes too. -/
+private def testStreamLocalResponses : IO Unit := do
+  let (shared, connection, peer) ← connectManagedPeer
+  let parent ← Cancellation.create
+  try
+    setPeerLimit peer connection 3
+    let payload := "payload".toUTF8
+    let .ok message := Message.encode { data := payload }
+      | throw (IO.userError "could not encode test message")
+    let options : Client.CallOptions := {
+      timeout := some "10S", scope := { cancellation := some parent.signal } }
+    let start := Async.toIO (Client.call connection echoMethod.path payload options)
+    let first ← start
+    let firstWake ← responseSubscription connection 1
+    let second ← start
+    discard <| responseSubscription connection 3
+    let third ← start
+    discard <| responseSubscription connection 5
+    waitUntil "missing scoped monitor" 2000 do
+      return (← Cancellation.TestSupport.registeredWaiters parent) == 3
+    expect (!(← hasConnectionWaiter connection)) "response wait registered on the whole connection"
+    let reply := fun (id : Nat) (finish : Bool) => do
+      let headers ← headersFrame Headers.responseHeaders (streamId := id)
+      let data ← responseFrame .data message (streamId := id)
+      let trailers ← if finish then headersFrame (Headers.trailers .ok) true id else pure ByteArray.empty
+      return headers ++ data ++ trailers
+    let batch := (← reply 3 true) ++ (← reply 5 true)
+    expect (← (Client.processInboundChunk connection batch).block) "batched replies killed the connection"
+    for pending in [second, third] do
+      waitUntil "batched response stalled" 2000 (IO.hasFinished pending)
+      let .ok (_, data) ← pending.block | throw (IO.userError "missing batched response")
+      expect (data == payload) "batched payload mismatch"
+    expect (!(← IO.hasFinished firstWake)) "unrelated replies woke the first call"
+    expectEq (← Cancellation.TestSupport.registeredWaiters parent) 1 "completed calls retained monitors"
+    expect (← (Client.processInboundChunk connection (← reply 1 false)).block) "DATA killed the connection"
+    expect (← IO.hasFinished firstWake) "response DATA failed to wake its own receiver"
+    let trailers ← responseSubscription connection 1
+    parent.cancel
+    waitUntil "cancelled receiver stalled" 2000 (IO.hasFinished first)
+    expectStatusCode (← first.block) .cancelled "cancellation after DATA"
+    expect (← IO.hasFinished trailers) "cancellation missed the new response subscription"
+    expectEq (← Cancellation.TestSupport.registeredWaiters parent) 0 "cancelled call retained monitor"
+
+    -- A finisher must wait for trailers even with a buffered message.
+    let .ok stream ← (Client.start connection echoMethod.path).block
+      | throw (IO.userError "failed to start incremental call")
+    let .ok () ← stream.closeSend.block | throw (IO.userError "failed to half-close")
+    let finishing ← Async.toIO stream.finish
+    let terminal ← responseSubscription connection stream.streamId (terminalOnly := true)
+    let partialReply ← reply stream.streamId false
+    expect (← (Client.processInboundChunk connection partialReply).block) "lost incremental reply"
+    expect (!(← IO.hasFinished terminal)) "DATA woke a trailers-only waiter"
+    let endReply ← headersFrame (Headers.trailers .ok) true stream.streamId
+    expect (← (Client.processInboundChunk connection endReply).block) "lost incremental trailers"
+    waitUntil "terminal waiter stalled" 2000 (IO.hasFinished finishing)
+    let .ok (status, _, _) ← finishing.block | throw (IO.userError "lost terminal status")
+    expect status.isOk "unexpected incremental status"
+    let .ok () ← shared.close | throw (IO.userError "stream-local test close failed")
+    let frames ← readRequestFrames peer
+    for id in [1, 3, 5] do
+      let sent := frames.filter fun frame =>
+        frame.header.streamId == id && frame.header.frameType == .data
+      let some frame := sent[0]? | throw (IO.userError s!"stream {id} sent no DATA")
+      expect (sent.size == 1 && frame.payload == message &&
+        _root_.Http2.FrameFlag.has frame.header.flags _root_.Http2.FrameFlag.endStream)
+        s!"stream {id} did not send exactly one complete request"
+  finally
+    parent.cancel
+    discard <| shared.close
+    try peer.shutdown.block catch _ => pure ()
+
+/-- A single small request still needs flow-control credit. With no
+initial credit, admission must commit only HEADERS, then retry DATA at
+the original offset as soon as the window opens. -/
+private def testFixedRequestWindow : IO Unit := do
+  let (shared, connection, peer) ← connectManagedPeer
+  try
+    setPeerLimit peer connection 1
+    let setWindow := fun (size : Nat) => do
+      let .ok settings := _root_.Http2.Settings.frame #[{ id := .initialWindowSize, value := size }]
+        | throw (IO.userError "invalid window")
+      let .ok bytes := _root_.Http2.Frame.encode settings | throw (IO.userError "settings encoding")
+      expect (← (Client.processInboundChunk connection bytes).block) "window change failed"
+    setWindow 0
+    let payload := "credit".toUTF8
+    let .ok message := Message.encode { data := payload }
+      | throw (IO.userError "request encoding")
+    let pending ← Async.toIO (Client.call connection echoMethod.path payload)
+    waitUntil "fixed request bypassed window" 2000 (hasConnectionWaiter connection)
+    setWindow message.size
+    discard <| responseSubscription connection 1
+    let reply := (← headersFrame Headers.responseHeaders) ++ (← responseFrame .data message) ++
+      (← headersFrame (Headers.trailers .ok) true)
+    expect (← (Client.processInboundChunk connection reply).block) "reply rejected"
+    waitUntil "flow-controlled request stalled" 2000 (IO.hasFinished pending)
+    let .ok (_, data) ← pending.block | throw (IO.userError "flow-controlled request failed")
+    expectEq data payload "wrong echo"
+    let .ok () ← shared.close | throw (IO.userError "window test close failed")
+    let frames ← readRequestFrames peer
+    let data := frames.filter fun frame =>
+      frame.header.streamId == 1 && frame.header.frameType == .data
+    expectEq (data.foldl (fun bytes frame => bytes ++ frame.payload) ByteArray.empty) message
+      "request bytes lost or duplicated after window update"
+    expectEq (data.filter fun frame =>
+      _root_.Http2.FrameFlag.has frame.header.flags _root_.Http2.FrameFlag.endStream).size 1
+      "missing or repeated END_STREAM"
+  finally
+    discard <| shared.close
+    try peer.shutdown.block catch _ => pure ()
+
 /-- Exercise both the invalid media type and a peer that never sends trailers.
 The latter must receive RST_STREAM while its connection is still usable. -/
 private def testRawUnaryRejections : IO Unit := do
@@ -415,7 +541,7 @@ private def testRawUnaryRejections : IO Unit := do
     try
       setPeerLimit peer connection 2
       let pending ← Async.toIO (Client.call connection echoMethod.path "request".toUTF8)
-      waitUntil "client did not finish sending" 2000 (hasConnectionWaiter connection)
+      discard <| responseSubscription connection 1
       let headers ← headersFrame <| _root_.Http2.Headers.empty.insert ":status" "200"
         |>.insert "content-type" contentType
       if contentType == "text/plain" then
@@ -738,6 +864,8 @@ public def main : IO Unit := do
   testRetainedDecodedResponseBound
   testProvisionalCancellation
   testRawUnaryRejections
+  testStreamLocalResponses
+  testFixedRequestWindow
   testPrunedUnaryResponse
   IO.println "client retained decoded-response bound ok"
 

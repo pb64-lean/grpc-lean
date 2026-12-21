@@ -814,7 +814,7 @@ lean_test(
         "--clients", "8",
         "--workers", "4",
         "--connections", "0", "1", "4",
-        "--modes", "direct", "wait", "continuation", "await", "context",
+        "--modes", "direct", "wait", "continuation", "cancellable",
         "--warmup", "2",
         "--ms", "200",
     ],

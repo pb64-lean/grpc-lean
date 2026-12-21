@@ -190,7 +190,9 @@ bazel run //examples/lean_proto:note_server -- 50051
 
 Use `Grpc.Client.connectAsync` or `connectTlsAsync` in an async caller.
 The synchronous `connect` and `connectTls` wrappers are available at an IO
-boundary. Each connection multiplexes calls over HTTP/2.
+boundary. Each connection multiplexes calls over HTTP/2. Calls waiting for a
+reply subscribe to their own stream. Capacity and request flow-control
+waiters share a connection-wide signal.
 
 - `Client.call` sends one request and expects one response.
 - `Client.serverStreaming` and `Client.callRaw` return
@@ -368,17 +370,19 @@ provided by the runtime; other well-known types need their own
 `lean_proto_library`. See the generated-code naming and field mappings.
 [Protobuf README](third_party/Lean-zh/protobuf/README.md#generated-code)
 
-## 0.2.0 breaking changes and migration
+## Migrating to 0.3.0
 
-Use Lean 4.35 or later and the `0.2.0` Bazel modules (compatibility level 2).
-Move schemas into `.proto` files, generate plain Lean with `lean_proto_library`,
-and import the generated modules. Use Lean structure literals and updates to
-construct messages and set fields.
+Upgrade all three [Bazel modules](#consuming-the-bazel-modules) together
+(`compatibility_level = 3`) and regenerate service bindings with the matching
+plugin. This release uses Lean 4.35.0 and breaks the synchronous handler API.
 
-The release removes `Protobuf.Notation`, `Protobuf.Elab`, `Protobuf.Versions`,
-`#load_proto_file`, `#load_proto_dir`, the `<~`, `<~?`, `<~f`, and `<~p` setter
-notation, and typed extension accessors. Drop `backend = "notation"` from
-`lean_proto_library` calls.
+| Area | Migration |
+| --- | --- |
+| Handlers | Return `GrpcM α` (`ExceptT Status Std.Async.Async α`). Typed handlers take `RequestContext` first. Use `GrpcM.awaitPromise` to suspend or `ctx.awaitPromise` for a cancellable wait. |
+| Streaming | Use one of the four RPC shapes and an incremental `MessageStream` in each streaming direction. Use `collectUpTo` for bounded aggregation. |
+| Registration | Handle `Except DuplicateMethod Registry` from registry helpers and generated `register`. Generated services still expose `fileDescriptors` for reflection. |
+| Call lifetime | The context carries an optional absolute `MonoInstantNs` deadline and a required read-only `CancellationSignal`. In tests, create a `Cancellation` owner and pass its `.signal`. |
+| Downstream RPCs | Pass the `CallScope` from `ctx.downstream` to `Client` or `ManagedChannel.unaryAsync`. This forwards the deadline and cancellation only. Supply outbound metadata and credentials explicitly. Use `CallError.toStatus` at the server boundary. |
 
 The generator supports binary proto3 and the bootstrap proto2 subset
 (explicit presence, `required`, and unpacked repeated fields) through the
@@ -507,6 +511,16 @@ Server keepalive, cause-carrying teardown, connection registration, and the
 graceful-shutdown drain have the same ownership semantics over plaintext and
 TLS transports.
 
+**Upstream cancellation boundary.** gRPC-owned transport waits use
+`Grpc.Internal.safeTokenSelector` with `Http2.CancellationToken.cancel`
+to resolve waiters outside the token mutex. The pinned
+[`Http2/Tls/Session.lean`](https://github.com/pb64-lean/http2-lean/blob/5350b5c1be849925dad797f0bd4966588a3839ed/lean/Http2/Tls/Session.lean)
+still constructs stock `Std.CancellationToken` selectors during handshakes,
+application reads and writer-failure observation. On Lean 4.35.0 a racing
+registration can resolve a waiter while holding the token mutex and deadlock
+when selector cleanup re-enters it. These sites need an upstream `http2-lean`
+fix. This repository applies no dependency patch.
+
 ## Interoperability status
 
 The validation contract does not include the official gRPC interop suite or an
@@ -554,25 +568,31 @@ authoritative build. The optional `tools/link-lean-nix-toolchain.sh` helper
 exposes the Nix build under the local alias `rules-lean-grpc-nix-4.35` for
 direct comparison or manual selection.
 
-`bazel test //...` runs the hermetic suite: the upstream protobuf conformance
-suite (`//conformance`, binary proto3), the generated-codec unit tests, a check
-that the generator's checked-in descriptor types are current, the runtime tests
-(gRPC protocol validation, all four dispatch shapes, flow control, live h2c
-loopback servers), plus hardening
-(padding/CONTINUATION/keepalive/crash paths), early-authentication, client,
-streaming (including an 80-connection stress case), connection-lifecycle
-(cause-carrying GOAWAY before teardown, over both h2c and a real TLS 1.3
-session), server-ownership, health, zlib, TLS
-handshake, gRPC-over-TLS, REST-over-TLS, and generated-code tests, the eight
-channel-layer suites (endpoint/deadline configuration, channel-lease kernel,
-channel owner, unary call ownership, channel-initialization kernel,
-managed-channel lifecycle, and endpoint name-resolution integration; the
-managed-channel suite uses the real `test_certificate_fixtures` certificate
-library), and the two
-`lean_assurance_test` audits below. `examples/grpc_service/` (a standalone module demonstrating a
-PostgreSQL-backed service and in-process proof checking of client-supplied
-Lean terms) and the vendored `third_party` modules are excluded from `//...`
-by `.bazelignore`.
+The root suite covers protobuf conformance and generated sources, all four
+RPC shapes, flow control, cancellation and downstream propagation, connection
+ownership, managed channels, TLS, REST and both assurance targets. It includes
+a short unary handoff smoke test. To compare blocking and suspending handlers
+with the same delayed resolver, run
+
+```sh
+bazel run //:unary_handoff_benchmark -- --clients 32 --workers 4 32 \
+  --connections 0 1 4 --modes direct ready wait continuation cancellable \
+  --delay 1 --warmup 40 --ms 3000 --repeat 5
+```
+
+Zero connections measures the local scheduler. Network trials use a separate
+server process and report its CPU time and voluntary context switches per RPC.
+On Linux, the driver also samples peak server threads. Add `--timeout 10S`
+for timed RPCs.
+
+The vendored modules and standalone PostgreSQL service are excluded from
+`//...` by `.bazelignore`. Check the service from its own module root.
+
+```sh
+(cd examples/grpc_service && \
+  bazel test --jobs=4 --lockfile_mode=error //lean:email_group_test && \
+  bazel build --jobs=4 --lockfile_mode=error //lean:server)
+```
 
 ### Consuming the Bazel modules
 
@@ -583,73 +603,72 @@ and the Lean toolchain. For the TLS features in this checkout, follow the
 [`http2-lean` at `5350b5c`](https://github.com/pb64-lean/http2-lean/tree/5350b5c1be849925dad797f0bd4966588a3839ed)
 and [`tls13-lean` at `025ec49`](https://github.com/pb64-lean/tls13-lean/tree/025ec49c68e3a6ef5f1745d3e3e52258b44a54c7).
 
-To use the published `v0.2.0` release, download its archive and compute its
+Once the `v0.3.0` tag is available, download the archive and compute its
 SHA-256 integrity value once.
 
 ```sh
-curl -fL https://github.com/pb64-lean/grpc-lean/archive/refs/tags/v0.2.0.tar.gz \
-  -o grpc-lean-0.2.0.tar.gz &&
-  printf 'sha256-%s\n' "$(openssl dgst -sha256 -binary grpc-lean-0.2.0.tar.gz | openssl base64 -A)"
+curl -fL https://github.com/pb64-lean/grpc-lean/archive/refs/tags/v0.3.0.tar.gz \
+  -o grpc-lean-0.3.0.tar.gz &&
+  printf 'sha256-%s\n' "$(openssl dgst -sha256 -binary grpc-lean-0.3.0.tar.gz | openssl base64 -A)"
 ```
 
 Add these declarations to your root `MODULE.bazel` and set `grpc_integrity`
 to the value printed above.
 
 ```starlark
-bazel_dep(name = "rules_lean_grpc", version = "0.2.0")
-bazel_dep(name = "grpc_lean_protobuf", version = "0.2.0")
-bazel_dep(name = "grpc_lean_protobuf_binary", version = "0.2.0")
+bazel_dep(name = "rules_lean_grpc", version = "0.3.0")
+bazel_dep(name = "grpc_lean_protobuf", version = "0.3.0")
+bazel_dep(name = "grpc_lean_protobuf_binary", version = "0.3.0")
 bazel_dep(name = "rules_lean", version = "0.1.0")
 bazel_dep(name = "rules_proto", version = "7.1.0")
 
-grpc_urls = ["https://github.com/pb64-lean/grpc-lean/archive/refs/tags/v0.2.0.tar.gz"]
+grpc_urls = ["https://github.com/pb64-lean/grpc-lean/archive/refs/tags/v0.3.0.tar.gz"]
 grpc_integrity = "<SHA-256 integrity value>"
 
 archive_override(
     module_name = "rules_lean_grpc",
     urls = grpc_urls,
-    strip_prefix = "grpc-lean-0.2.0",
+    strip_prefix = "grpc-lean-0.3.0",
     integrity = grpc_integrity,
 )
 archive_override(
     module_name = "grpc_lean_protobuf",
     urls = grpc_urls,
-    strip_prefix = "grpc-lean-0.2.0/third_party/Lean-zh/protobuf",
+    strip_prefix = "grpc-lean-0.3.0/third_party/Lean-zh/protobuf",
     integrity = grpc_integrity,
 )
 archive_override(
     module_name = "grpc_lean_protobuf_binary",
     urls = grpc_urls,
-    strip_prefix = "grpc-lean-0.2.0/third_party/Lean-zh/binary",
+    strip_prefix = "grpc-lean-0.3.0/third_party/Lean-zh/binary",
     integrity = grpc_integrity,
 )
 ```
 
 Bazel reads overrides only from the consumer's root module. Copy the
 `archive_override` blocks for `rules_lean`, `http2-lean` and `tls13-lean` from
-the [v0.2.0 module definition](https://github.com/pb64-lean/grpc-lean/blob/v0.2.0/MODULE.bazel)
-into that module. Register the
+the [module definition](MODULE.bazel) into that module. Register the
 Lean 4.35.0 toolchain from `@rules_lean_grpc//nix:toolchain.nix` as shown in
-the [v0.2.0 service example](https://github.com/pb64-lean/grpc-lean/blob/v0.2.0/examples/grpc_service/MODULE.bazel).
+the [service example](examples/grpc_service/MODULE.bazel).
 
 ## Assurance and trusted boundary
 
-No end-to-end formal-verification claim is made for the socket-facing I/O or
-server loop. The finite authorization and unary ownership programs below are
-also their production implementations, interpreted with actual effect results.
+Both assurance targets use `policy_mode = "exact"`. They compare the compiled
+Lean environment with the declared inventories, including the names and types
+of principal theorems. The only permitted proof axioms are `propext`,
+`Classical.choice` and `Quot.sound`.
 
-Everything claimed below is checked mechanically, not by review. `bazel test
-//:grpc_assurance` audits the compiled `Environment` while the test binary is
-compiled: each principal theorem named in that target must exist, be a theorem,
-and close over no axiom outside `propext`, `Classical.choice`, `Quot.sound`; no
-constant under `Grpc.*` or `Zlib.*` may reach `sorryAx`; and `@[extern]` may
-appear only in `Zlib.Gzip`. **No non-standard axiom is allowed and none is
-used**: no proof here uses `bv_decide`, so there is no generated
-LRAT-certificate axiom (`…._native.bv_decide.ax_1_5`) in the allowed set — a
-proof that introduced one would fail the audit.
-`//:grpc_tls_assurance` makes the same `@[extern]` statement about `Grpc.Tls.*`.
+| Target | Modules | Principal theorems | Partial | Unsafe | `sorry` | Opaque | `@[extern]` | `@[implemented_by]` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `//:grpc_assurance` | 31 | 80 | 21 | 0 | 0 | 2 | 2 | 8 |
+| `//:grpc_tls_assurance` | 4 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 
-Verified scope:
+The scopes overlap. The TLS audit covers `Grpc.Clock`, `Grpc.Internal.Async`,
+`Grpc.Tls.ServerConfig` and `Grpc.Tls.Rest`. Both opaque and external entries
+in the core audit are the same two zlib functions. The finite authorization
+and unary ownership programs run in production with actual effect results.
+The tests exercise socket I/O, scheduling and concurrency. The theorems
+do not establish end-to-end correctness of the server loop or imported code.
 
 - **Lean protocol code**: gRPC framing, metadata, status, dispatch, and the
   HTTP/2-to-gRPC integration are implemented here. Generic HTTP/2 and HPACK
@@ -664,7 +683,8 @@ Verified scope:
   - `Grpc.Protocol` — `grpc-timeout` render/parse (`Timeout.parse?_render`),
     including every duration a propagated deadline can produce
     (`Timeout.ofNanoseconds_bounds`, `Timeout.parse?_render_ofNanoseconds`),
-    and `grpc-message` percent-coding (`Percent.decode_encode`);
+    `grpc-message` percent-coding (`Percent.decode_encode`), and equivalence of
+    the gzip acceptance check (`Headers.valueAcceptsGzipCandidate_eq_valueAcceptsGzip`);
   - `Grpc.Metadata` — base64 roundtrips behind `-bin` metadata
     (`Base64.decodeBytes_encodeBytes`, `…_encodeBytesUnpadded`);
   - `Grpc.Server` — registry well-formedness and lookup uniqueness;
@@ -673,7 +693,13 @@ Verified scope:
     message and its wire prefix fit in the configured receive window before
     credit-on-consume replenishment is required.
 
-- **Managed execution contracts**: `Registry.Authorization.acceptance_trace`
+- **Channel ownership and configuration**. The `ChannelLease` and
+  `ChannelInitialization` proofs cover admission, exclusive initialization,
+  bounded retained sockets, and the conditions for finishing close. Other
+  principals cover supervisor snapshots, cleanup inventory, generation
+  retirement, endpoint TLS selection, deadline bounds and credential format.
+
+- **Managed execution contracts**. `Registry.Authorization.acceptance_trace`
   requires resolver success followed by global authorization of the same
   request context and exact selected handler. `Authorization.committed_authorized`
   and `dispatch_enter_requires_authorization` in `Grpc.Http2.Connection` carry
@@ -690,9 +716,10 @@ Verified scope:
   exact primitive call. `Lifecycle` bounds start/replay; its `Owned` contracts
   tie successful decoding and ordinary local cancellation to the task actually
   spawned for that call. Local cancellation requires `Call.cancelIfActive`'s
-  atomic commit and joining that exact owner. `Call.cancelActiveRecord?_committed`
-  proves that a committed cancellation can clear peer trailers only for a
-  valid OK while the request write is still pending.
+  atomic commit and joining that exact owner. `Call.cancelRecord?_committed`
+  covers active calls without trailers. `Call.cancelActiveRecord?_committed`
+  permits replacing peer trailers only for a valid OK while the request
+  write is still pending.
 
   These safety contracts assume atomic mutex operations, faithful primitive
   results, promise/task identity and joins, non-reused managed stream IDs, and
@@ -722,13 +749,19 @@ Verified scope:
 
 ## Bounded transport writers
 
-Client and server `writerLimits` default to 8MiB and 1024 items, and reject zero
-limits before connecting/listening. Bounds include the item owned by the socket
-writer. Overflow is connection-fatal because HTTP/2/HPACK state may already have
-advanced. It wakes the reader/retirement owner without re-entering a protocol
-mutex from the producer; pending acknowledged callers receive errors promptly.
-Queued buffers are discarded on failure/forced retirement, while native
-in-flight ownership is not falsely reported as reclaimed.
+Client and server `writerLimits` default to 8 MiB and 1024 items. Zero limits
+are rejected before connecting or listening. Bounds cover all queued and
+in-flight buffers. The plaintext server writer can send up to 16 already
+queued buffers in FIFO order together. Each buffer stays charged until the
+write completes. For a small fixed request with sufficient credit and space,
+the client can send HEADERS and final DATA on one writer ticket. Incremental
+calls retain separate writes.
+
+Overflow fails the connection because HTTP/2 or HPACK state may already have
+advanced. It wakes the retirement owner without re-entering a protocol mutex
+from the producer. Pending acknowledgements receive errors promptly. Failure
+or forced retirement discards queued buffers while preserving accounting for
+native writes still in flight.
 
 TLS charges ciphertext including record overhead; higher-level transports
 should split large application writes into acknowledged record-sized chunks.

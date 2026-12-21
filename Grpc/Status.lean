@@ -174,12 +174,20 @@ namespace GrpcM
 def ofExcept (result : Except Status α) : GrpcM α :=
   ExceptT.mk (pure result)
 
+/-- Only repackage the result on the completing thread. Scheduling each
+pure wrapper separately adds a worker wakeup at every nested catch boundary.
+The next application bind still uses the normal Async scheduler. -/
+private def liftResult (action : Async α) (ok : α → Except Status β) : GrpcM β :=
+  ExceptT.mk <| BaseAsync.map (α := Except IO.Error α) (β := Except IO.Error (Except Status β))
+    (fun
+      | .ok value => .ok (ok value)
+      | .error error => .ok (.error (Status.ofIOError error))) action (sync := true)
+
 def ofAsyncExcept (action : Async (Except Status α)) : GrpcM α :=
-  ExceptT.mk do
-    try action catch error => pure (.error (Status.ofIOError error))
+  liftResult action id
 
 def ofAsync (action : Async α) : GrpcM α :=
-  ofAsyncExcept (.ok <$> action)
+  liftResult action Except.ok
 
 def ofIO (action : IO α) : GrpcM α :=
   ofAsync (do action)
@@ -187,10 +195,15 @@ def ofIO (action : IO α) : GrpcM α :=
 /-- Suspend on a promise without attaching a cancellation observer. A
 dropped promise is a typed failure. Use RequestContext.awaitPromise to
 withdraw from a wait when the call is cancelled. -/
-def awaitPromise (promise : IO.Promise α) : GrpcM α := do
-  match ← ofAsync (Async.ofTask promise.result?) with
-  | some value => pure value
-  | none => throw (Status.internal "gRPC promise was dropped")
+def awaitPromise (promise : IO.Promise α) : GrpcM α :=
+  ExceptT.mk do
+    let result := promise.result?
+    if ← IO.hasFinished result then return decode result.get
+    Async.ofAsyncTask (result.map (sync := true) fun value => .ok (decode value))
+where
+  decode : Option α → Except Status α
+    | some value => .ok value
+    | none => .error (Status.internal "gRPC promise was dropped")
 
 /-- Translate uncaught IO errors, including ones raised after suspension. -/
 def runCatching (action : GrpcM α) : Async (Except Status α) :=

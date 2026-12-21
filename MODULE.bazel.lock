@@ -258,7 +258,7 @@
     "//build:native_cc.bzl%native_cc": {
       "general": {
         "bzlTransitiveDigest": "1mL31vF3Ay/pPdTmhZhR9WmiRyB9VLhxMBvhspNSuFU=",
-        "usagesDigest": "L4S1aDj1I6BJRY/D2iEY9r+ePGFXSMBFOhPYoqibvt0=",
+        "usagesDigest": "DhZ7yI6tEBIE6sorq+t45dcRQdTTpA2CjiDGhrUpQHI=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},
@@ -1281,7 +1281,7 @@
     "@@rules_lean+//lean:extensions.bzl%lean": {
       "general": {
         "bzlTransitiveDigest": "UOokcPcOR4nfwpBM/tgP6D/I9RcBhRmM+LdfIBiEKb4=",
-        "usagesDigest": "gzMiCZ1k2EugTM6PWSJxczAG9INIMIs/GJEg+0cTwmY=",
+        "usagesDigest": "tyNi30DjByehI6LdHtQ9zuXNGd1r/GL3mSJjr1D68eU=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},

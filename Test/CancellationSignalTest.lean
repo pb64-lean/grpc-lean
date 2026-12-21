@@ -253,11 +253,13 @@ private def testRequestContext : IO Unit := do
   expect (status.messageD.contains "post-suspension") "IO error context was lost"
   expectWaiters owner 0
 
-private def testDroppedPromise : IO Unit := do
+private def testDroppedPromise (cancellable : Bool) : IO Unit := do
   let owner ← Cancellation.create
   let observe : IO (AsyncTask (Except Status Nat)) := do
     let promise ← IO.Promise.new
-    ((request owner).awaitPromise promise).runCatching.toIO
+    let action := if cancellable then (request owner).awaitPromise promise
+      else GrpcM.awaitPromise promise
+    action.runCatching.toIO
   let task ← observe
   for _ in [:2000] do
     if ← IO.hasFinished task then break
@@ -268,10 +270,36 @@ private def testDroppedPromise : IO Unit := do
   expectError (← task.block) .internal
   expectWaiters owner 0
 
+/-- Errors after a real suspension must cross exactly the same typed
+boundary as immediate failures. -/
+private def testAsyncResults : IO Unit := do
+  let ready ← IO.Promise.new (α := Nat)
+  ready.resolve 7
+  let .ok 7 ← (GrpcM.awaitPromise ready).runBlocking
+    | throw (IO.userError "ready plain promise lost its value")
+  let release ← IO.Promise.new (α := Unit)
+  let interrupted : Async Nat := do
+    discard <| Async.ofTask release.result?
+    throw (IO.userError "delayed failure")
+  let rejected : GrpcM Nat := GrpcM.ofAsyncExcept do
+    discard <| Async.ofTask release.result?
+    return .error (Status.error .permissionDenied "denied")
+  let caught ← (GrpcM.ofAsync interrupted).runCatching.toIO
+  let uncaught : GrpcM Nat := ExceptT.mk (Except.ok <$> interrupted)
+  let lifted ← (GrpcM.runCatching uncaught).toIO
+  let typed ← rejected.runCatching.toIO
+  release.resolve ()
+  for task in [caught, lifted] do
+    let .error status ← task.block | throw (IO.userError "async IO failure was swallowed")
+    expect (status.messageD == "delayed failure") "typed IO failure lost its message"
+  expectError (← typed.block) .permissionDenied
+
 def main : IO Unit := do
+  testAsyncResults
   testDetachment
   testRequestContext
-  testDroppedPromise
+  testDroppedPromise false
+  testDroppedPromise true
   let owner ← Cancellation.create
   let other ← Cancellation.create
   let signal := owner.signal

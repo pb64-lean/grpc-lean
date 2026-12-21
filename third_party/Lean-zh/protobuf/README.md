@@ -12,25 +12,31 @@ as a copy of [Lean-zh/protobuf](https://github.com/Lean-zh/protobuf).
 | `Plugin.lean` | `protoc-gen-lean4`: module headers, reflection descriptors, and gRPC service bindings around the emitter's output. |
 
 Use the generator through `lean_proto_library` in the parent module. Consumers
-can depend on `@grpc_lean_protobuf//:protobuf` for the runtime. The public
-`v0.2.0` release archive contains `rules_lean_grpc`, `grpc_lean_protobuf`, and
-`grpc_lean_protobuf_binary`. In the consumer's root `MODULE.bazel`, use
-`version = "0.2.0"` and SHA-256 `archive_override` pins with a separate strip
-prefix for each module. A runtime-only consumer needs the two protobuf module
-overrides and the public `rules_lean` pin.
+can depend on `@grpc_lean_protobuf//:protobuf` for the runtime. Use the same
+revision for `rules_lean_grpc`, `grpc_lean_protobuf`, and
+`grpc_lean_protobuf_binary` (compatibility level 3). In the consumer's root
+`MODULE.bazel`, use `version = "0.3.0"` and SHA-256 `archive_override` pins with
+a separate strip prefix for each module. A runtime-only consumer needs the
+two protobuf module overrides and the public `rules_lean` pin.
 [Consumer setup](../../../README.md#consuming-the-bazel-modules)
 
 `nixpkgs.nix`, `nixpkgs.json`, and the toolchain declaration in `MODULE.bazel`
-provide Lean 4.31 labels for unmigrated sibling repositories. Register a Lean
-4.35 toolchain in the consuming root module for `0.2.0`.
+provide Lean 4.31 labels for unmigrated sibling repositories. Register the Lean
+4.35.0 toolchain in the consuming root module for `0.3.0`.
 
-## 0.2.0 breaking changes and migration
+## Migrating to 0.3.0
 
-Use Lean 4.35 or later. Move schemas into `.proto` files and import the plain
-Lean modules produced by `lean_proto_library`. Use structure literals and
-updates to build messages and set fields.
+Regenerate service bindings with the matching plugin. All four RPC shapes
+take a `Grpc.RequestContext` first and return a `Grpc.GrpcM` action. Streaming
+directions use `Grpc.MessageStream`. Handle duplicate methods when calling
+`register` and use `fileDescriptors` for reflection.
+[Server migration](../../../README.md#migrating-to-030)
 
-The release removes `Protobuf.Notation`, `Protobuf.Elab`, `Protobuf.Versions`,
+For earlier notation-based projects, move schemas into `.proto` files and
+import the plain Lean modules produced by `lean_proto_library`. Use structure
+literals and updates to build messages and set fields.
+
+Remove uses of `Protobuf.Notation`, `Protobuf.Elab`, `Protobuf.Versions`,
 `#load_proto_file`, `#load_proto_dir`, the `<~`, `<~?`, `<~f`, and `<~p` setter
 notation, and typed extension accessors. Drop `backend = "notation"` from
 `lean_proto_library` calls.
