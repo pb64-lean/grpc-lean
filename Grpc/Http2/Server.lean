@@ -824,20 +824,21 @@ private def nextAcceptLoopEvent (server : Server) (token : Std.CancellationToken
       pure AcceptLoopEvent.shutdown
   ]
 
-partial def serveForever (server : Server) (registry : Registry) : Std.Async.Async Unit := do
-  let client ← server.socket.accept
-  discard <| Std.Async.Async.toIO (serveClient registry server.config client)
-  serveForever server registry
+-- Use Async's repeat loop so each accept releases its continuation before
+-- the next connection. A recursive bind would keep it until shutdown.
+def serveForever (server : Server) (registry : Registry) : Std.Async.Async Unit := do
+  repeat
+    let client ← server.socket.accept
+    discard <| Std.Async.Async.toIO (serveClient registry server.config client)
 
 /-- Accept loop as a suspending `Async` computation: between connections it holds no
 worker thread, and each accepted connection is spawned as its own `Async` task. -/
-private partial def acceptLoop (server : Server) (registry : Registry)
+private def acceptLoop (server : Server) (registry : Registry)
     (token : Std.CancellationToken) : Std.Async.Async Unit := do
-  match ← nextAcceptLoopEvent server token with
-  | AcceptLoopEvent.shutdown => pure ()
-  | AcceptLoopEvent.accepted client =>
-      spawnManagedClient server registry client token
-      acceptLoop server registry token
+  repeat
+    match ← nextAcceptLoopEvent server token with
+    | .shutdown => return
+    | .accepted client => spawnManagedClient server registry client token
 
 def serveUntilShutdown (server : Server) (registry : Registry)
     (token : Std.CancellationToken) : Std.Async.Async Unit := do
