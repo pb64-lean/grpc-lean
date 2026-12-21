@@ -6,8 +6,8 @@ namespace LeanProtoExampleServer
 def service : _root_.lean.example.proto.NoteService := {
   handleEcho := fun _ note => do
     pure { note with title := note.title ++ " echoed" }
-  handleSlow := fun _ note => do
-    IO.sleep 20
+  handleSlow := fun ctx note => do
+    ctx.sleep 20
     pure { note with title := note.title ++ " slow" }
   handleFail := fun _ _note => do
     throw (Grpc.Status.invalidArgument "invalid note from generated service")

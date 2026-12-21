@@ -166,43 +166,30 @@ private def setStatusEntry (statuses : Array (String × ServingStatus)) (service
   else
     statuses.push (service, status)
 
-/-- Send a status update to a watcher, reporting whether the watcher is still alive. -/
-private def notifyWatcher (watcher : Watcher) (status : ServingStatus) : IO Bool := do
-  match ← (watcher.producer.send { status := status }).run with
-  | .ok () => pure true
-  | .error _ => pure false
-
-private def notifyWatchers (state : State) (service : String) (status : ServingStatus) :
-    IO (Array Watcher) := do
+/-- Enqueue under the registry mutex to order the initial status, updates and
+removal. A wake can resume a watcher that immediately re-enters the registry.
+Return every wake to the caller, including those from failed admissions. -/
+private def notifyWatchers (watchers : Array Watcher) (service : String) (status : ServingStatus) :
+    BaseIO (Array Watcher × Array (BaseIO Unit)) := do
   let mut alive := #[]
-  for watcher in state.watchers do
+  let mut wakes := #[]
+  for watcher in watchers do
     if watcher.service == service then
-      if ← notifyWatcher watcher status then
-        alive := alive.push watcher
+      let (result, wake) ← watcher.producer.trySendDeferred { status }
+      wakes := wakes.push wake
+      if let .ok true := result then alive := alive.push watcher
     else
       alive := alive.push watcher
-  pure alive
+  pure (alive, wakes)
 
-/-- Set the serving status of `service`; notifies watchers if the status changed. -/
 def setStatus (health : Service) (service : String) (status : ServingStatus) : IO Unit := do
-  health.state.atomically do
+  let wakes ← health.state.atomically do
     let state ← get
-    if state.terminal then
-      pure ()
-    else
-      let previous := lookupStatus? state service
-      if previous == some status then
-        pure ()
-      else
-        -- Sending to these unbounded channels completes without waiting for a
-        -- consumer. Keeping it inside the state mutex gives every watcher one
-        -- total order: initial value, status updates, then cancellation.
-        let watchers ← notifyWatchers state service status
-        set {
-          state with
-          statuses := setStatusEntry state.statuses service status
-          watchers := watchers
-        }
+    if state.terminal || lookupStatus? state service == some status then return #[]
+    let (watchers, wakes) ← notifyWatchers state.watchers service status
+    set { state with statuses := setStatusEntry state.statuses service status, watchers }
+    pure wakes
+  for wake in wakes do wake
 
 def setServing (health : Service) (service : String) : IO Unit :=
   health.setStatus service .serving
@@ -215,23 +202,22 @@ Atomically enter the terminal state: mark every registered service (including
 the overall server status) NOT_SERVING and ignore all later status mutations.
 -/
 def shutdown (health : Service) : IO Unit := do
-  health.state.atomically do
+  let wakes ← health.state.atomically do
     let state ← get
-    if state.terminal then
-      pure ()
-    else
-      let mut watchers := state.watchers
-      for entry in state.statuses do
-        if entry.2 != .notServing then
-          watchers ← notifyWatchers { state with watchers := watchers }
-            entry.1 .notServing
-      set {
-        state with
-        statuses := state.statuses.map fun (entry : String × ServingStatus) =>
-          (entry.1, .notServing)
-        watchers := watchers
-        terminal := true
-      }
+    if state.terminal then return #[]
+    let mut watchers := state.watchers
+    let mut wakes := #[]
+    for (service, status) in state.statuses do
+      if status != .notServing then
+        let (alive, pending) ← notifyWatchers watchers service .notServing
+        watchers := alive
+        wakes := wakes ++ pending
+    set { state with
+      statuses := state.statuses.map fun (entry : String × ServingStatus) => (entry.1, .notServing)
+      watchers
+      terminal := true }
+    pure wakes
+  for wake in wakes do wake
 
 def checkStatus? (health : Service) (service : String) : IO (Option ServingStatus) := do
   health.state.atomically do
@@ -253,45 +239,40 @@ private def removeWatcher (health : Service) (id : WatcherId) : IO Unit := do
       state with watchers := state.watchers.filter fun watcher => watcher.id != id
     }
 
-def watch (health : Service) (request : CheckRequest) : GrpcM (MessageStream CheckResponse) := do
-  let producer ← MessageStream.pipe (α := CheckResponse) (capacity := none)
-  let registered ← health.state.atomically do
+def watch (health : Service) (request : CheckRequest)
+    (cancellation : Option CancellationSignal := none) : GrpcM (MessageStream CheckResponse) := do
+  let producer ← MessageStream.pipe (α := CheckResponse) none cancellation
+  let (registered, wake) ← GrpcM.ofIO <| health.state.atomically do
     let state ← get
     let id : WatcherId := { value := state.nextWatcherId }
-    let watcher : Watcher := {
-      id := id
-      service := request.service
-      producer := producer
-    }
-    -- Publish the initial status before the watcher becomes visible. A
-    -- concurrent setStatus therefore cannot enqueue a newer value first.
-    match ← (producer.send {
-        status := (lookupStatus? state request.service).getD .serviceUnknown
-      }).run with
-    | .error status => pure (.error status)
-    | .ok () =>
-        set {
-          state with
-          watchers := state.watchers.push watcher
-          nextWatcherId := state.nextWatcherId + 1
-        }
-        pure (.ok id)
+    let watcher : Watcher := { id, service := request.service, producer }
+    let (result, wake) ← producer.trySendDeferred {
+      status := (lookupStatus? state request.service).getD .serviceUnknown }
+    match result with
+    | .error status => pure (Except.error status, wake)
+    | .ok false => pure (Except.error (Status.internal "unbounded watcher full"), wake)
+    | .ok true =>
+        set { state with watchers := state.watchers.push watcher, nextWatcherId := state.nextWatcherId + 1 }
+        pure (Except.ok id, wake)
+  wake
   let id ← GrpcM.ofExcept registered
-  let stream := producer.stream
+  let cancel : GrpcM Unit := do
+    health.removeWatcher id
+    producer.cancel
   pure {
-    recv? := stream.recv?
-    cancel := do
-      -- Removal precedes channel close and is idempotent. Once this returns,
-      -- no retained producer can be reached by a later status update.
-      health.removeWatcher id
-      producer.cancel
+    recv? := do
+      try producer.stream.recv?
+      catch status =>
+        cancel
+        throw status
+    cancel
   }
 
 def registerWith (health : Service) (registry : Registry) : Except DuplicateMethod Registry := do
   let registry ← registry.registerUnaryCodec checkMethodName CheckRequest.decode CheckResponse.encode
     (fun _ => health.check)
   registry.registerServerStreamingCodec watchMethodName CheckRequest.decode CheckResponse.encode
-    (fun _ => health.watch)
+    (fun ctx request => health.watch request (some ctx.cancellation))
 
 end Service
 

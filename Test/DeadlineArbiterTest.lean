@@ -67,7 +67,7 @@ private def invoke (body : ByteArray) (handler : UnaryHandler) (now : BaseIO Nat
     method, metadata, deadline := some ⟨100⟩, cancellation := (← Cancellation.create).signal
   }
   let entry : MethodEntry := { name := method, shape := .unary, handler }
-  match ← (Registry.empty.invoke request entry preflight (.body body) (MonoInstantNs.mk <$> now)).run with
+  match ← (Registry.empty.invoke request entry preflight (.body body) (MonoInstantNs.mk <$> now)).runBlocking with
   | .error status => pure (.error status)
   | .ok (.unary response) => pure (.ok response)
   | .ok _ => throw (IO.userError "unary handler produced a streaming response")

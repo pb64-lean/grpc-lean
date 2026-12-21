@@ -1,4 +1,5 @@
 import Grpc.Internal.StreamPipe
+import Grpc.Protocol
 
 open Grpc Std.Async
 open Grpc.Internal (StreamPipe)
@@ -190,7 +191,97 @@ private def testSimultaneous : Async Unit := do
     checkResult (← pipe.recv?) (.error (.cancelled .cancelled))
     expectWaiters owner 0
 
+private def ok (action : GrpcM α) : Async α := do
+  match ← action.runCatching with
+  | .ok value => return value
+  | .error status => throw (IO.userError status.messageD)
+
+private def expectCode (result : Except Status α) (code : Code) : IO Unit := do
+  let .error status := result | throw (IO.userError "expected a stream failure")
+  expect (status.code == code) s!"expected {repr code}, got {repr status.code}"
+
+private def testContextPipe : Async Unit := do
+  let owner ← Cancellation.create
+  let ctx : RequestContext := {
+    method := ⟨"test.Pipe", "Call"⟩, metadata := {}, cancellation := owner.signal }
+  expectCode (← (ctx.pipe (α := Nat) (some 0)).runCatching) .invalidArgument
+  let empty ← ok (ctx.pipe (α := Nat))
+  let full ← ok (ctx.pipe (α := Nat) (some 1))
+  ok (full.send 1)
+  let blocked ← (full.send 2).runCatching.toIO
+  let reading ← empty.stream.recv?.runCatching.toIO
+  expectWaiters owner 2
+  discard <| owner.cancelWith .deadline
+  expectCode (← Async.ofAsyncTask blocked) .deadlineExceeded
+  expectCode (← Async.ofAsyncTask reading) .deadlineExceeded
+  ok full.cancel
+  expectCode (← full.stream.recv?.runCatching) .deadlineExceeded
+  expectCode (← (ctx.pipe (α := Nat)).runCatching) .deadlineExceeded
+  expectWaiters owner 0
+
+private def testBoundedCollection : Async Unit := do
+  let exact ← ok (MessageStream.ofArray #[1, 2])
+  expect ((← ok (exact.collectUpTo 2)) == #[1, 2]) "collection lost the exact limit"
+  let more ← ok (MessageStream.ofArray #[1, 2, 3])
+  let cancels ← IO.mkRef 0
+  let counted := { more with cancel := do
+    cancels.modify (· + 1)
+    more.cancel }
+  expectCode (← (counted.collectUpTo 1).runCatching) .resourceExhausted
+  expect ((← cancels.get) == 1 && (← ok counted.recv?).isNone) "overflow did not cancel once"
+  let empty ← ok (MessageStream.empty (α := Nat))
+  expect (← ok (empty.collectUpTo 0)).isEmpty "empty stream exceeded a zero limit"
+
+private def testProducerOwnership : Async Unit := do
+  let ready ← IO.Promise.new
+  let finished ← IO.mkRef false
+  let stream ← ok <| MessageStream.produce (α := Nat) (capacity := some 1) fun out => do
+    try
+      out.send 1
+      ready.resolve ()
+      out.send 2
+      throw (Status.internal "backpressured send escaped cancellation")
+    finally
+      finished.set true
+  let some () ← Async.ofTask ready.result? | throw (IO.userError "producer disappeared")
+  expect (!(← finished.get)) "second send ignored capacity"
+  ok stream.cancel
+  expect (← finished.get) "stream cancellation did not join the producer"
+  ok stream.cancel
+  expect (← ok stream.recv?).isNone "cancelled stream retained a message"
+  let failed ← ok <| MessageStream.produce (α := Nat) (capacity := some 1) fun out => do
+    out.send 17
+    throw (Status.invalidArgument "terminal failure")
+  expect ((← ok failed.recv?) == some 17) "a producer failure overtook its message"
+  for _ in [:2] do expectCode (← failed.recv?.runCatching) .invalidArgument
+  let owner ← Cancellation.create
+  let stopped ← IO.mkRef false
+  let bounded ← ok <| MessageStream.produce (α := Nat) (capacity := some 1)
+    (cancellation := some owner.signal) fun out => do
+      try
+        for i in [:128] do out.send i
+      finally
+        stopped.set true
+  expectCode (← (bounded.collectUpTo 3).runCatching) .resourceExhausted
+  expect (← stopped.get) "bounded collection orphaned its producer"
+  expectWaiters owner 0
+  let mappedStopped ← IO.mkRef false
+  let source ← ok <| MessageStream.produce (α := Nat) (capacity := some 1) fun out => do
+    try
+      for i in [:128] do out.send i
+    finally
+      mappedStopped.set true
+  let mapped := source.mapM (β := Nat) fun _ => throw (Status.invalidArgument "mapping failed")
+  expectCode (← mapped.collect.runCatching) .invalidArgument
+  expect (← mappedStopped.get) "failed mapping orphaned a backpressured producer"
+  let complete ← ok <| MessageStream.produce (α := Nat) (capacity := some 1) fun out => do
+    for i in [:64] do out.send i
+  expect ((← ok complete.collect) == Array.range 64) "producer close lost ordered messages"
+
 def main : IO Unit := Async.block do
+  testContextPipe
+  testBoundedCollection
+  testProducerOwnership
   testCapacity
   testCloseAndFailure
   testLocalCancel

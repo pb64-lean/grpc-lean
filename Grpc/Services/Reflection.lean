@@ -488,8 +488,10 @@ def respond (config : Config) (request : Request) : Response :=
       | none => errorResponse request .notFound s!"type not found: {typeName}"
 
 def service (config : Config) : TypedBidirectionalStreamingHandler Request Response :=
-  fun _ requests => do
-    pure (requests.mapM fun request => pure (respond config request))
+  fun ctx requests => do
+    pure (requests.mapM fun request => do
+      ctx.checkActive
+      return respond config request)
 
 def registerWith (config : Config) (registry : Registry) : Except DuplicateMethod Registry := do
   let config := { config with serviceNames := configServiceNames config registry }

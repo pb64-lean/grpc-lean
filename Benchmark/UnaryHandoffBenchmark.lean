@@ -5,7 +5,7 @@ import Std.Sync.Mutex
 /-!
 Unary echo with an independently scheduled resolver.
 
-    bazel run //:unary_handoff_benchmark -- --connections 1 4 --modes direct wait
+    bazel run //:unary_handoff_benchmark -- --connections 1 4 --modes direct wait await context
     bazel run //:unary_handoff_benchmark -- --connections 0 --modes wait continuation
 
 The driver runs a fresh copy of this binary for each server or local control.
@@ -20,7 +20,7 @@ open Grpc Std.Async
 namespace Handoff
 
 inductive Mode where
-  | direct | ready | wait | any | targeted | continuation
+  | direct | ready | wait | any | targeted | continuation | awaitPromise | context
   deriving BEq
 
 def parseMode (name : String) : IO Mode := do
@@ -31,6 +31,8 @@ def parseMode (name : String) : IO Mode := do
   | "any" => pure .any
   | "targeted" => pure .targeted
   | "continuation" => pure .continuation
+  | "await" => pure .awaitPromise
+  | "context" => pure .context
   | _ => throw (IO.userError s!"unknown mode {name}")
 
 structure Job where
@@ -86,6 +88,7 @@ def echo (r : Resolver) (mode : Mode) (data : ByteArray) : IO ByteArray := do
   | .direct => return data
   | .targeted => return ← targeted r data
   | .continuation => throw (IO.userError "continuation requires local mode")
+  | .awaitPromise | .context => throw (IO.userError "async RPC mode requires a server")
   | _ =>
     let p ← if mode == .ready then do
         let p ← IO.Promise.new
@@ -123,7 +126,7 @@ def runLanes (clients : Nat) (phase : Phase) (call : Call) : IO Result := do
   for i in [:clients] do
     let data := ByteArray.mk <| (Array.range 32).map fun j => (i >>> (8 * j)).toUInt8
     let lane : Async (Array Nat) := do
-      let begin ← Async.ofAsyncTask (AsyncTask.ofPurePromise start)
+      let some begin ← Async.ofTask start.result? | throw (IO.userError "start gate dropped")
       let mut samples := #[]
       repeat
         let t ← IO.monoNanosNow
@@ -165,7 +168,9 @@ def localRun (r : Resolver) (mode : Mode) (clients ms : Nat) : IO Unit := do
   let result ← runLanes clients (.measure ms) fun _ data => do
     let action : Async ByteArray := do
       if mode == .continuation then
-        Async.ofAsyncTask (AsyncTask.ofPurePromise (← r.promise data))
+        let some value ← Async.ofTask (← r.promise data).result?
+          | throw (IO.userError "dropped echo promise")
+        return value
       else echo r mode data
     Async.ofAsyncTask (← action.asTask)
   let usage ← usageSince before result.samples.size
@@ -175,7 +180,11 @@ def localRun (r : Resolver) (mode : Mode) (clients ms : Nat) : IO Unit := do
 Verify the number of independently connected clients at both boundaries. -/
 def serve (r : Resolver) (mode : Mode) (connections : Nat) : IO Unit := do
   let registry ← IO.ofExcept <| Registry.empty.registerUnaryCodec echoMethod codec codec
-    fun _ data => do echo r mode data
+    fun ctx data => do
+      match mode with
+      | .awaitPromise => GrpcM.awaitPromise (← r.promise data)
+      | .context => ctx.awaitPromise (← r.promise data)
+      | _ => GrpcM.ofIO (echo r mode data)
   let server ← Server.serve registry { address := Server.loopback 0 }
   try
     let some active := server.activeConnections | throw (IO.userError "unmanaged server")
@@ -212,7 +221,7 @@ structure Config where
   clients : Nat := 32
   connections : List Nat := [1, 4]
   workers : List Nat := [32]
-  modes : List String := ["direct", "wait"]
+  modes : List String := ["direct", "wait", "await", "context"]
   delays : List Nat := [1]
   timeout : Option String := none
   ms : Nat := 1000
@@ -254,6 +263,8 @@ def parseArgs (args : List String) : IO Config := do
     throw (IO.userError "connections must be zero or divide clients evenly")
   if cfg.modes.contains "continuation" && !cfg.connections.contains 0 then
     throw (IO.userError "continuation requires --connections 0")
+  if cfg.modes.all (fun m => m == "await" || m == "context") && cfg.connections.all (· == 0) then
+    throw (IO.userError "await and context require at least one network connection")
   return cfg
 
 abbrev Child := IO.Process.Child { stdin := .piped, stdout := .piped }
@@ -341,7 +352,9 @@ def run (cfg : Config) : IO Unit := do
     for mode in cfg.modes do
       for delay in (if mode == "direct" || mode == "ready" then [0] else cfg.delays) do
         for n in cfg.connections do
-          if mode != "continuation" || n == 0 then
+          let supported := if n == 0 then mode != "await" && mode != "context"
+            else mode != "continuation"
+          if supported then
             cases := cases.push (Trial.mk workers mode delay n)
   sendLine ("trial,workers,mode,delay_ms,connections,clients,timeout,calls,rpc_s,p99_ms," ++
     "cpu_us_per_call,voluntary_switches_per_call,peak_threads")
@@ -365,11 +378,12 @@ def main (args : List String) : IO Unit := do
     childMain mode (← number delay) (← number connections) (← number clients) (← number ms)
   | ["--help"] =>
     IO.println "bazel run //:unary_handoff_benchmark -- [options]
-  --clients 32 --connections 1 4 --workers 32 --modes direct wait --delay 1
+  --clients 32 --connections 1 4 --workers 32 --modes direct wait await context --delay 1
   --ms 1000 --warmup 40 --repeat 1 [--timeout 10S]
 Connections, workers, modes and delays accept lists. Delay and duration are in ms.
 Connections must evenly divide clients. Use 0 for the transport-free control.
 Warmup counts calls per network client. No RPC deadline is sent by default.
 Modes include direct echo, ready (pre-resolved promise), wait (IO.wait),
-any (IO.waitAny), targeted (condition variable) and continuation (local only)."
+any (IO.waitAny), targeted (condition variable), continuation (local only),
+await (GrpcM.awaitPromise) and context (ctx.awaitPromise), both network only."
   | _ => run (← parseArgs args)

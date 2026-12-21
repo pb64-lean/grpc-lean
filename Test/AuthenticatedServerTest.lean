@@ -125,7 +125,7 @@ def testPureAuthenticationAndComposition : IO Unit := do
   let response ← expectOk (← handler {
       toRequestContext := ← context protectedMethod (tokenMetadata "Bearer good")
       data := ByteArray.mk #[1, 2]
-    } |>.run) "run resolved authenticated handler"
+    } |>.runBlocking) "run resolved authenticated handler"
   expect (response.data == ByteArray.mk #[1, 2, 23, 99])
     "local authentication, global authorization, or interception ran out of order"
   expect ((← interceptorCalls.get) == 1)
@@ -148,7 +148,7 @@ def testPureAuthenticationAndComposition : IO Unit := do
   let fallbackResult ← fallback {
     toRequestContext := ← context protectedMethod (tokenMetadata "Bearer good")
     data := ByteArray.mk #[7]
-  } |>.run
+  } |>.runBlocking
   match fallbackResult with
   | .error status =>
       expect (status.code == .unauthenticated)
@@ -169,7 +169,7 @@ def testMethodLocalIsolation : IO Unit := do
   let response ← expectOk (← handler {
       toRequestContext := ← context publicMethod (_root_.Http2.Headers.empty)
       data := ByteArray.mk #[4]
-    } |>.run) "run public handler"
+    } |>.runBlocking) "run public handler"
   expect (response.data == ByteArray.mk #[4, 99])
     "public handler did not retain effective-handler interception"
 
@@ -189,17 +189,44 @@ def testEffectfulAuthentication : IO Unit := do
     "effectful method exposed a pure header resolver"
 
   let decision ← expectOk
-    (← registry.authorizeRequestHeaders entry (← context protectedMethod {}) |>.run)
+    (← registry.authorizeRequestHeaders entry (← context protectedMethod {}) |>.runBlocking)
     "run effectful method authentication"
   let handler ← expectUnaryHandler entry decision "resolve effectful authentication"
   let response ← expectOk (← handler {
       toRequestContext := ← context protectedMethod (_root_.Http2.Headers.empty)
       data := ByteArray.mk #[5]
-    } |>.run) "run effectfully authenticated handler"
+    } |>.runBlocking) "run effectfully authenticated handler"
   expect (response.data == ByteArray.mk #[5, 31])
     "effectfully authenticated principal was not delivered"
   expect ((← calls.get) == 1)
     "effectful authenticator did not run exactly once"
+
+/-- Model a reset while a local lookup is in progress. A late successful
+lookup must not start a second external operation for the cancelled call. -/
+def testCancellationBetweenPolicies : IO Unit := Std.Async.Async.block do
+  let owner ← Cancellation.create
+  let ctx : RequestContext := {
+    method := protectedMethod, metadata := {}, cancellation := owner.signal }
+  let started ← IO.Promise.new
+  let release ← IO.Promise.new
+  let entered ← IO.mkRef false
+  let authenticator : RequestAuthenticator Unit := .effectful fun _ => do
+    started.resolve ()
+    GrpcM.awaitPromise release
+  let registry ← IO.ofExcept <| Registry.empty.registerAuthenticatedUnaryCodec
+    protectedMethod authenticator identityDecode identityEncode (fun _ _ input => pure input)
+  let registry := registry.withRequestHeaderAuthorizer fun entry _ => do
+    entered.set true
+    return .accept entry.handler
+  let some entry := registry.findEntry? protectedMethod | fail "missing protected method"
+  let task ← (registry.authorizeRequestHeaders entry ctx).runCatching.toIO
+  discard <| Std.Async.Async.ofTask started.result?
+  discard <| owner.cancelWith .peerReset
+  release.resolve ()
+  let decision ← Std.Async.Async.ofAsyncTask task
+  expect (!(← entered.get)) "cancelled local lookup started the global policy"
+  let .error status := decision | fail "cancelled lookup returned a handler"
+  expect (status.code == .cancelled) "policy transition lost the cancellation reason"
 
 def testCheckedRegistrationRejectsShadowing : IO Unit := do
   let base ← IO.ofExcept <| Registry.empty.registerUnary protectedMethod fun request =>
@@ -219,7 +246,7 @@ def testCheckedRegistrationRejectsShadowing : IO Unit := do
   let response ← expectOk (← original {
       toRequestContext := ← context protectedMethod (_root_.Http2.Headers.empty)
       data := ByteArray.mk #[1]
-    } |>.run) "run original handler after duplicate rejection"
+    } |>.runBlocking) "run original handler after duplicate rejection"
   expect (response.data == ByteArray.mk #[1, 88])
     "duplicate authenticated registration shadowed the original handler"
 
@@ -248,9 +275,9 @@ def testDirectDispatchAuthenticates : IO Unit := do
   let body ← expectOk (Message.encode { data := ByteArray.mk #[6] })
     "encode direct-dispatch request"
   let accepted ← expectOk (← registry.dispatchUnary
-    (requestMetadata protectedMethod (some "Bearer good")) body |>.run) "direct authorization"
+    (requestMetadata protectedMethod (some "Bearer good")) body |>.runBlocking) "direct authorization"
   expect (accepted.data == ByteArray.mk #[6, 23]) "direct dispatch lost authenticated principal"
-  match ← registry.dispatchUnary (requestMetadata protectedMethod) body |>.run with
+  match ← registry.dispatchUnary (requestMetadata protectedMethod) body |>.runBlocking with
   | .error status =>
       expect (status.code == .unauthenticated) "missing credentials returned the wrong status"
   | .ok _ => fail "direct dispatch bypassed authentication"
@@ -262,6 +289,7 @@ def main : IO Unit := do
   Test.AuthenticatedServer.testPureAuthenticationAndComposition
   Test.AuthenticatedServer.testMethodLocalIsolation
   Test.AuthenticatedServer.testEffectfulAuthentication
+  Test.AuthenticatedServer.testCancellationBetweenPolicies
   Test.AuthenticatedServer.testCheckedRegistrationRejectsShadowing
   Test.AuthenticatedServer.testDirectDispatchAuthenticates
   IO.println "gRPC authenticated server registration tests passed"

@@ -33,7 +33,7 @@ def emailMatchProofSource (returnedId : UInt64) : String :=
   s!"⟨@Eq.refl UInt64 ({returnedId} : UInt64), by decide +kernel⟩"
 
 def liftRepository (action : IO α) : Grpc.GrpcM α :=
-  ExceptT.mk do
+  Grpc.GrpcM.ofAsyncExcept do
     try
       pure (.ok (← action))
     catch

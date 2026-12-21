@@ -8,16 +8,7 @@ public section
 
 namespace Grpc
 
-/-- Per-call hook used by a transport to retain the exact child currently
-executing a deadline-controlled handler or stream receive.  A managed HTTP/2
-transport also owns the deadline timer, multiplexing all active calls onto its
-independent per-connection scheduler; standalone callers leave
-`externalTimer` false and use the local native-timer fallback.  The returned
-action releases a normally completed child.  A cancelled child stays
-registered until the transport has emitted its terminal status and joins it. -/
-structure DeadlineRuntime where
-  externalTimer : Bool := false
-  registerTask : MonoInstantNs -> IO Unit -> IO Unit -> Std.Async.Async Unit -> IO (IO Unit)
+open Std.Async
 
 abbrev UnaryHandler := UnaryRequest → GrpcM UnaryResponse
 abbrev ServerStreamingHandler := UnaryRequest → GrpcM ServerStreamingResponse
@@ -89,7 +80,7 @@ structure MethodEntry where
   /-- A shape-preserving handler resolver local to this method.  The default
   uses the registered handler. -/
   requestHeaderHandlerResolver :
-    optParam (RequestHeaderHandlerResolver shape) (.registered) := .registered
+    RequestHeaderHandlerResolver shape := .registered
 
 /-- The handler of `entry` at `shape`, when `entry` has that shape. -/
 def MethodEntry.handlerFor? (entry : MethodEntry) (shape : RpcShape) :
@@ -102,8 +93,8 @@ registry entry resolved for the request method.  `accept` must supply a
 handler of the entry's exact shape — usually `entry.handler`, or a capability
 handler that captures authorization state resolved from those headers.
 Capturing the state in a handler avoids global/task-local side channels and
-ensures dispatch uses the exact object that was authorized before the request
-body was read.  Because the result is indexed by the entry, an accepted
+ensures dispatch uses the exact object that was authorized before any request
+message was decoded. Because the result is indexed by the entry, an accepted
 handler of the wrong shape is unrepresentable and dispatch needs no runtime
 shape check.
 -/
@@ -305,7 +296,14 @@ def authorizeRequestHeadersCertified (registry : Registry) (entry : MethodEntry)
     (request : RequestContext) : GrpcM (Authorization.Decision registry entry request) :=
   match registry.authorizePure? entry request with
   | some result => GrpcM.ofExcept result
-  | none => ExceptT.mk <| Authorization.interpret (fun action => action.run) registry entry request
+  | none =>
+      -- A local lookup can finish after a reset. Check each effect so a
+      -- late result cannot start another lookup or select a handler.
+      ExceptT.mk <| Authorization.interpret (fun action => GrpcM.runCatching do
+        request.checkActive
+        let value ← action
+        request.checkActive
+        return value) registry entry request
 
 def authorizeRequestHeaders (registry : Registry) (entry : MethodEntry)
     (request : RequestContext) : GrpcM (AuthorizationResult entry) := do
@@ -388,7 +386,7 @@ private def authenticatedMethodEntry (name : MethodName) (shape : RpcShape)
 }
 
 /-- Register a shape-indexed handler whose effective implementation is created
-only after its request request authenticates successfully.  The registered
+only after its request authenticates successfully. The registered
 raw handler is deliberately fail-closed. -/
 def registerAuthenticated (registry : Registry) (name : MethodName) (shape : RpcShape)
     (authenticator : RequestAuthenticator principal)
@@ -508,153 +506,6 @@ def findBidirectionalStreaming? (registry : Registry) (name : MethodName) :
     Option BidirectionalStreamingHandler :=
   registry.findHandler? .bidirectionalStreaming name
 
-private inductive DeadlineResult (α : Type) where
-  | completed : Except Status α -> DeadlineResult α
-  | expired : DeadlineResult α
-  | failed : IO.Error -> DeadlineResult α
-  deriving Inhabited
-
-private def remainingUntilDeadlineMilliseconds (deadline : MonoInstantNs) : BaseIO Nat := do
-  return (deadline.remainingAt (← MonoInstantNs.now)).timerChunkMs
-
-private def deadlineExceededAt (deadline : MonoInstantNs) : BaseIO Bool := do
-  return deadline.expiredAt (← MonoInstantNs.now)
-
-private def runHandler (action : GrpcM α) : IO (Except Status α) := do
-  try
-    action.run
-  catch err =>
-    pure (.error (Status.ofIOError err))
-
-/-
-`IO.waitAny` blocks a Lean scheduler worker and does not provision a replacement
-worker (unlike `Task.get`).  In the old implementation every timed RPC blocked
-its dispatch worker while a handler task and an `IO.sleep` task were queued;
-enough concurrent calls could therefore occupy the whole pool before any
-handler ran.  This race is continuation based: the dispatch task depends on a
-winner promise and returns its worker while the handler and libuv timer run.
--/
-def runPhase (owner : Cancellation) (deadline? : Option MonoInstantNs) (action : GrpcM α)
-    (runtime? : Option DeadlineRuntime := none) (discardResult : α → IO Unit := fun _ => pure ())
-    (cancelOnDeadline : IO Unit := pure ()) :
-    Std.Async.Async (Except Status α) := do
-  let expireCall : IO Unit := do
-    discard <| owner.cancelWith .deadline
-    cancelOnDeadline
-  match deadline? with
-  | none => runHandler action
-  | some deadline => do
-      let externalTimer := runtime?.any (fun runtime => runtime.externalTimer)
-      -- A managed scheduler already owns the absolute instant.  Only the
-      -- standalone fallback needs a clock read here to size its relative UV
-      -- timer; the handler still checks the absolute instant before and after
-      -- arbitrary IO in both modes.
-      let remainingMilliseconds ←
-        if externalTimer then pure 0
-        else remainingUntilDeadlineMilliseconds deadline
-      if !externalTimer && remainingMilliseconds == 0 then
-        expireCall
-        return .error Deadline.exceededStatus
-      let winner ← IO.Promise.new
-      -- Standalone calls get one native timer. Managed transports register
-      -- the absolute instant with their independent per-connection scheduler,
-      -- so allocating and then cancelling another UV timer per RPC is pure
-      -- overhead there.
-      let stopDeadlineTimer : IO Unit ←
-        if externalTimer then
-          pure (pure ())
-        else do
-          -- Arm before starting arbitrary handler IO.  A timer-allocation
-          -- failure therefore cannot strand an already-running child.
-          let sleeper ← Std.Async.Sleep.mk
-            (Std.Time.Millisecond.Offset.ofNat remainingMilliseconds)
-          let deadlineTask ← Std.Async.Async.toIO sleeper.wait
-          BaseIO.chainTask deadlineTask (sync := true) fun
-            | .ok () => winner.resolve (.expired : DeadlineResult α)
-            | .error error => winner.resolve (.failed error)
-          pure do
-            IO.cancel deadlineTask
-            try
-              sleeper.stop
-            catch _ =>
-              pure ()
-      -- `IO.asTask` is `BaseIO`, so once this binding returns the catch below
-      -- always owns an exact task handle; no auxiliary publication Ref is
-      -- needed on the hot timed-call path.
-      let handlerTask ← IO.asTask do
-        if ← deadlineExceededAt deadline then
-          winner.resolve (.expired : DeadlineResult α)
-          pure ()
-        else
-          let result ← runHandler action
-          if ← deadlineExceededAt deadline then
-            winner.resolve (.expired : DeadlineResult α)
-          else
-            winner.resolve (.completed result)
-          -- Only this child can publish .completed. A timer or cancellation
-          -- can win even between the clock check and resolve. In that case
-          -- this child still owns any acquired stream until it is cancelled.
-          if let .ok value := result then
-            match winner.result?.get with
-            | some (.completed _) => pure ()
-            | _ => discardResult value
-          pure ()
-      -- Managed transports retain this join until after the terminal response.
-      let join : Std.Async.Async Unit := do
-        try
-          discard <| Std.Async.Async.ofAsyncTask handlerTask
-        catch _ =>
-          pure ()
-      try
-        -- Resolve at the actual handler completion point.  A callback queued
-        -- after the timer would otherwise turn a pre-deadline completion into
-        -- a false timeout under scheduler load.
-        let unregister ← match runtime? with
-          | none => pure (pure ())
-          | some runtime =>
-              let cancel : IO Unit := do
-                winner.resolve (.failed (IO.userError Status.dispatchCancelledMessage))
-                IO.cancel handlerTask
-              let expire : IO Unit := do
-                discard <| owner.cancelWith .deadline
-                winner.resolve (.expired : DeadlineResult α)
-                IO.cancel handlerTask
-              runtime.registerTask deadline cancel expire join
-        let selected ← Std.Async.Async.ofAsyncTask
-          (Std.Async.AsyncTask.ofPurePromise winner
-            (error := "the promise linked to the Async was dropped"))
-        -- `Sleep.stop` drops its waiter; cancelling the converted task first
-        -- makes that cleanup explicit and keeps no losing timer continuation.
-        stopDeadlineTimer
-        match selected with
-        | .completed result =>
-            unregister
-            pure result
-        | .expired =>
-            IO.cancel handlerTask
-            -- Task cancellation alone cannot wake a channel receive. Close
-            -- its stream before waiting for the standalone child to finish.
-            expireCall
-            if runtime?.isNone then join
-            pure (.error Deadline.exceededStatus)
-        | .failed error =>
-            IO.cancel handlerTask
-            if runtime?.isNone then
-              cancelOnDeadline
-              join
-            pure (.error (Status.ofIOError error))
-      catch error =>
-        winner.resolve (.failed error)
-        IO.cancel handlerTask
-        cancelOnDeadline
-        join
-        stopDeadlineTimer
-        -- Registration or release can itself fail after the child transferred
-        -- ownership to the dispatcher.
-        if let some (.completed (.ok value)) := winner.result?.get then
-          discardResult value
-        pure (.error (Status.ofIOError error))
-
 private def checkSendDataSize (registry : Registry) (data : ByteArray) : GrpcM Unit := do
   match registry.maxSendMessageSize with
   | none => pure ()
@@ -679,11 +530,8 @@ private def validateUnaryResponse (registry : Registry) (response : UnaryRespons
     checkSendDataSize registry response.data
   pure response
 
-private def cancelStream (stream : MessageStream α) : IO Unit := do
-  try
-    discard <| stream.cancel.run
-  catch _ =>
-    pure ()
+private def cancelStream (stream : MessageStream α) : Async Unit := do
+  discard <| stream.cancel.runCatching
 
 private def validateServerStreamingResponse (registry : Registry)
     (response : ServerStreamingResponse) : GrpcM ServerStreamingResponse := do
@@ -692,7 +540,7 @@ private def validateServerStreamingResponse (registry : Registry)
     GrpcM.ofExcept (Headers.validateResponseTrailers response.trailers)
     validateStatusDetailsTrailer response.status response.trailers
   catch status =>
-    cancelStream response.messages
+    GrpcM.ofAsync (cancelStream response.messages)
     throw status
   let messages := response.messages.mapM fun message => do
     checkSendDataSize registry message
@@ -719,7 +567,7 @@ inductive Response where
   | unary (response : UnaryResponse)
   | streaming (response : ServerStreamingResponse)
 
-def Response.cancel : Response → IO Unit
+def Response.cancel : Response → Async Unit
   | .unary _ => pure ()
   | .streaming response => cancelStream response.messages
 
@@ -737,13 +585,13 @@ private def decodeUnary (registry : Registry) (context : RequestContext)
 /-- Check absolute time immediately before and after application code, even
 when it failed. The connection separately arbitrates output publication. -/
 def clockBracket (deadline : Option MonoInstantNs) (action : GrpcM α)
-    (discardResult : α → IO Unit := fun _ => pure ())
+    (discardResult : α → Async Unit := fun _ => pure ())
     (now : BaseIO MonoInstantNs := MonoInstantNs.now) : GrpcM α := do
   let some deadline := deadline | return ← action
   if deadline.expiredAt (← now) then throw Deadline.exceededStatus
-  let result ← liftM (runHandler action)
+  let result ← GrpcM.ofAsync action.runCatching
   if deadline.expiredAt (← now) then
-    if let .ok value := result then discardResult value
+    if let .ok value := result then GrpcM.ofAsync (discardResult value)
     throw Deadline.exceededStatus
   GrpcM.ofExcept result
 
@@ -776,12 +624,48 @@ def invoke (registry : Registry) (context : RequestContext) (entry : MethodEntry
         return .streaming (← registry.validateServerStreamingResponse response)
   | _, _ => throw (Status.internal "authorized method and request input disagree")
 
-private def standalone (owner : Cancellation) (deadline : Option MonoInstantNs)
-    (action : GrpcM α) (discardResult : α → IO Unit) (cancel : IO Unit) : GrpcM α :=
-  ExceptT.mk <| Std.Async.Async.block <| runPhase owner deadline action none discardResult cancel
+/-- Standalone calls have no connection scheduler. A timed operation needs
+one exact child so the timer can wake a blocked receive, then join it. A
+native timer may wake early or cover only a chunk of a very long timeout. -/
+private def standalone (owner : Cancellation) (deadline? : Option MonoInstantNs)
+    (action : GrpcM α) (discardResult : α → Async Unit) (cancel : Async Unit) : GrpcM α :=
+  GrpcM.ofAsyncExcept do
+    let some deadline := deadline? | return ← action.runCatching
+    let expired : BaseIO Bool := do return deadline.expiredAt (← MonoInstantNs.now)
+    if ← expired then
+      discard <| owner.cancelWith .deadline
+      cancel
+      return .error Deadline.exceededStatus
+    let task ← action.runCatching.asTask
+    let stop (reason : CancellationReason) : Async Unit := do
+      discard <| owner.cancelWith reason
+      cancel
+      if let .ok (.ok value) ← Async.ofTask task then discardResult value
+    try
+      repeat
+        let remaining := deadline.remainingAt (← MonoInstantNs.now)
+        if remaining.nanos == 0 then
+          stop .deadline
+          return .error Deadline.exceededStatus
+        let timer ← Selector.sleep (Std.Time.Millisecond.Offset.ofNat remaining.timerChunkMs)
+        let selected ← Selectable.one #[
+          .case (← Internal.taskSelector task) fun result => pure (some result),
+          .case timer fun _ => pure none
+        ]
+        if let some result := selected then
+          if ← expired then
+            stop .deadline
+            return .error Deadline.exceededStatus
+          match result with
+          | .ok completed => return completed
+          | .error error => return .error (Status.ofIOError error)
+    catch error =>
+      stop .cancelled
+      return .error (Status.ofIOError error)
 
-private def dispatch (registry : Registry) (shape : RpcShape) (metadata : _root_.Http2.Headers)
-    (input : Input) (headerDeadline : Option MonoInstantNs) : GrpcM Response := do
+private def dispatchOwned (registry : Registry) (shape : RpcShape) (metadata : _root_.Http2.Headers)
+    (input : Input) (headerDeadline : Option MonoInstantNs) (cancelInput : Async Unit) :
+    GrpcM Response := do
   let preflight ← GrpcM.ofExcept (Headers.validateUnaryRequestPreflight metadata)
   let some entry := registry.findEntry? preflight.method
     | throw (Status.unimplemented s!"unknown gRPC method {preflight.method.path}")
@@ -795,10 +679,8 @@ private def dispatch (registry : Registry) (shape : RpcShape) (metadata : _root_
     method := preflight.method, metadata, timeout := preflight.timeout, deadline,
     cancellation := owner.signal
   }
-  let cancelInput := match input with
-    | .body _ => pure ()
-    | .stream messages => cancelStream messages
   let action : GrpcM Response := do
+    request.checkActive
     match ← registry.authorizeRequestHeaders entry request with
     | .reject status => throw status
     | .accept handler =>
@@ -808,11 +690,45 @@ private def dispatch (registry : Registry) (shape : RpcShape) (metadata : _root_
   | .unary response => pure (.unary response)
   | .streaming response =>
       let messages := response.messages
-      let cancel := cancelStream messages
+      let taken ← IO.mkRef false
+      let cancel : Async Unit := do
+        unless ← taken.swap true do
+          cancelInput
+          cancelStream messages
       let guarded := { messages with
-        recv? := standalone owner deadline messages.recv? (fun _ => pure ()) cancel
-        cancel := do owner.cancel; messages.cancel }
+        recv? := do
+          try
+            let item ← standalone owner deadline messages.recv? (fun _ => pure ()) cancel
+            if item.isNone then GrpcM.ofAsync cancelInput
+            return item
+          catch status =>
+            GrpcM.ofAsync cancel
+            throw status
+        cancel := do
+          owner.cancel
+          GrpcM.ofAsync cancel }
       pure (.streaming { response with messages := guarded })
+
+/-- Streaming input remains owned through the last response receive. A
+handler may return before consuming the upload, or forward the input as its
+response. Share one take-once callback across those paths and timer expiry. -/
+private def dispatch (registry : Registry) (shape : RpcShape) (metadata : _root_.Http2.Headers)
+    (input : Input) (headerDeadline : Option MonoInstantNs) : GrpcM Response := do
+  let .stream messages := input
+    | return ← registry.dispatchOwned shape metadata input headerDeadline (pure ())
+  let finished ← IO.mkRef false
+  let cancel : Async Unit := do
+    unless ← finished.swap true do cancelStream messages
+  let owned : MessageStream ByteArray := {
+    recv? := do
+      let next ← messages.recv?
+      if next.isNone then finished.set true
+      return next
+    cancel := GrpcM.ofAsync cancel }
+  let result ← GrpcM.ofAsync <|
+    (registry.dispatchOwned shape metadata (.stream owned) headerDeadline cancel).runCatching
+  unless result matches .ok (.streaming _) do GrpcM.ofAsync cancel
+  GrpcM.ofExcept result
 
 def dispatchUnary (registry : Registry) (metadata : _root_.Http2.Headers)
     (body : ByteArray) (headerDeadline : Option MonoInstantNs := none) :

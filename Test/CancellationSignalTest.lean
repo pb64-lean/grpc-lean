@@ -1,5 +1,6 @@
 import Grpc.Cancellation
 import Grpc.Clock
+import Grpc.Protocol
 
 open Grpc Std.Async
 
@@ -144,7 +145,133 @@ private def testLinked : Async Unit := do
     expect ((← child.signal.reason?) == some .disconnected) "late child started active"
   expectWaiters parent 0
 
+private def request (owner : Cancellation) (deadline : Option MonoInstantNs := none) :
+    RequestContext :=
+  { method := ⟨"test.Wait", "Call"⟩, metadata := {}, deadline, cancellation := owner.signal }
+
+private def expectError (result : Except Status α) (code : Code) : IO Unit := do
+  let .error status := result | throw (IO.userError "expected a cancellation status")
+  expect (status.code == code) s!"expected {repr code}, got {repr status.code}"
+
+/-- Keep the source promise alive, then use the dropped result of a second
+promise as a lifetime witness for a captured continuation. -/
+private def observeWithWitness (ctx : RequestContext) (unresolved : IO.Promise Nat)
+    (cancelled : IO.Ref Nat) : IO (Task (Option Unit) × AsyncTask (Except Status Nat)) := do
+  let witness ← IO.Promise.new
+  let action : GrpcM Nat := do
+    let result ← ctx.awaitPromise unresolved (do
+      discard <| witness.isResolved
+      cancelled.modify (· + 1))
+    witness.resolve ()
+    return result
+  return (witness.result?, ← action.runCatching.toIO)
+
+/-- This witness is held directly by the losing selector continuation, so
+retaining a Waiter in a task callback fails this test even if the outer
+application continuation was released. -/
+private def observeSelector (ctx : RequestContext) (unresolved : IO.Promise Nat) :
+    IO (Task (Option Unit) × AsyncTask Unit) := do
+  let witness ← IO.Promise.new
+  let selector ← Grpc.Internal.taskSelector unresolved.result?
+  let wait ← Async.toIO <| Selectable.one #[
+    .case selector fun _ => do
+      discard <| ctx.cancellation.isCancelled
+      witness.resolve (),
+    .case ctx.cancellation.selector fun _ => pure () ]
+  return (witness.result?, wait)
+
+private def expectReleased (witness : Task (Option Unit)) : IO Unit := do
+  for _ in [:2000] do
+    if ← IO.hasFinished witness then
+      expect witness.get.isNone "losing continuation unexpectedly ran"
+      return
+    IO.sleep 1
+  throw (IO.userError "unresolved promise retained a cancelled continuation")
+
+private def testDetachment : IO Unit := do
+  let pending ← IO.Promise.new
+  let cancelled ← IO.mkRef 0
+  for i in [:32] do
+    let owner ← Cancellation.create
+    let ctx := request owner
+    let (appWitness, app) ← observeWithWitness ctx pending cancelled
+    let (selectorWitness, select) ← observeSelector ctx pending
+    expectWaiters owner 2
+    expect (!(← IO.hasFinished selectorWitness)) "selector witness was never retained"
+    discard <| owner.cancelWith .peerReset
+    owner.cancel
+    expectError (← app.block) .cancelled
+    select.block
+    expect ((← cancelled.get) == i + 1) "onCancel ran more or less than once"
+    expectWaiters owner 0
+    expectReleased selectorWitness
+    expectReleased appWitness
+  expect (!(← pending.isResolved)) "cancellation resolved a shared promise"
+  pending.resolve 99
+  expect ((← cancelled.get) == 32) "late resolution invoked onCancel again"
+
+private def testRequestContext : IO Unit := do
+  let owner ← Cancellation.create
+  let ctx := request owner
+  let calls ← IO.mkRef 0
+  let increment := calls.modify (· + 1)
+  let ready ← IO.Promise.new
+  ready.resolve 42
+  let .ok 42 ← (ctx.awaitPromise ready increment).runBlocking
+    | throw (IO.userError "ready promise did not deliver")
+  expect ((← calls.get) == 0) "ready promise invoked onCancel"
+  let expired := request owner (some ⟨0⟩)
+  expectError (← (expired.awaitPromise ready increment).runBlocking) .deadlineExceeded
+  expectError (← (expired.sleep 0).runBlocking) .deadlineExceeded
+  let .ok .exceeded ← expired.remainingDeadline.runBlocking
+    | throw (IO.userError "expired deadline still had a budget")
+  expect ((← calls.get) == 1) "expired promise did not clean up exactly once"
+  let gate ← IO.Promise.new
+  let task ← Async.toIO do
+    discard <| Async.ofTask gate.result?
+    return 7
+  let waiting ← (ctx.awaitTask task).runCatching.toIO
+  let sleeper ← (ctx.sleep 30000).runCatching.toIO
+  let cancelled ← ctx.waitCancelled.runCatching.toIO
+  expectWaiters owner 3
+  discard <| owner.cancelWith .shutdown
+  expectError (← waiting.block) .cancelled
+  expectError (← sleeper.block) .cancelled
+  let .ok .shutdown ← cancelled.block | throw (IO.userError "waitCancelled lost shutdown")
+  expectError (← (ctx.awaitPromise ready increment).runBlocking) .cancelled
+  expect ((← calls.get) == 2) "pre-cancelled wait did not invoke onCancel once"
+  expectWaiters owner 0
+  expect (!(← IO.hasFinished task)) "awaitTask cancelled a shared task"
+  gate.resolve ()
+  expect ((← task.block) == 7) "shared task lost its result"
+  let owner ← Cancellation.create
+  let failure ← Async.toIO (do
+    Std.Async.sleep 1
+    throw (IO.userError "post-suspension IO failure") : Async Unit)
+  let .error status ← ((request owner).awaitTask failure).runBlocking
+    | throw (IO.userError "IO failure escaped awaitTask")
+  expect (status.messageD.contains "post-suspension") "IO error context was lost"
+  expectWaiters owner 0
+
+private def testDroppedPromise : IO Unit := do
+  let owner ← Cancellation.create
+  let observe : IO (AsyncTask (Except Status Nat)) := do
+    let promise ← IO.Promise.new
+    ((request owner).awaitPromise promise).runCatching.toIO
+  let task ← observe
+  for _ in [:2000] do
+    if ← IO.hasFinished task then break
+    IO.sleep 1
+  unless ← IO.hasFinished task do
+    owner.cancel
+    throw (IO.userError "promise observer kept a dropped promise alive")
+  expectError (← task.block) .internal
+  expectWaiters owner 0
+
 def main : IO Unit := do
+  testDetachment
+  testRequestContext
+  testDroppedPromise
   let owner ← Cancellation.create
   let other ← Cancellation.create
   let signal := owner.signal

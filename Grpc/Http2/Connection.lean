@@ -3,18 +3,18 @@ module
 public import Std.Sync.Mutex
 public import Http2.Connection
 public import Grpc.Http2.Grpc
+public import Grpc.CallLifecycle
 import Std.Async.Timer
 import Std.Data.HashMap
-import Std.Sync.Channel
-
--- Preserve dependent command return types under the pinned compiler.
-set_option backward.do.legacy true
 
 public section
 
 namespace Grpc
 namespace Http2
 namespace Connection
+
+open Std.Async
+open Grpc.Internal (OneShot)
 
 private def ofHttp2 {α} (result : Except _root_.Http2.Error α) : Except Status α :=
   match result with
@@ -48,55 +48,18 @@ private structure ScheduledDeadline where
 
 private structure DeadlineSchedulerState where
   nextId : Nat := 0
-  /-- The timer target currently owned by the scheduler.  It may be earlier
-  than every live registration after a fast call unregisters; that is harmless
-  and avoids rearming the shared timer on every RPC. -/
   scheduled : Option MonoInstantNs := none
   registrations : Std.HashMap Nat ScheduledDeadline := {}
-  /-- Header-authorized calls that are still waiting for END_STREAM.  These
-  are keyed by HTTP/2 stream id so frame transitions can update them in place
-  instead of allocating one timer task (or accumulating stale registrations)
-  per request. -/
-  pendingBodies : Std.HashMap Nat ScheduledDeadline := {}
+  wake : OneShot Unit
   failed : Bool := false
-  deriving Inhabited
 
-/-- One independent deadline owner per HTTP/2 connection.  Registrations are
-cheap hash-map operations; a single native timer services all active calls.
-The task is independent of frame processing and the connection-state mutex, so
-deadline delivery does not depend on the socket loop returning from user IO. -/
+/-- One timer per connection, with one registration covering the entire
+lifetime of each timed call, including waits for the body or send credit. -/
 structure DeadlineScheduler where
   private state : Std.Mutex DeadlineSchedulerState
-  private wake : Std.Channel Unit
-  private stopped : IO.Ref Bool
-  private task : IO.Ref (Option (Task (Except IO.Error Unit)))
+  private task : IO.Ref (Option (AsyncTask Unit))
 
 namespace DeadlineScheduler
-
-private inductive Event where
-  | wake
-  | deadline
-
-private def millisecondsUntil (deadline : MonoInstantNs) : IO Nat := do
-  return (deadline.remainingAt (← MonoInstantNs.now)).timerChunkMs
-
-private def nextEvent (scheduler : DeadlineScheduler) (deadline? : Option MonoInstantNs) :
-    Std.Async.Async Event := do
-  match deadline? with
-  | none =>
-      discard <| Std.Async.Async.ofTask (← scheduler.wake.recv)
-      pure .wake
-  | some deadline =>
-      let remaining ← millisecondsUntil deadline
-      if remaining == 0 then
-        pure .deadline
-      else
-        let timer ← Std.Async.Selector.sleep
-          (Std.Time.Millisecond.Offset.ofNat remaining)
-        Std.Async.Selectable.one #[
-          Std.Async.Selectable.case scheduler.wake.recvSelector fun _ => pure Event.wake,
-          Std.Async.Selectable.case timer fun _ => pure Event.deadline
-        ]
 
 private def expireDue (scheduler : DeadlineScheduler) : IO Unit := do
   let now ← MonoInstantNs.now
@@ -104,191 +67,75 @@ private def expireDue (scheduler : DeadlineScheduler) : IO Unit := do
     let state ← get
     let due := state.registrations.valuesArray.filter fun item => item.deadline.expiredAt now
     let future := state.registrations.filter fun _ item => !item.deadline.expiredAt now
-    let pendingDue := state.pendingBodies.valuesArray.filter fun item => item.deadline.expiredAt now
-    let pendingFuture := state.pendingBodies.filter fun _ item => !item.deadline.expiredAt now
     let scheduled := future.fold (init := none) fun nearest _ item =>
       match nearest with
       | none => some item.deadline
-      | some deadline => some (if deadline.nanos ≤ item.deadline.nanos then deadline else item.deadline)
-    let scheduled := pendingFuture.fold (init := scheduled) fun nearest _ item =>
-      match nearest with
-      | none => some item.deadline
-      | some deadline => some (if deadline.nanos ≤ item.deadline.nanos then deadline else item.deadline)
-    set {
-      state with
-      scheduled := scheduled,
-      registrations := future,
-      pendingBodies := pendingFuture
-    }
-    pure ((due.append pendingDue).map (·.expire))
+      | some d => some (if d.nanos ≤ item.deadline.nanos then d else item.deadline)
+    set { state with scheduled, registrations := future }
+    pure due
   for expiration in expirations do
-    try
-      expiration
-    catch _ =>
-      pure ()
+    try expiration.expire catch _ => expiration.fail
 
 private def failAll (scheduler : DeadlineScheduler) : IO Unit := do
-  let failures ← scheduler.state.atomically do
+  let (pending, wake) ← scheduler.state.atomically do
     let state ← get
-    set {
-      state with
-      scheduled := none,
-      registrations := {},
-      pendingBodies := {},
-      failed := true
-    }
-    pure ((state.registrations.valuesArray.append state.pendingBodies.valuesArray).map (·.fail))
-  scheduler.stopped.set true
-  for fail in failures do
-    try
-      fail
-    catch _ =>
-      pure ()
+    set { state with scheduled := none, registrations := {}, failed := true }
+    pure (state.registrations.valuesArray, state.wake)
+  discard <| wake.resolve ()
+  for item in pending do
+    try item.fail catch _ => pure ()
 
-private partial def loop (scheduler : DeadlineScheduler) : Std.Async.Async Unit := do
-  if ← scheduler.stopped.get then
-    pure ()
-  else
-    let scheduled ← scheduler.state.atomically do
-      pure (← get).scheduled
-    match ← nextEvent scheduler scheduled with
-    | .wake => loop scheduler
-    | .deadline =>
-        expireDue scheduler
-        loop scheduler
+private def loop (scheduler : DeadlineScheduler) : Async Unit := do
+  repeat
+    let (failed, deadline?, wake) ← scheduler.state.atomically do
+      let state ← get
+      pure (state.failed, state.scheduled, state.wake)
+    if failed then return
+    match deadline? with
+    | none => wake.wait
+    | some deadline =>
+        let delay := deadline.remainingAt (← MonoInstantNs.now)
+        if delay.nanos == 0 then
+          expireDue scheduler
+        else
+          let timer ← Selector.sleep (Std.Time.Millisecond.Offset.ofNat delay.timerChunkMs)
+          Selectable.one #[.case wake.selector pure, .case timer pure]
 
-/-- Start an independent per-connection deadline scheduler. -/
 def new : IO DeadlineScheduler := do
-  let state ← Std.Mutex.new (default : DeadlineSchedulerState)
-  let wake ← Std.Channel.new
-  let stopped ← IO.mkRef false
-  let taskRef ← IO.mkRef (none : Option (Task (Except IO.Error Unit)))
-  let scheduler : DeadlineScheduler := {
-    state := state,
-    wake := wake,
-    stopped := stopped,
-    task := taskRef
-  }
-  let task ← Std.Async.Async.toIO do
-    try
-      loop scheduler
-    catch _ =>
-      -- A failed shared timer must never leave live calls waiting forever.
-      -- Fail their normal cancellation race and make future registration
-      -- fail closed; the connection owner still retains and joins each child.
-      failAll scheduler
-  taskRef.set (some task)
+  let state ← Std.Mutex.new ({ wake := ← OneShot.new } : DeadlineSchedulerState)
+  let scheduler : DeadlineScheduler := { state, task := ← IO.mkRef none }
+  let task ← Async.toIO do
+    try loop scheduler catch _ => failAll scheduler
+  scheduler.task.set (some task)
   pure scheduler
 
-/-- Register a one-shot absolute deadline and return its idempotent release. -/
+/-- Detach a wake under the scheduler lock. Delivery and all callbacks run
+after unlocking. Leaving an earlier timer armed after release is harmless. -/
 def register (scheduler : DeadlineScheduler) (deadline : MonoInstantNs)
-    (expire fail : IO Unit) :
-    IO (IO Unit) := do
-  let (id?, shouldWake) ← scheduler.state.atomically do
+    (expire fail : IO Unit) : IO (IO Unit) := do
+  let result ← scheduler.state.atomically do
     let state ← get
-    if state.failed then
-      pure (none, false)
-    else
-      let id := state.nextId
-      let shouldWake := match state.scheduled with
-        | none => true
-        | some scheduled => deadline.nanos < scheduled.nanos
-      set {
-        state with
-        nextId := id + 1,
-        scheduled := if shouldWake then some deadline else state.scheduled,
-        registrations := state.registrations.insert id {
-          deadline := deadline,
-          expire := expire,
-          fail := fail
-        }
-      }
-      pure (some id, shouldWake)
-  match id? with
-  | none =>
-      fail
-      pure (pure ())
-  | some id =>
-      if shouldWake then
-        discard <| scheduler.wake.trySend ()
-      pure do
-        scheduler.state.atomically do
-          modify fun state => {
-            state with registrations := state.registrations.erase id
-          }
-
-/-- Counts live callbacks, including those holding incomplete request bodies. -/
-def registrationCount (scheduler : DeadlineScheduler) : IO Nat :=
-  scheduler.state.atomically do
-    let state ← get
-    pure (state.registrations.size + state.pendingBodies.size)
-
-/-- Reconcile the one timer registration owned by an incomplete request body.
-Unchanged DATA frames are a no-op; completion/reset erases by stream id, and a
-newly authorized body installs exactly one callback on the connection timer.
-Return the notification to run after releasing the connection mutex. -/
-private def reconcilePendingBody (scheduler : DeadlineScheduler) (streamId : Nat)
-    (deadline? : Option MonoInstantNs) (expire fail : MonoInstantNs → IO Unit) : IO (IO Unit) := do
-  let (failedDeadline?, shouldWake) ← scheduler.state.atomically do
-    let state ← get
-    match deadline? with
-    | none =>
-        set { state with pendingBodies := state.pendingBodies.erase streamId }
-        pure (none, false)
-    | some deadline =>
-        if state.failed then
-          pure (some deadline, false)
-        else
-          match state.pendingBodies.get? streamId with
-          | some existing =>
-              if existing.deadline == deadline then
-                pure (none, false)
-              else
-                let shouldWake := state.scheduled.all fun scheduled => deadline.nanos < scheduled.nanos
-                set {
-                  state with
-                  scheduled := if shouldWake then some deadline else state.scheduled,
-                  pendingBodies := state.pendingBodies.insert streamId {
-                    deadline := deadline,
-                    expire := expire deadline,
-                    fail := fail deadline
-                  }
-                }
-                pure (none, shouldWake)
-          | none =>
-              let shouldWake := state.scheduled.all fun scheduled => deadline.nanos < scheduled.nanos
-              set {
-                state with
-                scheduled := if shouldWake then some deadline else state.scheduled,
-                pendingBodies := state.pendingBodies.insert streamId {
-                  deadline := deadline,
-                  expire := expire deadline,
-                  fail := fail deadline
-                }
-              }
-              pure (none, shouldWake)
+    if state.failed then return none
+    let id := state.nextId
+    let earlier := state.scheduled.all fun d => deadline.nanos < d.nanos
+    let wake ← if earlier then OneShot.new else pure state.wake
+    set { state with
+      nextId := id + 1, wake
+      scheduled := if earlier then some deadline else state.scheduled
+      registrations := state.registrations.insert id { deadline, expire, fail } }
+    pure (some (id, if earlier then some state.wake else none))
+  let some (id, wake?) := result | fail; return pure ()
+  if let some wake := wake? then discard <| wake.resolve ()
   pure do
-    match failedDeadline? with
-    | some deadline =>
-        try fail deadline catch _ => pure ()
-    | none =>
-        if shouldWake then
-          discard <| scheduler.wake.trySend ()
+    scheduler.state.atomically do
+      modify fun state => { state with registrations := state.registrations.erase id }
 
-/-- Stop and join the exact scheduler task. -/
-def shutdown (scheduler : DeadlineScheduler) : Std.Async.Async Unit := do
-  -- Close registration before waking/joining.  Otherwise a call racing
-  -- shutdown could register successfully after the scheduler task had exited
-  -- and wait forever for a deadline that no task can deliver.
+def registrationCount (scheduler : DeadlineScheduler) : IO Nat :=
+  scheduler.state.atomically do pure (← get).registrations.size
+
+def shutdown (scheduler : DeadlineScheduler) : Async Unit := do
   failAll scheduler
-  discard <| scheduler.wake.trySend ()
-  match ← scheduler.task.modifyGet fun task? => (task?, none) with
-  | none => pure ()
-  | some task =>
-      try
-        discard <| Std.Async.Async.ofAsyncTask task
-      catch _ =>
-        pure ()
+  if let some task ← scheduler.task.get then Async.ofAsyncTask task
 
 end DeadlineScheduler
 
@@ -351,8 +198,8 @@ theorem committed_authorized (committed : Committed) :
   obtain ⟨resolved, selected, handler, order⟩ := Registry.Authorization.acceptance_trace accepted
   exact ⟨committed.allowed, trace, resolved, selected, accepted, handler, order⟩
 
-/-- The pending publication token was still owned when the exact handler task
-was installed. Stream identifiers are not reused by the managed HTTP/2 driver. -/
+/-- The connection still owned the published call task at authorization
+commit. Stream identifiers are not reused by the managed HTTP/2 driver. -/
 structure Publication (committed : Committed) where
   closing : Bool
   ownsPublication : Bool
@@ -423,16 +270,14 @@ theorem dispatch_enter_requires_authorization {committed : Committed}
                         committed.allowed, committed.acceptance.accepted⟩
                   | step invoked => cases invoked
 
-private def runGated (committed : Committed)
-    (registered : IO.Promise (Option (Publication committed))) (cancelled : IO.Ref Bool)
-    (action : Admission committed → Std.Async.Async Unit) : Std.Async.Async Unit :=
+-- Preserve dependent command return types under the pinned compiler.
+set_option backward.do.legacy true in
+private def runGated (committed : Committed) (publication : Publication committed)
+    (action : Admission committed → Async Unit) : Async Unit :=
   (dispatchProgram committed).interpretWith (fun command => do
     match command with
-    | .awaitPublication =>
-        Std.Async.Async.ofAsyncTask <| registered.result?.map (sync := true) fun
-          | some published => .ok published
-          | none => .error (IO.userError "dispatch registration gate was dropped")
-    | .readCancelled => cancelled.get
+    | .awaitPublication => pure (some publication)
+    | .readCancelled => committed.context.request.cancellation.isCancelled
     | .enter admission => action admission) (fun value _ => value)
 
 /-- A body cannot supply a replacement policy, context or handler. -/
@@ -477,8 +322,8 @@ end Authorization
 
 structure StreamState where
   streamId : Nat
-  /-- Aggregate request body bytes retained for handlers that do not consume a
-  live `MessageStream`. -/
+  /-- Bounded undecoded bytes while awaiting effectful authorization, then
+  the framed body for unary and server-streaming methods. -/
   body : ByteArray := ByteArray.empty
   /-- Incremental framing validator for the retained aggregate body. Completed
   messages stay in `body`; only the residual prefix/payload is retained here. -/
@@ -491,7 +336,6 @@ structure StreamState where
   requestMetadata : Option _root_.Http2.Headers := none
   /-- Validated header facts parsed once when END_HEADERS completed. -/
   requestPreflight : Option Headers.RequestPreflight := none
-  private owner : Option Cancellation := none
   /-- Managed allocation identity; caller-constructed states carry no managed-origin claim. -/
   authorizationTicket : Option Nat := none
   authorization : Option Authorization.Committed := none
@@ -514,31 +358,31 @@ structure ActiveRequestStream where
   pendingRequestDecodedBytes : Array Nat := #[]
   retainedDecodedBytes : Nat := 0
 
-private structure DeadlineChild where
-  cancel? : Option (IO Unit)
-  expire? : Option (IO Unit)
-  join : Std.Async.Async Unit
+private abbrev CancelRef := IO.Ref (Option (Async Unit))
+
+/-- Owned capabilities shared by the published task and the external cleanup
+path. All user callbacks are taken once and run outside the state mutex. -/
+private structure Call where
+  ticket : CallLifecycle.Ticket
+  owner : Cancellation
+  release : Option (IO.Ref (Option (IO Unit)))
+  requestCancel : Option CancelRef
+  responseCancel : Option CancelRef
+  body : Option (IO.Promise (Option ByteArray))
 
 structure ActiveDispatch where
-  streamId : Nat
-  task : Task (Except IO.Error Unit)
-  private owner : Cancellation
-  cancelled : IO.Ref Bool
-  requestStreamCancel : IO.Ref (Option (IO Unit))
-  responseStreamCancel : IO.Ref (Option (IO Unit))
-  /-- Exact handler/stream-receive child currently owned by a timed dispatch. -/
-  private deadlineChild : Option (IO.Ref (Option DeadlineChild)) := none
+  private call : Call
+  lifecycle : CallLifecycle.State
+  task : AsyncTask Unit
+  /-- Allocated only when final trailers must wait for earlier DATA. -/
+  private outputReady : Option (IO.Promise Unit) := none
 
-/-- A custom request-header authorizer currently owned by the connection.
-The callback itself runs without the connection-state mutex.  Keeping its
-cancellation flag and exact child handle here lets shutdown signal it without
-waiting for arbitrary user IO to release that mutex. -/
-structure ActiveAuthorization where
-  streamId : Nat
-  private ticket : Nat := 0
-  private owner : Cancellation
-  cancelled : IO.Ref Bool
-  private deadlineChild : IO.Ref (Option DeadlineChild)
+def ActiveDispatch.streamId (dispatch : ActiveDispatch) := dispatch.lifecycle.ticket.streamId
+
+/-- A fenced call remains owned until its exact task and all cleanup finish. -/
+structure RetiringCall where
+  dispatch : ActiveDispatch
+  task : AsyncTask Unit
 
 /-- Advertised per-stream receive window (`SETTINGS_INITIAL_WINDOW_SIZE`): the
 default 4 MiB gRPC message limit, its 5-byte frame prefix, and a 64 KiB margin.
@@ -578,7 +422,7 @@ the outer array is a round-robin scheduler cursor across streams. -/
 structure PendingResponseQueue where
   streamId : Nat
   commands : Array OutboundCommand := #[]
-  deriving Inhabited
+  outcome : CallLifecycle.Outcome := .success
 
 structure State where
   /-- The complete RFC 9113 connection state.  The surrounding fields own
@@ -611,18 +455,14 @@ structure State where
   streams : Array StreamState := #[]
   activeRequestStreams : Array ActiveRequestStream := #[]
   activeDispatches : Array ActiveDispatch := #[]
-  activeAuthorizations : Array ActiveAuthorization := #[]
+  retiringCalls : Array RetiringCall := #[]
+  /-- Logical task creations, independent of scheduler continuations. -/
+  callTasksStarted : Nat := 0
+  retiringTasksStarted : Nat := 0
   /-- Monotonic allocation counter within a managed connection. -/
   nextAuthorizationTicket : Nat := 0
-  /-- Requests detached from inbound buffering whose gated handler task has not
-  yet been published in `activeDispatches`.  This is an ownership token, not
-  merely a diagnostic: graceful drain must count it, and a concurrent stream
-  reset removes it so the later publication attempt cannot start a handler for
-  a stream the peer already closed. -/
-  pendingDispatchPublications : Array Nat := #[]
   pendingKeepalivePing : Option ByteArray := none
-  /-- Independent owner for active handler deadlines.  Direct state-machine
-  users may leave this absent and retain the per-call timer fallback. -/
+  /-- Direct state-machine users acquire this lazily on the first timed request. -/
   deadlineScheduler : Option DeadlineScheduler := none
   deriving Inhabited
 
@@ -650,8 +490,7 @@ def isDrainedAfterOutboundGoAway (state : State) : Bool :=
         && state.streams.isEmpty
         && state.activeRequestStreams.isEmpty
         && state.activeDispatches.isEmpty
-        && state.activeAuthorizations.isEmpty
-        && state.pendingDispatchPublications.isEmpty
+        && state.retiringCalls.isEmpty
         && state.pendingResponses.isEmpty
         && state.pendingWrites == 0
 
@@ -695,35 +534,15 @@ def removeStream (streams : Array StreamState) (streamId : Nat) : Array StreamSt
 private def replaceStream (streams : Array StreamState) (stream : StreamState) : Array StreamState :=
   (removeStream streams stream.streamId).push stream
 
-private def activeDispatchesForStream (dispatches : Array ActiveDispatch) (streamId : Nat) :
-    Array ActiveDispatch :=
-  dispatches.filter (fun dispatch => dispatch.streamId == streamId)
+private def active? (state : State) (ticket : CallLifecycle.Ticket) : Option ActiveDispatch :=
+  state.activeDispatches.find? fun d => d.lifecycle.ticket == ticket
 
-private def removeActiveDispatchesForStream (dispatches : Array ActiveDispatch) (streamId : Nat) :
-    Array ActiveDispatch :=
-  dispatches.filter (fun dispatch => dispatch.streamId != streamId)
+private def replaceActive (state : State) (dispatch : ActiveDispatch) : State :=
+  { state with activeDispatches := state.activeDispatches.map fun d =>
+      if d.lifecycle.ticket == dispatch.lifecycle.ticket then dispatch else d }
 
-private def removeActiveAuthorizationsForStream
-    (authorizations : Array ActiveAuthorization) (streamId : Nat) :
-    Array ActiveAuthorization :=
-  authorizations.filter (fun authorization => authorization.streamId != streamId)
-
-private def activeAuthorizationsForStream
-    (authorizations : Array ActiveAuthorization) (streamId : Nat) :
-    Array ActiveAuthorization :=
-  authorizations.filter (fun authorization => authorization.streamId == streamId)
-
-def containsStreamId (streamIds : Array Nat) (streamId : Nat) : Bool :=
-  streamIds.any (· == streamId)
-
-private def removeStreamId (streamIds : Array Nat) (streamId : Nat) : Array Nat :=
-  streamIds.filter (· != streamId)
-
-private def pushUniqueStreamId (streamIds : Array Nat) (streamId : Nat) : Array Nat :=
-  if containsStreamId streamIds streamId then
-    streamIds
-  else
-    streamIds.push streamId
+private def removeActive (state : State) (ticket : CallLifecycle.Ticket) : State :=
+  { state with activeDispatches := state.activeDispatches.filter (·.lifecycle.ticket != ticket) }
 
 private def findActiveRequestStream? (streams : Array ActiveRequestStream) (streamId : Nat) :
     Option ActiveRequestStream :=
@@ -759,19 +578,19 @@ private def removePendingResponsesForStream (queues : Array PendingResponseQueue
   queues.filter (fun queue => queue.streamId != streamId)
 
 private def enqueueResponse (queues : Array PendingResponseQueue)
-    (command : OutboundCommand) : Array PendingResponseQueue :=
+    (outcome : CallLifecycle.Outcome) (command : OutboundCommand) : Array PendingResponseQueue :=
   if queues.any (·.streamId == command.streamId) then
     queues.map fun queue =>
       if queue.streamId == command.streamId then
-        { queue with commands := queue.commands.push command }
+        { queue with outcome, commands := queue.commands.push command }
       else
         queue
   else
-    queues.push { streamId := command.streamId, commands := #[command] }
+    queues.push { streamId := command.streamId, outcome, commands := #[command] }
 
 private def enqueueResponses (queues : Array PendingResponseQueue)
-    (commands : Array OutboundCommand) : Array PendingResponseQueue :=
-  commands.foldl enqueueResponse queues
+    (commands : Array OutboundCommand) (outcome : CallLifecycle.Outcome) : Array PendingResponseQueue :=
+  commands.foldl (fun acc => enqueueResponse acc outcome) queues
 
 private def replaceQueueHead (queue : PendingResponseQueue)
     (command? : Option OutboundCommand) : PendingResponseQueue :=
@@ -783,22 +602,18 @@ private def rotateResponseQueue (queues : Array PendingResponseQueue)
   let rest := queues.extract 1 queues.size
   if queue.commands.isEmpty then rest else rest.push queue
 
-/-- Rotate flow-controlled DATA behind other streams. All frames committed
-here, including complete header blocks, enter the writer as one batch. -/
-private partial def flushResponses (state : State)
-    (emitted : Array _root_.Http2.Frame := #[]) (blocked : Nat := 0) :
-    Except Status (State × Array _root_.Http2.Frame) := do
-  let some queue := state.pendingResponses[0]? | return (state, emitted)
-  let some command := nextResponse? state queue |
-    return ← flushResponses { state with
-      pendingResponses := state.pendingResponses.extract 1 state.pendingResponses.size } emitted 0
-  let credit := if command.bufferedBytes == 0 then 0 else
-    (_root_.Http2.Connection.outboundCredit? state.protocol queue.streamId).getD 0
-  if command.bufferedBytes > 0 && credit == 0 then
-    let state := { state with pendingResponses := rotateResponseQueue state.pendingResponses queue }
-    if blocked + 1 >= state.pendingResponses.size then
-      return (state, emitted)
-    return ← flushResponses state emitted (blocked + 1)
+/-- HTTP/2 commits the whole chunk before returning events. A later frame
+may already have closed the stream and pruned its protocol record. -/
+private def protocolStreamClosed (state : State) (streamId : Nat) : Bool :=
+  match _root_.Http2.Connection.stream? state.protocol streamId with
+  | some stream => stream.phase == .closed
+  | none => true
+
+private abbrev Frames := Array _root_.Http2.Frame
+private abbrev Emit := Frames → IO Unit
+
+private def reserveCommand (state : State) (command : OutboundCommand) (credit : Nat) :
+    Except Status (State × Frames × Option OutboundCommand) := do
   let (protocol, frames, remainder) ← match command with
     | .headers streamId fields endStream => do
         let (protocol, frames) ← ofHttp2 <|
@@ -817,21 +632,21 @@ private partial def flushResponses (state : State)
         let (protocol, reset?) ← ofHttp2 <|
           _root_.Http2.Connection.resetStream state.protocol streamId code
         pure (protocol, reset?.toArray, none)
-  let queue := replaceQueueHead queue remainder
-  flushResponses {
-    state with
-    protocol := protocol
-    pendingResponses := rotateResponseQueue state.pendingResponses queue
-  } (emitted.append frames) 0
+  return ({ state with protocol }, frames, remainder)
 
-private def queueResponses (state : State) (commands : Array OutboundCommand) :
-    Except Status (State × Array _root_.Http2.Frame) := do
-  let commandBytes := commands.foldl (fun total command => total + command.bufferedBytes) 0
-  if pendingResponseBytes state + commandBytes >
-      state.maxPendingResponseBytes then
-    throw (Status.resourceExhausted
-      "HTTP/2 outbound buffer limit exceeded: peer is not consuming flow-controlled data")
-  flushResponses { state with pendingResponses := enqueueResponses state.pendingResponses commands }
+/-- Only immediate headers and resets bypass the DATA scheduler. -/
+private def reserveControl (state : State) (commands : Array OutboundCommand) :
+    Except Status (State × Frames) := do
+  let mut state := state
+  let mut frames := #[]
+  for command in commands do
+    if let .data .. := command then
+      throw (Status.internal "flow-controlled DATA requires a reservation")
+    if (nextResponse? state { streamId := command.streamId, commands := #[command] }).isSome then
+      let (next, batch, _) ← reserveCommand state command 0
+      state := next
+      frames := frames ++ batch
+  return (state, frames)
 
 /-- Commit a transition and reserve its writer position under the same lock.
 Only the producer at the head calls the transport, outside the state mutex
@@ -840,9 +655,9 @@ waits for its own admission, so there is no unbounded intermediate byte queue.
 A lost batch invalidates the HPACK and flow-control state of every successor. -/
 private def commitWithFrames {ε α : Type} (stateMutex : Std.Mutex State)
     (emit : Array _root_.Http2.Frame → IO Unit) (frames : α → Array _root_.Http2.Frame)
-    (commit : Std.AtomicT State IO (Except ε α)) :
-    IO (Except ε (α × Except Status Unit)) := do
-  let prepared ← stateMutex.atomically do
+    (commit : Std.AtomicT State IO (Except ε α)) (afterCommit : α → IO Unit := fun _ => pure ()) :
+    Async (Except ε (α × Except Status Unit)) := do
+  let prepared ← stateMutex.atomically (m := IO) do
     match ← commit with
     | .error error => pure (Except.error error)
     | .ok value =>
@@ -854,9 +669,11 @@ private def commitWithFrames {ε α : Type} (stateMutex : Std.Mutex State)
         pure (Except.ok (value, some (batch, state.writerTail, admitted)))
   match prepared with
   | .error error => pure (.error error)
-  | .ok (value, none) => pure (.ok (value, .ok ()))
+  | .ok (value, none) => afterCommit value; pure (.ok (value, .ok ()))
   | .ok (value, some (batch, previous, admitted)) =>
-      let outcome : Except Status Unit ← match ← IO.wait previous with
+      afterCommit value
+      let prior ← if ← IO.hasFinished previous then pure previous.get else Async.ofTask previous
+      let outcome : Except Status Unit ← match prior with
         | none => pure (.error (Status.internal "HTTP/2 writer admission abandoned"))
         | some (.error status) => pure (.error status)
         | some (.ok ()) =>
@@ -876,23 +693,19 @@ private def commitWithFrames {ε α : Type} (stateMutex : Std.Mutex State)
 
 /-- Send a batch produced by a connection-state transition in commit order.
 The emitter admits to the transport FIFO and does not wait on socket IO. -/
-def commitFrames (stateMutex : Std.Mutex State)
+def commitFramesAsync (stateMutex : Std.Mutex State)
     (emit : Array _root_.Http2.Frame → IO Unit)
     (commit : Std.AtomicT State IO (Except Status (Array _root_.Http2.Frame))) :
-    IO (Except Status Unit) := do
+    Async (Except Status Unit) := do
   match ← commitWithFrames stateMutex emit id commit with
   | .error status => pure (.error status)
   | .ok (_, outcome) => pure outcome
 
-/-- One publication path for all four shapes. Until publication, the
-header-time owner stays discoverable in the connection's stream table. -/
-private structure PendingDispatch where
-  authorization : Authorization.Committed
-  owner : Cancellation
-  preflight : Headers.RequestPreflight
-  deadlineScheduler : Option DeadlineScheduler
-  body : Option ByteArray
-  closeImmediately : Bool
+
+/-- IO boundary for synchronous control-plane callers only. -/
+def commitFrames (stateMutex : Std.Mutex State) (emit : Array _root_.Http2.Frame → IO Unit)
+    (commit : Std.AtomicT State IO (Except Status (Array _root_.Http2.Frame))) : IO (Except Status Unit) :=
+  (commitFramesAsync stateMutex emit commit).block
 
 structure RequestStreamFeed where
   producer : MessageStream.Producer ByteArray
@@ -900,52 +713,9 @@ structure RequestStreamFeed where
   error : Option Status := none
   close : Bool := false
 
-/-- A validated custom header-authorization phase that must run after the
-connection-state transition has been published.  In particular, no user IO
-runs while the connection-state mutex is held. -/
-private structure PendingAuthorization where
-  streamId : Nat
-  entry : MethodEntry
-  request : RequestContext
-  preflight : Headers.RequestPreflight
-  scheduler : Option DeadlineScheduler
-  active : ActiveAuthorization
-
-structure SharedFrameResult where
-  emitted : Array _root_.Http2.Frame := #[]
-  private dispatch : Option PendingDispatch := none
-  requestFeeds : Array RequestStreamFeed := #[]
-  cancelDispatches : Array ActiveDispatch := #[]
-  cancelAuthorizations : Array ActiveAuthorization := #[]
-  private cancelOwner : Option Cancellation := none
-  private cancelReason : CancellationReason := .cancelled
-  private pendingAuthorization : Option PendingAuthorization := none
-
 private def retainedDecodedRequestLimit (registry : Registry) : Nat :=
   Message.prefixLength +
     registry.maxReceiveMessageSize.getD Message.defaultMaxDecompressedSize
-
-private def protocolDispatchForStream (state : State) (streamId : Nat) :
-    Except Status (State × SharedFrameResult) := do
-  let some stream := findStream? state.streams streamId
-    | throw (Status.internal s!"unknown HTTP/2 stream {streamId}")
-  let some authorization := stream.authorization
-    | throw (Status.internal "request dispatch attempted before header authorization")
-  let some preflight := stream.requestPreflight
-    | throw (Status.internal "authorized request preflight was not retained")
-  let some owner := stream.owner
-    | throw (Status.internal "authorized request lost its cancellation owner")
-  let incremental := match authorization.context.entry.shape with
-    | .clientStreaming | .bidirectionalStreaming => true
-    | .unary | .serverStreaming => false
-  if !incremental && !stream.peerEnded then return (state, {})
-  let dispatch : PendingDispatch := {
-    authorization, owner, preflight, deadlineScheduler := state.deadlineScheduler,
-    body := if incremental then none else some stream.body,
-    closeImmediately := stream.peerEnded
-  }
-  pure ({ state with pendingDispatchPublications :=
-    pushUniqueStreamId state.pendingDispatchPublications streamId }, { dispatch := some dispatch })
 
 private def decodeActiveRequestBytes (registry : Registry) (active : ActiveRequestStream)
     (bytes : ByteArray) (endStream : Bool) :
@@ -1012,621 +782,343 @@ private def unaryResponseCommands (streamId : Nat) (response : UnaryResponse)
 private def httpStatusCommands (streamId : Nat) (statusCode : String) : Array OutboundCommand :=
   #[.headers streamId (_root_.Http2.Headers.empty.insert ":status" statusCode) true]
 
-private def queueResponsesShared (stateMutex : Std.Mutex State)
-    (emit : Array _root_.Http2.Frame -> IO Unit) (commands : Array OutboundCommand) :
-    IO (Except Status Unit) := do
-  commitFrames stateMutex emit do
-    let state ← get
-    if state.closing then
-      return .error (Status.cancelled "HTTP/2 connection is closing")
-    -- A reset can race response production. With zero credit, DATA would
-    -- otherwise be parked before sendData could check the stream phase.
-    for command in commands do
-      let stream := _root_.Http2.Connection.stream? state.protocol command.streamId
-      unless stream.any (·.phase.localOpen) do
-        return .error (Status.cancelled "HTTP/2 response stream is closed")
-    match queueResponses state commands with
-    | .error status => pure (.error status)
-    | .ok (state, emitted) =>
-        set state
-        pure (.ok emitted)
-
-private def emitUnaryResponseShared (stateMutex : Std.Mutex State)
-    (emit : Array _root_.Http2.Frame -> IO Unit) (streamId : Nat)
-    (response : UnaryResponse) (gzip : Bool := false) : IO (Except Status Unit) := do
-  match unaryResponseCommands streamId response gzip with
-  | .error status => pure (.error status)
-  | .ok commands => queueResponsesShared stateMutex emit commands
-
-private partial def emitStreamingMessagesShared (registry : Registry)
-    (stateMutex : Std.Mutex State) (emit : Array _root_.Http2.Frame -> IO Unit)
-    (streamId : Nat) (stream : MessageStream ByteArray) (gzip : Bool)
-    (owner : Cancellation) (deadline : Option MonoInstantNs) (runtime? : Option DeadlineRuntime) :
-    Std.Async.Async (Except Status (Option Status)) := do
-  match ← Registry.runPhase owner deadline stream.recv? runtime? with
-  | .error status => pure (.ok (some status))
-  | .ok none => pure (.ok none)
-  | .ok (some data) =>
-      match Message.encode (if gzip then Message.gzipped data else { data := data }) with
-      | .error status => pure (.ok (some status))
-      | .ok bytes =>
-          match ← queueResponsesShared stateMutex emit #[.data streamId bytes false] with
-          | .error status => pure (.error status)
-          | .ok () =>
-              emitStreamingMessagesShared registry stateMutex emit streamId stream gzip
-                owner deadline runtime?
-
-private def finishStreamingResponseShared (stateMutex : Std.Mutex State)
-    (emit : Array _root_.Http2.Frame -> IO Unit) (streamId : Nat)
-    (stream : MessageStream ByteArray) (status : Status)
-    (trailers : _root_.Http2.Headers) (streamStatus? : Option Status) :
-    Std.Async.Async (Except Status Unit) := do
-  let result ← queueResponsesShared stateMutex emit
-    #[.headers streamId (Headers.trailers status trailers) true]
-  if streamStatus?.isSome then
-    try discard <| stream.cancel.run catch _ => pure ()
-  pure result
-
-private def emitStreamingResponseShared (registry : Registry)
-    (stateMutex : Std.Mutex State) (emit : Array _root_.Http2.Frame -> IO Unit)
-    (streamId : Nat) (response : ServerStreamingResponse) (gzip : Bool)
-    (owner : Cancellation) (deadline : Option MonoInstantNs) (runtime? : Option DeadlineRuntime) :
-    Std.Async.Async (Except Status Unit) := do
-  if !response.status.isOk then
-    -- A non-OK final status does not erase messages already produced by a
-    -- server stream.  Peek once so an actually empty error response can still
-    -- use trailers-only form, while a nonempty response sends its messages
-    -- before the final non-OK trailers.
-    match ← Registry.runPhase owner deadline response.messages.recv? runtime? with
-    | .error status =>
-        let result ← queueResponsesShared stateMutex emit
-          #[.headers streamId (terminalHeaders status response.metadata response.trailers) true]
-        try discard <| response.messages.cancel.run catch _ => pure ()
-        pure result
-    | .ok none =>
-        queueResponsesShared stateMutex emit
-          #[.headers streamId
-            (terminalHeaders response.status response.metadata response.trailers) true]
-    | .ok (some firstMessage) =>
-        match ← queueResponsesShared stateMutex emit
-            #[.headers streamId (responseHeaders gzip response.metadata) false] with
-        | .error status => pure (.error status)
-        | .ok () =>
-            match Message.encode
-                (if gzip then Message.gzipped firstMessage else { data := firstMessage }) with
-            | .error status => pure (.error status)
-            | .ok bytes =>
-                match ← queueResponsesShared stateMutex emit #[.data streamId bytes false] with
-                | .error status => pure (.error status)
-                | .ok () =>
-                    match ← emitStreamingMessagesShared registry stateMutex emit streamId
-                        response.messages gzip owner deadline runtime? with
-                    | .error status => pure (.error status)
-                    | .ok streamStatus? =>
-                        finishStreamingResponseShared stateMutex emit streamId response.messages
-                          (streamStatus?.getD response.status) response.trailers streamStatus?
-  else
-    match ← queueResponsesShared stateMutex emit
-        #[.headers streamId (responseHeaders gzip response.metadata) false] with
-    | .error status => pure (.error status)
-    | .ok () =>
-        match ← emitStreamingMessagesShared registry stateMutex emit streamId response.messages
-            gzip owner deadline runtime? with
-        | .error status => pure (.error status)
-        | .ok streamStatus? =>
-            let status := streamStatus?.getD response.status
-            finishStreamingResponseShared stateMutex emit streamId response.messages status
-              response.trailers streamStatus?
-
-private def pendingDeadlineStream (state : State) (stream : StreamState) : Bool :=
-  stream.deadline.isSome
-    && stream.authorization.isSome
-    && !containsStreamId state.pendingDispatchPublications stream.streamId
-    && !state.activeDispatches.any (fun dispatch => dispatch.streamId == stream.streamId)
-
-private def pendingDeadlineForStream? (state : State) (streamId : Nat) : Option MonoInstantNs :=
-  match findStream? state.streams streamId with
-  | some stream =>
-      if pendingDeadlineStream state stream then stream.deadline else none
-  | none => none
-
-private def takeDeadlineChildExpiry
-    (childRef : IO.Ref (Option DeadlineChild)) : IO (Option (IO Unit)) :=
-  childRef.modifyGet fun child? =>
-    match child? with
-    | none => (none, none)
-    | some child =>
-        (child.expire?, some { child with cancel? := none, expire? := none })
-
-private def cancelDeadlineChildRef
-    (childRef : IO.Ref (Option DeadlineChild)) : IO Unit := do
-  let cancel? ← childRef.modifyGet fun child? =>
-    match child? with
-    | none => (none, none)
-    | some child =>
-        (child.cancel?, some { child with cancel? := none, expire? := none })
-  match cancel? with
-  | none => pure ()
-  | some cancel =>
-      try
-        cancel
-      catch _ =>
-        pure ()
-
-private def registerDeadlineChild (childRef : IO.Ref (Option DeadlineChild))
-    (scheduler? : Option DeadlineScheduler) (deadline : MonoInstantNs)
-    (cancel expire : IO Unit) (join : Std.Async.Async Unit) : IO (IO Unit) := do
-  childRef.set (some { cancel? := some cancel, expire? := some expire, join := join })
-  let unregisterDeadline ← match scheduler? with
-    | none => pure (pure ())
-    | some scheduler =>
-        let expireFromScheduler : IO Unit := do
-          match ← takeDeadlineChildExpiry childRef with
-          | none => pure ()
-          | some expire => expire
-        let failFromScheduler : IO Unit := cancelDeadlineChildRef childRef
-        scheduler.register deadline expireFromScheduler failFromScheduler
-  -- Peer/shutdown cancellation may race the scheduler registration.  Install
-  -- timer release into the same one-shot cancellation callback; if that
-  -- callback was already taken, release the just-published registration now.
-  let cancellationOwned ← childRef.modifyGet fun child? =>
-    match child? with
-    | some child =>
-        match child.cancel? with
-        | some cancel =>
-            (true, some { child with cancel? := some do unregisterDeadline; cancel })
-        | none => (false, some child)
-    | none => (false, none)
-  unless cancellationOwned do
-    unregisterDeadline
-  pure do
-    unregisterDeadline
-    childRef.set none
-
-private def nearerDeadline (current candidate : Option MonoInstantNs) : Option MonoInstantNs :=
-  match current, candidate with
-  | none, deadline => deadline
-  | some current, some deadline => some (if current.nanos ≤ deadline.nanos then current else deadline)
-  | some current, none => some current
-
-/-- Earliest deadline among complete headers still waiting for the request
-body. The independent scheduler normally owns these too; this value keeps the
-connection event-loop timer available as a scheduler fail-safe. -/
-def nextPendingDeadline? (state : State) : Option MonoInstantNs :=
-  state.streams.foldl (init := none) fun nearest stream =>
-    if pendingDeadlineStream state stream then
-      nearerDeadline nearest stream.deadline
-    else
-      nearest
-
-/-- Deadline for a connection event loop that does not have an independent
-scheduler. Managed connections install that scheduler before processing input,
-so racing the same absolute instant with another `Selector.sleep` only
-allocates a redundant timer. -/
-def nextPendingDeadlineFallback? (state : State) : Option MonoInstantNs :=
-  if state.deadlineScheduler.isSome then
-    none
-  else
-    nextPendingDeadline? state
-
-private def terminatePendingDeadlineStream (state : State) (stream : StreamState)
-    (status : Status) : Except Status (State × Array _root_.Http2.Frame) := do
-  let commands ← unaryResponseCommands stream.streamId
-    { status := status, data := ByteArray.empty }
-  queueResponses { state with streams := removeStream state.streams stream.streamId } commands
-
-/-- Terminate one exact pending-body generation from the independent scheduler.
-The state/deadline checks make timer delivery harmless after END_STREAM, reset,
-or another owner has already won. -/
-private def terminatePendingDeadlineSharedWith (stateMutex : Std.Mutex State)
-    (emit : Array _root_.Http2.Frame → IO Unit) (streamId : Nat)
-    (expectedDeadline : MonoInstantNs) (status : Status) (requireDue : Bool) :
-    IO (Except Status Unit) := do
-  let result ← commitWithFrames stateMutex emit Prod.fst do
-    let state ← get
-    let some stream := findStream? state.streams streamId | return .ok (#[], none)
-    if state.closing || !pendingDeadlineStream state stream ||
-        stream.deadline != some expectedDeadline ||
-        (requireDue && !expectedDeadline.expiredAt (← MonoInstantNs.now)) then
-      return .ok (#[], none)
-    match terminatePendingDeadlineStream state stream status with
-    | .error status => pure (.error status)
-    | .ok (state, frames) =>
-        set state
-        pure (.ok (frames, stream.owner))
-  match result with
-  | .error status => pure (.error status)
-  | .ok ((_, owner?), outcome) =>
-      if let some owner := owner? then
-        discard <| owner.cancelWith (if requireDue then .deadline else .cancelled)
-      pure outcome
-
-private def reconcilePendingBodyDeadline (scheduler : DeadlineScheduler)
-    (stateMutex : Std.Mutex State) (emit : Array _root_.Http2.Frame → IO Unit)
-    (streamId : Nat) (deadline? : Option MonoInstantNs) : IO (IO Unit) := do
-  scheduler.reconcilePendingBody streamId deadline?
-    (fun deadline => do
-      discard <| terminatePendingDeadlineSharedWith stateMutex emit streamId deadline
-        Deadline.exceededStatus true)
-    (fun deadline => do
-      -- A broken connection scheduler cannot leave the call live forever.  It
-      -- is an internal transport failure rather than an early deadline.
-      discard <| terminatePendingDeadlineSharedWith stateMutex emit streamId deadline
-        (Status.internal "deadline scheduler failed") false)
-
-private def reconcileCurrentPendingBodyDeadline (stateMutex : Std.Mutex State)
-    (emit : Array _root_.Http2.Frame → IO Unit) (streamId : Nat) : IO Unit := do
-  -- Reconcile under the same lock as the observation. A concurrent reset
-  -- must not erase a deadline only for a stale observation to reinstall it.
-  let notify ← stateMutex.atomically do
-    let state ← get
-    match state.deadlineScheduler with
-    | none => pure (pure ())
-    | some scheduler =>
-        reconcilePendingBodyDeadline scheduler stateMutex emit streamId
-          (pendingDeadlineForStream? state streamId)
-  notify
-
-/-- Expire every header-authorized request whose peer has not completed its
-body.  A trailers-only DEADLINE_EXCEEDED response closes the local half while
-the remote half remains in drain mode until END_STREAM, preserving HTTP/2
-flow-control and concurrent-stream accounting. -/
-def expirePendingDeadlinesSharedWith (stateMutex : Std.Mutex State)
-    (emit : Array _root_.Http2.Frame -> IO Unit) : IO (Except Status Unit) := do
-  let now ← MonoInstantNs.now
-  let due ← stateMutex.atomically do
-    let state ← get
-    pure <| state.streams.filterMap fun stream => do
-      let deadline ← stream.deadline
-      guard (pendingDeadlineStream state stream && deadline.expiredAt now)
-      return (stream.streamId, deadline)
-  for (streamId, deadline) in due do
-    if let .error status ← terminatePendingDeadlineSharedWith stateMutex emit streamId deadline
-        Deadline.exceededStatus true then return .error status
-  return .ok ()
-
-private def cancelStreamRef (streamCancel : IO.Ref (Option (IO Unit))) : IO Unit := do
-  -- Taking the callback before invoking arbitrary user IO gives cancellation
-  -- exactly-once semantics even when a late response-stream registration races
-  -- connection or RST_STREAM teardown.
-  match ← streamCancel.modifyGet fun cancel? => (cancel?, none) with
-  | none => pure ()
-  | some cancel =>
-      try
-        cancel
-      catch _ =>
-        pure ()
-
-private def cancelResponseStreamRef (responseStreamCancel : IO.Ref (Option (IO Unit))) : IO Unit :=
-  cancelStreamRef responseStreamCancel
-
-private def cancelRequestStreamRef (requestStreamCancel : IO.Ref (Option (IO Unit))) : IO Unit := do
-  cancelStreamRef requestStreamCancel
-
-private def joinDeadlineChildRef
-    (childRef : IO.Ref (Option DeadlineChild)) : Std.Async.Async Unit := do
-  match ← childRef.modifyGet fun child? => (child?, none) with
-  | none => pure ()
-  | some child => child.join
-
-private def joinDeadlineChildRef?
-    (childRef? : Option (IO.Ref (Option DeadlineChild))) : Std.Async.Async Unit := do
-  match childRef? with
-  | none => pure ()
-  | some childRef => joinDeadlineChildRef childRef
-
-private def runPendingAuthorization (registry : Registry)
-    (authorization : PendingAuthorization) :
-    Std.Async.Async (Except Status
-      (Registry.Authorization.Acceptance registry authorization.entry authorization.request)) := do
-  if ← authorization.active.cancelled.get then
-    pure (.error (Status.cancelled "request authorization cancelled"))
-  else
-    let owner := authorization.active.owner
-    let due : BaseIO Bool := do
-      let some deadline := authorization.request.deadline | return false
-      return deadline.expiredAt (← MonoInstantNs.now)
-    if ← due then
-      discard <| owner.cancelWith .deadline
-      return .error Deadline.exceededStatus
-    let result ← if let some decision := registry.authorizePure? authorization.entry authorization.request then
-        pure decision
-      else match authorization.request.deadline with
-      | some _ =>
-          let runtime : DeadlineRuntime := {
-            externalTimer := authorization.scheduler.isSome,
-            registerTask := fun deadline cancel expire join => do
-              let unregister ← registerDeadlineChild
-                authorization.active.deadlineChild authorization.scheduler
-                deadline cancel expire join
-              if ← authorization.active.cancelled.get then
-                cancelDeadlineChildRef authorization.active.deadlineChild
-              pure unregister
-          }
-          Registry.runPhase owner authorization.request.deadline
-            (registry.authorizeRequestHeadersCertified authorization.entry authorization.request)
-            (some runtime)
-      | none => do
-          let task ← IO.asTask do
-            try
-              registry.authorizeRequestHeadersCertified authorization.entry authorization.request |>.run
-            catch error =>
-              pure (.error (Status.ofIOError error))
-          let join : Std.Async.Async Unit := do
-            try
-              discard <| Std.Async.Async.ofAsyncTask task
-            catch _ =>
-              pure ()
-          authorization.active.deadlineChild.set (some {
-            cancel? := some (IO.cancel task),
-            expire? := none,
-            join := join
-          })
-          if ← authorization.active.cancelled.get then
-            cancelDeadlineChildRef authorization.active.deadlineChild
-          let result ← try
-              Std.Async.Async.ofAsyncTask task
-            catch error =>
-              pure (.error (Status.ofIOError error))
-          authorization.active.deadlineChild.set none
-          pure result
-    if ← due then
-      discard <| owner.cancelWith .deadline
-      return .error Deadline.exceededStatus
-    match result with
-    | .error status => pure (.error status)
-    | .ok ⟨.reject status, _⟩ => pure (.error status)
-    | .ok ⟨.accept handler, accepted⟩ => pure (.ok ⟨handler, accepted⟩)
-
-private def retirePendingAuthorization (stateMutex : Std.Mutex State)
-    (authorization : PendingAuthorization) : IO Unit := do
-  stateMutex.atomically do
-    modify fun state => {
-      state with
-      activeAuthorizations := removeActiveAuthorizationsForStream
-        state.activeAuthorizations authorization.streamId
-    }
-
-private def prepareProtocolAuthorization (registry : Registry) (state : State)
-    (streamId : Nat) (metadata : _root_.Http2.Headers) (endStream : Bool)
-    (receivedAt : MonoInstantNs) : IO (Except Status (State × SharedFrameResult)) := do
-  match Transport.preflightRequest registry metadata with
-  | .rejectHttp statusCode =>
-      match queueResponses state (httpStatusCommands streamId statusCode) with
-      | .error status => pure (.error status)
-      | .ok (state, emitted) => pure (.ok (state, { emitted := emitted }))
-  | .rejectGrpc status =>
-      match unaryResponseCommands streamId { status := status, data := ByteArray.empty } with
-      | .error status => pure (.error status)
-      | .ok commands =>
-          match queueResponses state commands with
-          | .error status => pure (.error status)
-          | .ok (state, emitted) => pure (.ok (state, { emitted := emitted }))
-  | .accept entry preflight =>
-      let deadline ← Deadline.fromTimeoutAt? preflight.timeout (some receivedAt)
-      let owner ← Cancellation.create
-      let request : RequestContext := {
-        method := preflight.method, metadata, timeout := preflight.timeout,
-        deadline, cancellation := owner.signal
-      }
-      let cancelled ← IO.mkRef false
-      let deadlineChild ← IO.mkRef (none : Option DeadlineChild)
-      let active : ActiveAuthorization := {
-        streamId := streamId,
-        ticket := state.nextAuthorizationTicket,
-        owner, cancelled,
-        deadlineChild := deadlineChild
-      }
-      let stream : StreamState := {
-        streamId := streamId,
-        owner := some owner,
-        peerEnded := endStream,
-        requestMetadata := some metadata,
-        authorizationTicket := some state.nextAuthorizationTicket,
-        requestPreflight := some preflight,
-        endHeadersReceivedAt := some receivedAt,
-        deadline := deadline
-      }
-      let authorization : PendingAuthorization := {
-        streamId := streamId,
-        entry := entry,
-        request, preflight,
-        scheduler := state.deadlineScheduler,
-        active := active
-      }
-      pure (.ok ({
-        state with
-        streams := replaceStream state.streams stream,
-        activeAuthorizations := state.activeAuthorizations.push active
-        nextAuthorizationTicket := state.nextAuthorizationTicket + 1
-      }, { pendingAuthorization := some authorization }))
-
-private def commitProtocolAuthorization (stateMutex : Std.Mutex State)
-    (emit : Array _root_.Http2.Frame → IO Unit)
-    (authorization : PendingAuthorization) {registry : Registry}
-    (decision : Except Status
-      (Registry.Authorization.Acceptance registry authorization.entry authorization.request)) :
-    IO (Except Status (SharedFrameResult × Except Status Unit)) := do
-  commitWithFrames stateMutex emit SharedFrameResult.emitted do
-    let state ← get
-    let owned := state.activeAuthorizations.any fun active =>
-      active.streamId == authorization.streamId && active.ticket == authorization.active.ticket
-    let cancelled ← authorization.active.cancelled.get
-    if state.closing || !owned || cancelled then
-      pure (.ok {})
-    else
-      let state := {
-        state with
-        activeAuthorizations := removeActiveAuthorizationsForStream
-          state.activeAuthorizations authorization.streamId
-      }
-      match findStream? state.streams authorization.streamId with
-      | none =>
-          set state
-          pure (.ok {})
-      | some stream =>
-          match decision with
-          | .error status =>
-              match unaryResponseCommands authorization.streamId
-                  { status := status, data := ByteArray.empty } with
-              | .error status => pure (.error status)
-              | .ok commands =>
-                  match queueResponses
-                      { state with streams := removeStream state.streams authorization.streamId }
-                      commands with
-                  | .error status => pure (.error status)
-                  | .ok (state, emitted) =>
-                      set state
-                      pure (.ok { emitted := emitted })
-          | .ok acceptance =>
-              let context : Authorization.Context := {
-                streamId := authorization.streamId, ticket := authorization.active.ticket,
-                registry, entry := authorization.entry, request := authorization.request
-              }
-              let observation : Authorization.CommitObservation := {
-                closing := state.closing, owned, cancelled,
-                streamTicket := stream.authorizationTicket, metadata := stream.requestMetadata
-              }
-              let some committed := Authorization.commit? context acceptance observation
-                | set state; pure (.ok {})
-              let stream := { stream with
-                authorization := some committed }
-              let state := { state with streams := replaceStream state.streams stream }
-              match protocolDispatchForStream state authorization.streamId with
-              | .error status => pure (.error status)
-              | .ok (state, result) =>
-                  set state
-                  pure (.ok result)
-
-private def cancelResponseStream (dispatch : ActiveDispatch) : IO Unit :=
-  cancelResponseStreamRef dispatch.responseStreamCancel
-
-private def cancelRequestStream (dispatch : ActiveDispatch) : IO Unit :=
-  cancelRequestStreamRef dispatch.requestStreamCancel
-
-private def signalDispatches (dispatches : Array ActiveDispatch) (reason : CancellationReason) : IO Unit := do
-  -- A timed dispatch suspends on a child-task completion promise, so cancelling
-  -- only its outer task cannot wake it.  Signal the exact child first; its
-  -- completion resolves the race and lets the retained outer owner retire.
-  for dispatch in dispatches do
-    discard <| dispatch.owner.cancelWith reason
-    match dispatch.deadlineChild with
-    | none => pure ()
-    | some childRef => cancelDeadlineChildRef childRef
-  for dispatch in dispatches do
-    IO.cancel dispatch.task
-
-/-- Finish cancellation of an already-signalled detached set while retaining
-exact ownership in the calling connection task. An uncooperative handler or
-callback parks its registered connection owner instead of becoming detached
-work. -/
-private def finishDispatchCancellationOwned (dispatches : Array ActiveDispatch) :
-    Std.Async.Async Unit := do
-  for dispatch in dispatches do
-    cancelRequestStream dispatch
-    cancelResponseStream dispatch
-  for dispatch in dispatches do
-    try
-      Std.Async.Async.ofAsyncTask dispatch.task
-    catch _ =>
-      pure ()
-  -- Cancellation can make the outer dispatch finish before its suspended
-  -- deadline race resumes.  Join the separately retained child as well, so a
-  -- handler can never outlive the connection/stream owner that cancelled it.
-  for dispatch in dispatches do
-    match dispatch.deadlineChild with
-    | none => pure ()
-    | some childRef => joinDeadlineChildRef childRef
-
-private def signalAuthorizations (authorizations : Array ActiveAuthorization)
-    (reason : CancellationReason) : IO Unit := do
-  for authorization in authorizations do
-    discard <| authorization.owner.cancelWith reason
-    cancelDeadlineChildRef authorization.deadlineChild
-
-private def finishAuthorizationCancellationOwned
-    (authorizations : Array ActiveAuthorization) : Std.Async.Async Unit := do
-  for authorization in authorizations do
-    try
-      joinDeadlineChildRef authorization.deadlineChild
-    catch _ =>
-      pure ()
-
-/-- Unbounded so that feeding inbound messages from the connection loop never
-blocks on a slow handler (one stalled stream must not stall the connection).
-Memory stays bounded by HTTP/2 stream flow control: the peer can have at most
-one stream window of unconsumed payload in flight per stream, because the
-stream window is only credited back as the handler consumes messages. -/
-private def runGrpcPipe : IO (Except Status (MessageStream.Producer ByteArray)) :=
-  (MessageStream.pipe (α := ByteArray) (capacity := none)).run
-
-private def feedRequestStream (feed : RequestStreamFeed) : IO (Except Status Unit) := do
-  for message in feed.messages do
-    match ← (feed.producer.send message).run with
-    | .ok () => pure ()
-    | .error status =>
-        -- This feed may have been prepared before the handler withdrew its
-        -- input stream. A closed pipe discards this stream's remaining batch.
-        if status.code == .cancelled then return .ok ()
-        return .error status
-  match feed.error with
-  | some status =>
-      -- Reset and stream-error handling first cancels and joins the dispatch
-      -- that owns this producer.  Its cancellation may therefore close the
-      -- pipe before this best-effort terminal notification runs.  That is an
-      -- idempotent stream-local outcome, not a connection-level application
-      -- failure.
-      match ← feed.producer.fail status with
-      | .ok () | .error _ => pure (.ok ())
-  | none =>
-      if feed.close then
-        feed.producer.close.run
-      else
-        pure (.ok ())
-
-/-- HTTP/2 commits the whole chunk before returning events. A later frame
-may already have closed the stream and pruned its protocol record. -/
-private def protocolStreamClosed (state : State) (streamId : Nat) : Bool :=
-  match _root_.Http2.Connection.stream? state.protocol streamId with
-  | some stream => stream.phase == .closed
-  | none => true
-
-private def abortStreamShared (stateMutex : Std.Mutex State) (emit : Array _root_.Http2.Frame -> IO Unit)
-    (streamId : Nat) (code : _root_.Http2.ErrorCode) : IO Unit := do
-  discard <| commitFrames stateMutex emit do
+private def sendControl (mutex : Std.Mutex State) (emit : Emit)
+    (commands : Array OutboundCommand) : Async (Except Status Unit) :=
+  commitFramesAsync mutex emit do
     let state ← get
     if state.closing then return .ok #[]
-    let reset := if protocolStreamClosed state streamId then
-        Except.ok (state.protocol, none)
-      else
-        _root_.Http2.Connection.resetStream state.protocol streamId code
-    match reset with
-    | .error error => pure (.error (Status.ofHttp2Error error))
-    | .ok (protocol, reset?) =>
-        set {
-          state with
-          protocol := protocol,
-          streams := removeStream state.streams streamId,
-          activeRequestStreams := removeActiveRequestStream state.activeRequestStreams streamId,
-          pendingResponses := removePendingResponsesForStream state.pendingResponses streamId
-        }
-        pure (.ok reset?.toArray)
+    match reserveControl state commands with
+    | .error status => return .error status
+    | .ok (state, frames) => set state; return .ok frames
 
-/-- A deliberate connection/stream teardown has already selected the wire-level
-error (or received one from the peer). In that case task cancellation performs
-bookkeeping only; an unrelated INTERNAL_ERROR reset would contradict it. -/
-private def abortStreamSharedUnlessCancelled (cancelled : IO.Ref Bool)
-    (stateMutex : Std.Mutex State) (emit : Array _root_.Http2.Frame -> IO Unit)
-    (streamId : Nat) (code : _root_.Http2.ErrorCode) : IO Unit := do
-  unless ← cancelled.get do
-    abortStreamShared stateMutex emit streamId code
+private def clearStream (state : State) (id : Nat) : State :=
+  { state with
+    streams := removeStream state.streams id
+    activeRequestStreams := removeActiveRequestStream state.activeRequestStreams id
+    pendingResponses := removePendingResponsesForStream state.pendingResponses id }
 
-/-- Pure half of credit-on-consume: pop the next deferred per-message credit
-and put exactly that many bytes back into the stream's receive window.  The
-returned amount is what the peer's WINDOW_UPDATE must carry. -/
+private def Call.releaseTimer (call : Call) : IO Unit := do
+  if let some ref := call.release then
+    if let some release ← ref.swap none then release
+
+private def cancelOnce (ref : Option CancelRef) : Async Unit := do
+  let some ref := ref | return
+  if let some cancel ← ref.swap none then
+    try cancel catch _ => pure ()
+
+private def Call.cancelStreams (call : Call) : Async Unit := do
+  cancelOnce call.requestCancel
+  cancelOnce call.responseCancel
+
+private def joinTask (task : AsyncTask Unit) : Async Unit := do
+  try Async.ofAsyncTask task catch _ => pure ()
+
+private def advance (dispatch : ActiveDispatch) (now : MonoInstantNs)
+    (command : CallLifecycle.Command) (onExpiry : CallLifecycle.Cleanup := .self) :
+    ActiveDispatch × CallLifecycle.Action :=
+  let transition := CallLifecycle.step dispatch.lifecycle
+    { ticket := dispatch.call.ticket, now, command, onExpiry }
+  ({ dispatch with lifecycle := transition.state }, transition.action)
+
+/-- Compute the deadline disposition from the last *reserved* byte. An
+unadmitted queue can be dropped. A partially reserved gRPC message must
+end with a reset, and a settled call cannot publish another terminal. -/
+private def reserveDeadline (state : State) (dispatch : ActiveDispatch) (now : MonoInstantNs) :
+    Except Status (State × ActiveDispatch × Frames) := do
+  let output := dispatch.lifecycle.phase
+  let (dispatch, action) := advance dispatch now .emitDeadline
+  let id := dispatch.streamId
+  if state.closing || protocolStreamClosed state id then return (state, dispatch, #[])
+  let command ← match action with
+    | .publish .reset => pure (OutboundCommand.reset id .cancel)
+    | .publish .deadlineExceeded =>
+        let fields := match output with
+          | .expiring .unopened _ => terminalHeaders Deadline.exceededStatus {} {}
+          | _ => Headers.trailers Deadline.exceededStatus
+        pure (.headers id fields true)
+    | _ => return (state, dispatch, #[])
+  let (state, frames) ← reserveControl (clearStream state id) #[command]
+  return (state, dispatch, frames)
+
+private def replaceRetiring (state : State) (dispatch : ActiveDispatch) : State :=
+  { state with retiringCalls := state.retiringCalls.map fun r =>
+      if r.dispatch.call.ticket == dispatch.call.ticket then { r with dispatch } else r }
+
+private def retiring? (state : State) (ticket : CallLifecycle.Ticket) : Option RetiringCall :=
+  state.retiringCalls.find? (·.dispatch.call.ticket == ticket)
+
+/-- Only an external winner allocates this task. It owns the exact application
+task, both stream callbacks, and any still-revocable deadline terminal. -/
+private def retireCall (mutex : Std.Mutex State) (emit : Emit) (dispatch : ActiveDispatch)
+    (gate : Task (Option Unit)) : Async Unit := do
+  discard <| Async.ofTask gate
+  let call := dispatch.call
+  if dispatch.lifecycle.phase.reason? == some .deadline then
+    discard <| commitFramesAsync mutex emit do
+      let state ← get
+      let some current := retiring? state call.ticket | return .ok #[]
+      match reserveDeadline state current.dispatch (← MonoInstantNs.now) with
+      | .ok (state, updated, frames) => set (replaceRetiring state updated); return .ok frames
+      | .error status =>
+          let (updated, _) := advance current.dispatch (← MonoInstantNs.now) (.cancel .cancelled)
+          set (replaceRetiring state updated)
+          return .error status
+  call.cancelStreams
+  joinTask dispatch.task
+  -- Authorization and handlers can install a stream after the initial take.
+  call.cancelStreams
+  mutex.atomically (m := IO) do
+    let state ← get
+    let some current := retiring? state call.ticket | return
+    let (_, action) := advance current.dispatch (← MonoInstantNs.now) .joined
+    if action == .release then
+      set { state with
+        retiringCalls := state.retiringCalls.filter (·.dispatch.call.ticket != call.ticket) }
+
+/-- The closure is the second half of the handoff. Never run it while
+holding a connection, scheduler, or cancellation mutex. -/
+private def fenceLocked (mutex : Std.Mutex State) (emit : Emit)
+    (ticket : CallLifecycle.Ticket) (reason : CancellationReason) :
+    Std.AtomicT State IO (IO Unit) := do
+  let state ← get
+  let now ← MonoInstantNs.now
+  let some active := active? state ticket
+    | if let some current := retiring? state ticket then
+        let (dispatch, _) := advance current.dispatch now (.cancel reason)
+        set (replaceRetiring state dispatch)
+      return pure ()
+  let (dispatch, action) := advance active now (.cancel reason)
+  let .fence reason := action
+    | set (replaceActive state dispatch)
+      return pure ()
+  let gate ← IO.Promise.new
+  let task ← Async.toIO (retireCall mutex emit dispatch gate.result?)
+  let state := clearStream (removeActive state ticket) ticket.streamId
+  set { state with
+    retiringCalls := state.retiringCalls.push { dispatch, task }
+    retiringTasksStarted := state.retiringTasksStarted + 1 }
+  return do
+    dispatch.call.releaseTimer
+    discard <| dispatch.call.owner.cancelWith reason
+    if let some body := dispatch.call.body then body.resolve none
+    if let some ready := dispatch.outputReady then ready.resolve ()
+    gate.resolve ()
+
+private def fence (mutex : Std.Mutex State) (emit : Emit) (ticket : CallLifecycle.Ticket)
+    (reason : CancellationReason) : IO Unit := do
+  let wake ← mutex.atomically (fenceLocked mutex emit ticket reason)
+  wake
+
+def signalCancelActiveShared (mutex : Std.Mutex State)
+    (reason : CancellationReason := .disconnected) : IO Unit := do
+  let wakes ← mutex.atomically do
+    let state ← get
+    set { state with closing := true }
+    let mut wakes := #[]
+    for retiring in state.retiringCalls do
+      discard <| fenceLocked mutex (fun _ => pure ()) retiring.dispatch.call.ticket reason
+    for dispatch in state.activeDispatches do
+      let wake ← fenceLocked mutex (fun _ => pure ()) dispatch.call.ticket reason
+      wakes := wakes.push wake
+    return wakes
+  for wake in wakes do wake
+
+/-- Closing prevents new publications. All unsettled call tasks have now
+moved to retiringCalls. A self-settled task can still be awaiting the FIFO. -/
+def cancelActiveSharedOwned (mutex : Std.Mutex State)
+    (reason : CancellationReason := .disconnected) : Async State := do
+  signalCancelActiveShared mutex reason
+  let state ← mutex.atomically get
+  if let some scheduler := state.deadlineScheduler then scheduler.shutdown
+  for dispatch in state.activeDispatches do joinTask dispatch.task
+  for retiring in state.retiringCalls do joinTask retiring.task
+  mutex.atomically do
+    modify fun s => { s with
+      deadlineScheduler := none, streams := #[],
+      activeRequestStreams := #[], pendingResponses := #[] }
+    get
+
+private structure Flush where
+  state : State
+  frames : Frames := #[]
+  completed : Array ActiveDispatch := #[]
+  expired : Array CallLifecycle.Ticket := #[]
+
+/-- Fair across streams, ordered within a stream. Check time and advance the
+kernel at each HTTP/2 reservation. In particular, queuing DATA at zero credit
+does not move the output cursor, and cannot yet commit the trailers behind it.
+Expired tickets are fenced by the caller in this same critical section. -/
+private partial def flushResponses (batch : Flush) (now : MonoInstantNs) (blocked : Nat := 0) :
+    Except Status Flush := do
+  let state := batch.state
+  let some queue := state.pendingResponses[0]? | return batch
+  let dropHead := { state with
+    pendingResponses := state.pendingResponses.extract 1 state.pendingResponses.size }
+  let some command := nextResponse? state queue
+    | return ← flushResponses { batch with state := dropHead } now
+  let some dispatch := state.activeDispatches.find? (·.streamId == queue.streamId)
+    | return ← flushResponses { batch with state := dropHead } now
+  if dispatch.lifecycle.expiredAt now then
+    return ← flushResponses { batch with
+      state := dropHead, expired := batch.expired.push dispatch.call.ticket } now
+  let credit := if command.bufferedBytes == 0 then 0 else
+    (_root_.Http2.Connection.outboundCredit? state.protocol queue.streamId).getD 0
+  if command.bufferedBytes > 0 && credit == 0 then
+    let state := { state with pendingResponses := rotateResponseQueue state.pendingResponses queue }
+    if blocked + 1 >= state.pendingResponses.size then return { batch with state }
+    return ← flushResponses { batch with state } now (blocked + 1)
+  let event ← match command with
+    | .headers _ _ false => pure CallLifecycle.Command.headers
+    | .headers _ _ true => pure (.finish queue.outcome)
+    | .data _ bytes _ => pure (.data (bytes.size ≤ credit))
+    | .reset .. => throw (Status.internal "unexpected queued reset")
+  let (dispatch, action) := advance dispatch now event
+  let completed ← match action with
+    | .admit => pure batch.completed
+    | .publish (.result _) => pure (batch.completed.push dispatch)
+    | _ => throw (Status.internal "invalid gRPC output reservation")
+  let (state, frames, remainder) ← reserveCommand state command credit
+  let pendingResponses := rotateResponseQueue state.pendingResponses (replaceQueueHead queue remainder)
+  let state := replaceActive { state with pendingResponses } dispatch
+  flushResponses { batch with state, frames := batch.frames ++ frames, completed } now
+
+private structure Submission where
+  call : Call
+  commands : Array OutboundCommand
+  outcome : CallLifecycle.Outcome
+
+private structure Reservation where
+  frames : Frames := #[]
+  wakes : Array (IO Unit) := #[]
+  waitForCredit : Option (Task (Option Unit)) := none
+
+private def reserveResponses (mutex : Std.Mutex State) (emit : Emit) (submission : Option Submission) :
+    Std.AtomicT State IO (Except Status Reservation) := do
+  let mut state ← get
+  if state.closing || (submission.isNone && state.pendingResponses.isEmpty) then return .ok {}
+  let now ← MonoInstantNs.now
+  if let some sub := submission then
+    let some dispatch := active? state sub.call.ticket | return .ok {}
+    let some stream := _root_.Http2.Connection.stream? state.protocol dispatch.streamId
+      | return .ok {}
+    unless stream.phase.localOpen && !dispatch.lifecycle.phase.sealed do return .ok {}
+    let bytes := sub.commands.foldl (fun n cmd => n + cmd.bufferedBytes) 0
+    if !dispatch.lifecycle.expiredAt now && pendingResponseBytes state + bytes >
+        state.maxPendingResponseBytes then
+      return .error (Status.resourceExhausted
+        "HTTP/2 outbound buffer limit exceeded: peer is not consuming flow-controlled data")
+    state := { state with
+      pendingResponses := enqueueResponses state.pendingResponses sub.commands sub.outcome }
+  if state.pendingResponses.isEmpty then return .ok {}
+  let batch ← match flushResponses { state } now with
+    | .ok batch => pure batch
+    | .error status => return .error status
+  let mut frames := batch.frames
+  let mut wakes : Array (IO Unit) := #[]
+  for dispatch in batch.completed do
+    wakes := wakes.push (do
+      dispatch.call.releaseTimer
+      if let some ready := dispatch.outputReady then ready.resolve ())
+  set batch.state
+  for ticket in batch.expired do
+    if submission.any (·.call.ticket == ticket) then
+      let current ← get
+      if let some dispatch := active? current ticket then
+        let (expiring, _) := advance dispatch now .check
+        match reserveDeadline current expiring now with
+        | .ok (updated, settled, terminal) =>
+            set (replaceActive updated settled)
+            frames := frames ++ terminal
+            wakes := wakes.push (do
+              dispatch.call.releaseTimer
+              discard <| dispatch.call.owner.cancelWith .deadline)
+        | .error _ =>
+            wakes := wakes.push (← fenceLocked mutex emit ticket .cancelled)
+    else
+      wakes := wakes.push (← fenceLocked mutex emit ticket .deadline)
+  let mut waitForCredit := none
+  if let some sub := submission then
+    if sub.commands.any (fun cmd => match cmd with | .headers _ _ true => true | _ => false) then
+      let current ← get
+      if let some dispatch := active? current sub.call.ticket then
+        unless dispatch.lifecycle.phase.sealed do
+          let ready ← IO.Promise.new
+          set (replaceActive current { dispatch with outputReady := some ready })
+          waitForCredit := some ready.result?
+  return .ok { frames, wakes, waitForCredit }
+
+private def flushProtocolResponsesShared (mutex : Std.Mutex State) (emit : Emit)
+    (submission : Option Submission := none) : Async (Except Status Unit) := do
+  let result ← commitWithFrames mutex emit Reservation.frames
+    (reserveResponses mutex emit submission) (fun r => do for wake in r.wakes do wake)
+  match result with
+  | .error status | .ok (_, .error status) => return .error status
+  | .ok (reservation, .ok ()) =>
+      if let some waiter := reservation.waitForCredit then discard <| Async.ofTask waiter
+      return .ok ()
+
+private def submit (mutex : Std.Mutex State) (emit : Emit) (call : Call)
+    (commands : Array OutboundCommand) (status : Status := Status.ok) : GrpcM Unit :=
+  GrpcM.ofAsyncExcept <| flushProtocolResponsesShared mutex emit (some {
+    call, commands, outcome := if status.isOk then .success else .failure })
+
+private def sendStatus (mutex : Std.Mutex State) (emit : Emit)
+    (call : Call) (status : Status) : GrpcM Unit :=
+  submit mutex emit call #[.headers call.ticket.streamId (terminalHeaders status {} {}) true] status
+
+/-- The first receive of a non-OK stream distinguishes an empty trailers-only
+response from a stream that produced messages before failing. -/
+private def sendStream (mutex : Std.Mutex State) (emit : Emit) (call : Call)
+    (context : RequestContext) (response : ServerStreamingResponse) (gzip : Bool) : GrpcM Unit := do
+  let stream := response.messages
+  let id := call.ticket.streamId
+  let some responseCancel := call.responseCancel
+    | stream.cancel
+      throw (Status.internal "missing response stream owner")
+  responseCancel.set (some (discard <| stream.cancel.runCatching))
+  if ← call.owner.isCancelled then return
+  let mut opened := false
+  let mut drained := false
+  let mut finalStatus := response.status
+  let headers := OutboundCommand.headers id (responseHeaders gzip response.metadata) false
+  if response.status.isOk then
+    submit mutex emit call #[headers]
+    opened := true
+  repeat
+    if ← call.owner.isCancelled then return
+    let next ← GrpcM.ofAsync <| (Registry.clockBracket context.deadline stream.recv?).runCatching
+    match next with
+    | .error status =>
+        finalStatus := status
+        break
+    | .ok none =>
+        drained := true
+        break
+    | .ok (some message) =>
+        unless opened do
+          submit mutex emit call #[headers]
+          opened := true
+        match Message.encode (if gzip then Message.gzipped message else { data := message }) with
+        | .error status =>
+            finalStatus := status
+            break
+        | .ok bytes => submit mutex emit call #[.data id bytes false]
+  let terminal := if opened then Headers.trailers finalStatus response.trailers
+    else terminalHeaders finalStatus response.metadata response.trailers
+  submit mutex emit call #[.headers id terminal true] finalStatus
+  -- EOF alone cannot relinquish the callback. Queued DATA may still be
+  -- discarded by a reset or deadline while the trailers wait for credit.
+  if drained then
+    let completed ← GrpcM.ofIO <| mutex.atomically do
+      let some dispatch := active? (← get) call.ticket | return false
+      return dispatch.lifecycle.phase.sealed && dispatch.lifecycle.phase.reason?.isNone
+    if completed then responseCancel.set none
+
+/-- Return the consumed message's deferred credit to the stream window
+and reserve its WINDOW_UPDATE in the same connection transition. -/
 private def grantProtocolRequestStreamCredit (stateMutex : Std.Mutex State)
-    (emit : Array _root_.Http2.Frame -> IO Unit) (streamId : Nat) : IO (Except Status Unit) := do
-  commitFrames stateMutex emit do
+    (emit : Array _root_.Http2.Frame -> IO Unit) (streamId : Nat) : Async (Except Status Unit) := do
+  commitFramesAsync stateMutex emit do
     let state ← get
     match findActiveRequestStream? state.activeRequestStreams streamId with
     | none => pure (Except.ok #[])
@@ -1672,230 +1164,58 @@ private def protocolCreditingRequestStream (stateMutex : Std.Mutex State)
     cancel := inner.cancel
   }
 
-/-- Publish a single gated handler task for every shape. The gate is
-resolved only after the exact task is visible to reset and shutdown. -/
-private def spawnDispatch (stateMutex : Std.Mutex State)
-    (emit : Array _root_.Http2.Frame → IO Unit) (dispatch : PendingDispatch) :
-    Std.Async.Async (Except Status Unit) := do
-  let authorization := dispatch.authorization
-  let registry := authorization.context.registry
-  let streamId := authorization.context.streamId
-  let deadline := authorization.context.request.deadline
-  let owner := dispatch.owner
-  let cancelled ← IO.mkRef false
-  let registered : IO.Promise (Option (Authorization.Publication authorization)) ← IO.Promise.new
-  let producer? ← match dispatch.body with
-    | some _ => pure none
-    | none =>
-        match ← runGrpcPipe with
-        | .ok producer => pure (some producer)
-        | .error status => return .error status
-  let requestStreamCancel ← IO.mkRef (producer?.map fun producer => (discard <| producer.cancel.run : IO Unit))
-  let responseStreamCancel ← IO.mkRef (none : Option (IO Unit))
-  let input : Registry.Input := match producer? with
-    | none => .body (dispatch.body.getD .empty)
-    | some producer =>
-        let stream := protocolCreditingRequestStream stateMutex emit streamId producer.stream
-        .stream { stream with cancel := ExceptT.mk do
-          stateMutex.atomically do
-            modify fun state => { state with
-              activeRequestStreams := removeActiveRequestStream state.activeRequestStreams streamId }
-          cancelRequestStreamRef requestStreamCancel
-          pure (.ok ()) }
-  let deadlineChild? ← if deadline.isSome then some <$> IO.mkRef (none : Option DeadlineChild)
-    else pure none
-  let deadlineRuntime? ← match deadlineChild? with
-    | none => pure none
-    | some deadlineChild =>
-        let deadlineScheduler? := dispatch.deadlineScheduler
-        pure (some {
-          externalTimer := deadlineScheduler?.isSome,
-          registerTask := fun deadline cancel expire join => do
-            let unregister ← registerDeadlineChild deadlineChild deadlineScheduler?
-              deadline cancel expire join
-            if ← cancelled.get then
-              cancelDeadlineChildRef deadlineChild
-            pure unregister
-        })
-  let registerResponseStream (stream : MessageStream ByteArray) :
-      IO (MessageStream ByteArray) := do
-    let cancel : IO Unit := do
-      discard <| stream.cancel.run
-    responseStreamCancel.set (some cancel)
-    if ← cancelled.get then
-      cancelResponseStreamRef responseStreamCancel
-    pure {
-      stream with
-      cancel := ExceptT.mk do
-        cancelResponseStreamRef responseStreamCancel
-        pure (.ok ())
-    }
-  let finish (outputCommitted : Bool) : Std.Async.Async Unit := do
-    joinDeadlineChildRef? deadlineChild?
-    cancelRequestStreamRef requestStreamCancel
-    stateMutex.atomically do
-      let state ← get
-      let state := {
-        state with
-        activeRequestStreams := removeActiveRequestStream state.activeRequestStreams streamId,
-        activeDispatches := removeActiveDispatchesForStream
-          state.activeDispatches streamId
-      }
-      let state :=
-        if outputCommitted then
-          state
-        else
-          { state with pendingResponses :=
-              removePendingResponsesForStream state.pendingResponses streamId }
-      let state := { state with streams := removeStream state.streams streamId }
-      set state
-  let gzip := registry.enableResponseCompression && dispatch.preflight.clientAcceptsGzip
-  let execute (admission : Authorization.Admission authorization) : Std.Async.Async (Except Status Unit) := do
-    let invocation : Authorization.Invocation := {
-      committed := authorization, admission, input, preflight := dispatch.preflight }
-    let result ← Registry.runPhase owner deadline invocation.run deadlineRuntime? Registry.Response.cancel
-    match result with
-    | .error status => emitUnaryResponseShared stateMutex emit streamId { status }
-    | .ok (.unary response) => emitUnaryResponseShared stateMutex emit streamId response gzip
-    | .ok (.streaming response) =>
-        let messages ← registerResponseStream response.messages
-        emitStreamingResponseShared registry stateMutex emit streamId
-          { response with messages } gzip owner deadline deadlineRuntime?
-  let task ← Std.Async.Async.toIO <| Authorization.runGated authorization registered cancelled fun admission => do
-    let result ← try execute admission catch error => pure (.error (Status.ofIOError error))
-    match result with
-    | .ok () => finish true
-    | .error _ =>
-        discard <| owner.cancelWith .cancelled
-        cancelResponseStreamRef responseStreamCancel
-        finish false
-        abortStreamSharedUnlessCancelled cancelled stateMutex emit streamId .internalError
-  let published ← stateMutex.atomically do
+/-- Drop the pending queue and reserve any stream-local failure before
+releasing ownership. A rejection after partial DATA can only reset. -/
+private def abortCall (mutex : Std.Mutex State) (emit : Emit) (ticket : CallLifecycle.Ticket)
+    (rejection : Option Status := none) : Async (Except Status Unit) := do
+  let commit : Std.AtomicT State IO (Except Status (Frames × IO Unit)) := do
     let state ← get
-    let ownsPublication := containsStreamId state.pendingDispatchPublications streamId
-    let state := { state with
-      streams := removeStream state.streams streamId
-      pendingDispatchPublications := removeStreamId state.pendingDispatchPublications streamId
-    }
-    match Authorization.publication? authorization state.closing ownsPublication with
-    | none =>
-        set state
-        pure none
-    | some publication =>
-        let activeDispatch : ActiveDispatch := {
-          streamId, owner, task, cancelled, requestStreamCancel, responseStreamCancel,
-          deadlineChild := deadlineChild?
-        }
-        let activeRequestStreams := match producer? with
-          | none => state.activeRequestStreams
-          | some producer =>
-              if dispatch.closeImmediately then state.activeRequestStreams
-              else state.activeRequestStreams.push {
-                streamId, producer, usesGzip := dispatch.preflight.requestUsesGzip }
-        set { state with
-          activeDispatches := state.activeDispatches.push activeDispatch,
-          activeRequestStreams }
-        pure (some publication)
-  registered.resolve published
-  unless published.isSome do
-    try Std.Async.Async.ofAsyncTask task catch _ => pure ()
-    cancelRequestStreamRef requestStreamCancel
-    return .ok ()
-  if dispatch.closeImmediately then
-    if let some producer := producer? then return ← producer.close.run
-  pure (.ok ())
+    let some dispatch := active? state ticket | return .ok (#[], pure ())
+    if dispatch.lifecycle.phase.sealed then return .ok (#[], pure ())
+    if !state.closing && dispatch.lifecycle.expiredAt (← MonoInstantNs.now) then
+      return .ok (#[], ← fenceLocked mutex emit ticket .deadline)
+    let id := ticket.streamId
+    let mut commands := #[]
+    if !state.closing && !protocolStreamClosed state id then
+      if let some status := rejection then
+        let partialMessage := dispatch.lifecycle.phase == .active .inMessage
+        unless partialMessage do
+          let fields := if dispatch.lifecycle.phase == .active .unopened then
+              terminalHeaders status {} {} else Headers.trailers status
+          commands := commands.push (OutboundCommand.headers id fields true)
+      commands := commands.push (.reset id (if rejection.isSome then .enhanceYourCalm else .internalError))
+    let wake ← fenceLocked mutex emit ticket .cancelled
+    match reserveControl (← get) commands with
+    | .ok (next, frames) =>
+        set next
+        return .ok (frames, wake)
+    | .error _ => return .ok (#[], wake)
+  match ← commitWithFrames mutex emit Prod.fst commit Prod.snd with
+  | .error status => return .error status
+  | .ok (_, sent) => return sent
 
-private def signalPending (streams : Array StreamState) (reason : CancellationReason) : IO Unit := do
-  for stream in streams do
-    if let some owner := stream.owner then discard <| owner.cancelWith reason
+private structure SharedFrameResult where
+  requestFeeds : Array RequestStreamFeed := #[]
+  body : Option (IO.Promise (Option ByteArray) × ByteArray) := none
+  rejection : Option (CallLifecycle.Ticket × Status) := none
 
-def signalCancelActiveShared (stateMutex : Std.Mutex State)
-    (reason : CancellationReason := .disconnected) : IO Unit := do
-  let (dispatches, authorizations, streams) ← stateMutex.atomically do
-    let state ← get
-    for dispatch in state.activeDispatches do
-      dispatch.cancelled.set true
-    for authorization in state.activeAuthorizations do
-      authorization.cancelled.set true
-    set { state with closing := true }
-    pure (state.activeDispatches, state.activeAuthorizations, state.streams)
-  -- This entry point is safe for shutdown/error callbacks: it never enters
-  -- arbitrary MessageStream.cancel IO and never waits for a handler.
-  signalPending streams reason
-  signalAuthorizations authorizations reason
-  signalDispatches dispatches reason
+private def protocolDispatchForStream (state : State) (streamId : Nat) :
+    Except Status (State × SharedFrameResult) := do
+  let some stream := findStream? state.streams streamId | return (state, {})
+  if stream.authorization.isNone || !stream.peerEnded then return (state, {})
+  let some ticket := stream.authorizationTicket
+    | throw (Status.internal "authorized request lost its ticket")
+  let some dispatch := active? state ⟨streamId, ticket⟩ | return (state, {})
+  let some body := dispatch.call.body
+    | throw (Status.internal "authorized request lost its body gate")
+  return ({ state with streams := removeStream state.streams streamId },
+    { body := some (body, stream.body) })
 
-def cancelActiveSharedOwned (stateMutex : Std.Mutex State)
-    (reason : CancellationReason := .disconnected) : Std.Async.Async State := do
-  let (state, dispatches, authorizations, requestStreams, scheduler?, streams) ← stateMutex.atomically do
-    let state ← get
-    let dispatches := state.activeDispatches
-    let authorizations := state.activeAuthorizations
-    let requestStreams := state.activeRequestStreams
-    let streams := state.streams
-    let scheduler? := state.deadlineScheduler
-    for dispatch in dispatches do
-      dispatch.cancelled.set true
-    for authorization in authorizations do
-      authorization.cancelled.set true
-    let state := {
-      state with
-      closing := true,
-      streams := #[],
-      activeRequestStreams := #[],
-      activeDispatches := #[],
-      activeAuthorizations := #[],
-      pendingDispatchPublications := #[],
-      pendingResponses := #[],
-      deadlineScheduler := none
-    }
-    set state
-    pure (state, dispatches, authorizations, requestStreams, scheduler?, streams)
-  -- Wake every deadline/authorization race before joining any arbitrary user
-  -- callback.  A callback may be uncooperative, but no other owned phase is
-  -- left waiting merely because it was signalled later in the loop.
-  signalPending streams reason
-  signalAuthorizations authorizations reason
-  signalDispatches dispatches reason
-  -- The scheduler is infrastructure, not arbitrary user IO. Retire it after
-  -- every child has been signalled but before joining callbacks that may be
-  -- uncooperative, so teardown never leaks the shared timer task.
-  match scheduler? with
-  | none => pure ()
-  | some scheduler => scheduler.shutdown
-  finishDispatchCancellationOwned dispatches
-  finishAuthorizationCancellationOwned authorizations
-  -- Streaming dispatches own their producer cancellation through
-  -- requestStreamCancel. Retain ownership for any defensive orphan as well.
-  for requestStream in requestStreams do
-    unless dispatches.any (fun dispatch => dispatch.streamId == requestStream.streamId) do
-      discard <| requestStream.producer.cancel.run
-  pure state
-
-private def finishSharedFrameResult (stateMutex : Std.Mutex State)
-    (emit : Array _root_.Http2.Frame -> IO Unit) (result : SharedFrameResult)
-    (emitResult : Except Status Unit := .ok ()) :
-    Std.Async.Async (Except Status Unit) := do
-  -- Always join cleanup, even if the transport failed while publishing
-  -- the rejection. Cancellation flags were set under the state mutex.
-  if let some owner := result.cancelOwner then discard <| owner.cancelWith result.cancelReason
-  signalAuthorizations result.cancelAuthorizations result.cancelReason
-  signalDispatches result.cancelDispatches result.cancelReason
-  finishDispatchCancellationOwned result.cancelDispatches
-  -- Authorization retains a single original owner from prepare through
-  -- retire. A concurrent reset only signals that owner: stealing its join
-  -- handle here could let the original owner retire the active marker while
-  -- this task was still waiting on an uncooperative child.
-  match emitResult with
-  | .error status => pure (.error status)
-  | .ok () =>
-      for feed in result.requestFeeds do
-        match ← feedRequestStream feed with
-        | .ok () => pure ()
-        | .error status => return .error status
-      match result.dispatch with
-      | some dispatch => spawnDispatch stateMutex emit dispatch
-      | none => pure (.ok ())
+private def rejectRequest (state : State) (streamId : Nat) (status : Status) :
+    Except Status (State × SharedFrameResult) := do
+  let some dispatch := state.activeDispatches.find? (·.streamId == streamId)
+    | return (state, {})
+  return (state, { rejection := some (dispatch.call.ticket, status) })
 
 private def aggregateRequestWireLimit (registry : Registry) : Nat :=
   retainedDecodedRequestLimit registry
@@ -1906,42 +1226,6 @@ private def retainedDecodedMessageBytes (registry : Registry) (usesGzip : Bool)
     let message ← Message.decompress usesGzip
       (registry.maxReceiveMessageSize.getD Message.defaultMaxDecompressedSize) message
     pure (total + Message.prefixLength + message.data.size)
-
-private def rejectAggregateRequest (state : State) (streamId : Nat) (status : Status) :
-    Except Status (State × SharedFrameResult) := do
-  let commands ← unaryResponseCommands streamId {
-    status := status
-    data := ByteArray.empty
-  }
-  let cancelOwner := (findStream? state.streams streamId).bind (·.owner)
-  let (state, emitted) ← queueResponses
-    { state with streams := removeStream state.streams streamId }
-    (commands.push (.reset streamId .enhanceYourCalm))
-  pure (state, { emitted, cancelOwner })
-
-private def rejectActiveRequest (state : State) (streamId : Nat) (status : Status) :
-    Except Status (State × SharedFrameResult) := do
-  -- An incremental handler may already have sent the initial response headers.
-  -- Its rejection must then be trailers, without a second :status pseudo-header.
-  let sentHeaders := (_root_.Http2.Connection.stream? state.protocol streamId)
-    |>.any (fun stream => stream.sentHeaders)
-  let commands ← if sentHeaders then
-      pure #[.headers streamId (Headers.trailers status) true]
-    else
-      unaryResponseCommands streamId { status := status, data := ByteArray.empty }
-  let dispatches := activeDispatchesForStream state.activeDispatches streamId
-  let base := {
-    state with
-    streams := removeStream state.streams streamId,
-    activeRequestStreams := removeActiveRequestStream state.activeRequestStreams streamId,
-    activeDispatches := removeActiveDispatchesForStream state.activeDispatches streamId,
-    pendingDispatchPublications := removeStreamId state.pendingDispatchPublications streamId,
-    pendingResponses := removePendingResponsesForStream state.pendingResponses streamId
-  }
-  -- A reset must follow the rejection even if an earlier response batch is
-  -- still awaiting writer admission.
-  let (state, emitted) ← queueResponses base (commands.push (.reset streamId .enhanceYourCalm))
-  pure (state, { emitted, cancelDispatches := dispatches })
 
 private def completeProtocolRequest (state : State) (streamId : Nat) :
     Except Status (State × SharedFrameResult) := do
@@ -1970,7 +1254,7 @@ private def processProtocolDataEvent (registry : Registry) (state : State)
       match decodeActiveRequestBytes registry active bytes endStream with
       | .error status =>
           if status.code == .resourceExhausted then
-            rejectActiveRequest state streamId status
+            rejectRequest state streamId status
           else
             let state := {
               state with
@@ -1996,14 +1280,24 @@ private def processProtocolDataEvent (registry : Registry) (state : State)
       match findStream? state.streams streamId with
       | none => pure (state, {})
       | some stream =>
+          -- Before authorization only retain raw bytes, bounded by one
+          -- configured receive window. Do not decode or grant stream credit.
+          if stream.authorization.isNone then
+            let limit := aggregateRequestWireLimit registry + 65536
+            if stream.body.size + bytes.size > limit then
+              return ← rejectRequest state streamId
+                (Status.resourceExhausted "gRPC pending authorization buffer limit exceeded")
+            let stream := { stream with
+              body := stream.body.append bytes, peerEnded := stream.peerEnded || endStream }
+            return ({ state with streams := replaceStream state.streams stream }, {})
           let limit := aggregateRequestWireLimit registry
           if stream.body.size + bytes.size > limit then
-            rejectAggregateRequest state streamId <| Status.resourceExhausted
+            rejectRequest state streamId <| Status.resourceExhausted
               s!"gRPC aggregate request exceeds configured wire buffer limit {limit}"
           else
             match Message.decodeChunkWithLimit registry.maxReceiveMessageSize
                 stream.decodeState bytes with
-            | .error status => rejectAggregateRequest state streamId status
+            | .error status => rejectRequest state streamId status
             | .ok decoded =>
                 let preflight ← match stream.requestPreflight with
                   | some preflight => pure preflight
@@ -2011,13 +1305,13 @@ private def processProtocolDataEvent (registry : Registry) (state : State)
                       "request DATA arrived before gRPC header preflight completed")
                 match retainedDecodedMessageBytes registry preflight.requestUsesGzip
                     decoded.messages with
-                | .error status => rejectAggregateRequest state streamId status
+                | .error status => rejectRequest state streamId status
                 | .ok addedDecodedBytes =>
                     let retainedDecodedBytes :=
                       stream.retainedDecodedBytes + addedDecodedBytes
                     let decodedLimit := retainedDecodedRequestLimit registry
                     if retainedDecodedBytes > decodedLimit then
-                      rejectAggregateRequest state streamId <| Status.resourceExhausted
+                      rejectRequest state streamId <| Status.resourceExhausted
                         s!"gRPC aggregate request exceeds retained decoded-byte limit {decodedLimit}"
                     else
                       let stream := {
@@ -2033,113 +1327,298 @@ private def processProtocolDataEvent (registry : Registry) (state : State)
                       else
                         pure (state, {})
 
-private def cancelProtocolStream (state : State) (streamId : Nat) (message : String) :
-    State × SharedFrameResult :=
-  let dispatches := activeDispatchesForStream state.activeDispatches streamId
-  let authorizations := activeAuthorizationsForStream state.activeAuthorizations streamId
-  let feed := (findActiveRequestStream? state.activeRequestStreams streamId).map fun active =>
-    ({ producer := active.producer,
-       error := some (Status.cancelled message) } : RequestStreamFeed)
-  ({
-    state with
-    streams := removeStream state.streams streamId,
-    activeRequestStreams := removeActiveRequestStream state.activeRequestStreams streamId,
-    activeDispatches := removeActiveDispatchesForStream state.activeDispatches streamId,
-    activeAuthorizations := removeActiveAuthorizationsForStream state.activeAuthorizations streamId,
-    pendingDispatchPublications := removeStreamId state.pendingDispatchPublications streamId,
-    pendingResponses := removePendingResponsesForStream state.pendingResponses streamId
-  }, {
-    requestFeeds := feed.map (#[·]) |>.getD #[],
-    cancelDispatches := dispatches,
-    cancelOwner := (findStream? state.streams streamId).bind (·.owner),
-    cancelReason := .peerReset,
-    cancelAuthorizations := authorizations
-  })
+private def deliver (mutex : Std.Mutex State) (emit : Emit) (result : SharedFrameResult) :
+    Async (Except Status Unit) := do
+  if let some (ticket, status) := result.rejection then
+    return ← abortCall mutex emit ticket (some status)
+  if let some (gate, bytes) := result.body then gate.resolve (some bytes)
+  for feed in result.requestFeeds do
+    for message in feed.messages do
+      if let .error _ ← (feed.producer.send message).runCatching then
+        -- A reset, deadline or early response can withdraw this input after
+        -- the DATA event was committed. Such a failure is stream-local.
+        break
+    if let some status := feed.error then
+      discard <| (feed.producer.fail status).runCatching
+    else if feed.close then
+      discard <| feed.producer.close.runCatching
+  return .ok ()
 
-private def processProtocolHeaderEvent (registry : Registry) (stateMutex : Std.Mutex State)
-    (emit : Array _root_.Http2.Frame -> IO Unit) (streamId : Nat)
-    (metadata : _root_.Http2.Headers) (endStream trailers : Bool) (receivedAt : MonoInstantNs) :
-    Std.Async.Async (Except Status Unit) := do
-  let prepared ← commitWithFrames stateMutex emit SharedFrameResult.emitted do
+private def processInput (mutex : Std.Mutex State) (emit : Emit) (id : Nat)
+    (process : State → Except Status (State × SharedFrameResult)) : Async (Except Status Unit) := do
+  let result ← mutex.atomically (m := IO) do
     let state ← get
-    if state.closing || protocolStreamClosed state streamId then
-      pure (Except.ok ({} : SharedFrameResult))
-    else if trailers then
-      match completeProtocolRequest state streamId with
-      | .error status => pure (Except.error status)
-      | .ok (state, result) =>
-          set state
-          pure (Except.ok result)
+    if state.closing || protocolStreamClosed state id then return Except.ok {}
+    match process state with
+    | .error status => return Except.error status
+    | .ok (next, result) => set next; return Except.ok result
+  match result with
+  | .error status => return .error status
+  | .ok result => deliver mutex emit result
+
+private structure Ready where
+  committed : Authorization.Committed
+  publication : Authorization.Publication committed
+  messages : Option (MessageStream ByteArray)
+
+private def selectHandler {registry : Registry} {entry : MethodEntry} {request : RequestContext}
+    (result : Except Status (Registry.Authorization.Decision registry entry request)) :
+    Except Status (Registry.Authorization.Acceptance registry entry request) :=
+  match result with
+  | .error status | .ok ⟨.reject status, _⟩ => .error status
+  | .ok ⟨.accept handler, accepted⟩ => .ok ⟨handler, accepted⟩
+
+private def incremental : RpcShape → Bool
+  | .clientStreaming | .bidirectionalStreaming => true
+  | .unary | .serverStreaming => false
+
+/-- Install the incremental input or the body gate at authorization commit.
+The exact task is already published. The pre-authorization prefix goes
+through the same framing, decompression and retained-byte checks as live
+DATA. Preserve FIFO by admitting that prefix before publishing a producer. -/
+private def commitAuthorization (mutex : Std.Mutex State) (emit : Emit) (call : Call)
+    (ctx : Authorization.Context) (preflight : Headers.RequestPreflight)
+    (accepted : Registry.Authorization.Acceptance ctx.registry ctx.entry ctx.request) :
+    GrpcM Ready := do
+  ctx.request.checkActive
+  let id := ctx.streamId
+  let producer? ← if incremental ctx.entry.shape then
+      some <$> ctx.request.pipe (α := ByteArray) none
+    else pure none
+  let messages := producer?.map fun producer =>
+    let input := protocolCreditingRequestStream mutex emit id producer.stream
+    { input with cancel := GrpcM.ofAsync (cancelOnce call.requestCancel) }
+  if let some producer := producer? then
+    let some requestCancel := call.requestCancel
+      | throw (Status.internal "missing request stream owner")
+    requestCancel.set (some (do
+      mutex.atomically (m := IO) do
+        modify fun state => { state with
+          activeRequestStreams := removeActiveRequestStream state.activeRequestStreams id }
+      discard <| producer.cancel.runCatching))
+  let stopped := Status.cancelled "request authorization cancelled"
+  let result ← GrpcM.ofIO <| mutex.atomically do
+    let state ← get
+    let some stream := findStream? state.streams id | return Except.error stopped
+    let owned := (active? state call.ticket).isSome
+    let observation : Authorization.CommitObservation := {
+      closing := state.closing, owned, cancelled := ← call.owner.isCancelled
+      streamTicket := stream.authorizationTicket, metadata := stream.requestMetadata }
+    let some committed := Authorization.commit? ctx accepted observation | return Except.error stopped
+    let some publication := Authorization.publication? committed state.closing owned
+      | return Except.error stopped
+    if let some deadline := ctx.request.deadline then
+      if deadline.expiredAt (← MonoInstantNs.now) then return Except.error Deadline.exceededStatus
+    let ready : Ready := { committed, publication, messages }
+    let mut updated := state
+    let mut pending : SharedFrameResult := {}
+    let mut wakes : Array (BaseIO Unit) := #[]
+    if let some producer := producer? then
+      let active : ActiveRequestStream := { streamId := id, producer, usesGzip := preflight.requestUsesGzip }
+      updated := { updated with
+        streams := removeStream updated.streams id
+        activeRequestStreams := updated.activeRequestStreams.push active }
+    else if call.body.isSome then
+      updated := { updated with
+        streams := replaceStream updated.streams { stream with body := .empty, peerEnded := false, authorization := some committed } }
     else
-      match ← prepareProtocolAuthorization registry state streamId metadata endStream receivedAt with
-      | .error status => pure (Except.error status)
-      | .ok (state, result) =>
-          set state
-          pure (Except.ok result)
-  match prepared with
-  | .error status => pure (.error status)
-  | .ok (result, outcome) =>
-      match result.pendingAuthorization with
-      | none =>
-          if trailers then reconcileCurrentPendingBodyDeadline stateMutex emit streamId
-          finishSharedFrameResult stateMutex emit result outcome
-      | some authorization =>
-          let outcome ← try
-            let decision ← runPendingAuthorization registry authorization
-            match ← commitProtocolAuthorization stateMutex emit authorization decision with
-            | .error status => pure (.error status)
-            | .ok (resolved, sent) =>
-                reconcileCurrentPendingBodyDeadline stateMutex emit authorization.streamId
-                finishSharedFrameResult stateMutex emit resolved sent
-          catch error =>
-            cancelDeadlineChildRef authorization.active.deadlineChild
-            pure (.error (Status.ofIOError error))
-          try joinDeadlineChildRef authorization.active.deadlineChild catch _ => pure ()
-          retirePendingAuthorization stateMutex authorization
-          pure outcome
+      updated := { updated with streams := removeStream updated.streams id }
+    if !stream.body.isEmpty || stream.peerEnded then
+      match processProtocolDataEvent ctx.registry updated id stream.body stream.peerEnded with
+      | .error status => return Except.error status
+      | .ok (next, result) =>
+          updated := next
+          pending := result
+          -- This producer is fresh, unbounded by item count and private
+          -- until commit. Its byte budget is the HTTP/2 receive window.
+          for feed in result.requestFeeds do
+            for item in feed.messages do
+              let (admitted, wake) ← feed.producer.trySendDeferred item
+              wakes := wakes.push wake
+              unless admitted matches .ok true do
+                pending := { pending with
+                  rejection := some (call.ticket, Status.internal "unable to stage authorized DATA") }
+                break
+          pending := { pending with requestFeeds := result.requestFeeds.map fun f => { f with messages := #[] } }
+    set updated
+    return Except.ok (ready, pending, wakes)
+  let (ready, pending, wakes) ← GrpcM.ofExcept result
+  for wake in wakes do wake
+  GrpcM.ofAsyncExcept (deliver mutex emit pending)
+  ctx.request.checkActive
+  return ready
+
+private inductive Launch where
+  | inlineResult (result : Except Status Ready)
+  | effectful
+  deriving Nonempty
+
+private def authorizeEffectful (mutex : Std.Mutex State) (emit : Emit) (call : Call)
+    (ctx : Authorization.Context) (preflight : Headers.RequestPreflight) : GrpcM Ready := do
+  ctx.request.checkActive
+  let decision ← Registry.clockBracket ctx.request.deadline
+    (ctx.registry.authorizeRequestHeadersCertified ctx.entry ctx.request)
+  let accepted ← GrpcM.ofExcept (selectHandler (.ok decision))
+  commitAuthorization mutex emit call ctx preflight accepted
+
+private def runInvocation (mutex : Std.Mutex State) (emit : Emit) (call : Call)
+    (invocation : Authorization.Invocation) : GrpcM Unit := do
+  let ctx := invocation.committed.context
+  let gzip := ctx.registry.enableResponseCompression && invocation.preflight.clientAcceptsGzip
+  match ← GrpcM.ofAsync invocation.run.runCatching with
+  | .error status => sendStatus mutex emit call status
+  | .ok (.unary response) =>
+      let commands ← GrpcM.ofExcept (unaryResponseCommands ctx.streamId response gzip)
+      submit mutex emit call commands response.status
+  | .ok (.streaming response) =>
+      sendStream mutex emit call ctx.request response gzip
+
+private def executeCall (mutex : Std.Mutex State) (emit : Emit) (call : Call)
+    (ctx : Authorization.Context) (preflight : Headers.RequestPreflight) (launch : Launch) :
+    GrpcM Unit := do
+  let prepared ← match launch with
+    | .inlineResult result => pure result
+    | .effectful => GrpcM.ofAsync (authorizeEffectful mutex emit call ctx preflight).runCatching
+  let ready ← match prepared with
+    | .error status => return ← sendStatus mutex emit call status
+    | .ok ready => pure ready
+  let input ← match ready.messages, call.body with
+    | some messages, _ => pure (Registry.Input.stream messages)
+    | none, none => pure (.body .empty)
+    | none, some gate =>
+        let some bytes ← GrpcM.awaitPromise gate | return
+        pure (.body bytes)
+  GrpcM.ofAsync <| Authorization.runGated ready.committed ready.publication fun admission => do
+    let invocation : Authorization.Invocation := {
+      committed := ready.committed, admission, preflight, input }
+    if let .error _ ← (runInvocation mutex emit call invocation).runCatching then
+      discard <| abortCall mutex emit call.ticket
+
+/-- The sole logical call task. No handler supervisor, task cancellation,
+per-receive timer or IO.wait is needed. Admission and cleanup belong to the
+same task unless an external fence has already taken ownership. -/
+private def runCall (mutex : Std.Mutex State) (emit : Emit) (call : Call)
+    (ctx : Authorization.Context) (preflight : Headers.RequestPreflight)
+    (gate : Task (Option Launch)) : Async Unit := do
+  try
+    match ← Async.ofTask gate with
+    | none => discard <| abortCall mutex emit call.ticket
+    | some launch =>
+        if let .error _ ← (executeCall mutex emit call ctx preflight launch).runCatching then
+          discard <| abortCall mutex emit call.ticket
+  finally
+    call.releaseTimer
+    if call.requestCancel.isSome || call.responseCancel.isSome then
+      -- An external winner owns both callbacks, including late registrations.
+      -- A self-settled ticket can no longer be fenced during local cleanup.
+      let owns ← mutex.atomically (m := IO) do
+        return (active? (← get) call.ticket).any (·.lifecycle.phase.sealed)
+      if owns then call.cancelStreams
+    mutex.atomically (m := IO) do
+      let state ← get
+      if let some dispatch := active? state call.ticket then
+        let (_, action) := advance dispatch (← MonoInstantNs.now) .returned
+        if action == .release then
+          set (clearStream (removeActive state call.ticket) ctx.streamId)
+
+private def rejectHeaders (mutex : Std.Mutex State) (emit : Emit) (id : Nat)
+    (status : Status) : Async (Except Status Unit) :=
+  sendControl mutex emit #[.headers id (terminalHeaders status {} {}) true]
+
+/-- Publish first, then release the task. Pure authorization commits inline
+at END_HEADERS, without an authorization task or a staged DATA round trip.
+Effectful authorization uses the call task itself and never parks the reader. -/
+private def startCall (mutex : Std.Mutex State) (emit : Emit)
+    (registry : Registry) (id : Nat) (entry : MethodEntry)
+    (preflight : Headers.RequestPreflight) (metadata : _root_.Http2.Headers)
+    (endStream : Bool) (receivedAt : MonoInstantNs) : Async (Except Status Unit) := do
+  let deadline ← Deadline.fromTimeoutAt? preflight.timeout (some receivedAt)
+  let owner ← Cancellation.create
+  let request : RequestContext := {
+    method := preflight.method, metadata, timeout := preflight.timeout, deadline
+    cancellation := owner.signal }
+  let rejectExpired : Async (Except Status Unit) := do
+    discard <| owner.cancelWith .deadline
+    rejectHeaders mutex emit id Deadline.exceededStatus
+  if let some limit := deadline then
+    if limit.expiredAt (← MonoInstantNs.now) then return ← rejectExpired
+  let decision := (registry.authorizePure? entry request).map selectHandler
+  if let some (.error status) := decision then
+    if let some limit := deadline then
+      if limit.expiredAt (← MonoInstantNs.now) then return ← rejectExpired
+    return ← rejectHeaders mutex emit id status
+  let gate ← IO.Promise.new
+  let published ← mutex.atomically (m := IO) do
+    let state ← get
+    if state.closing || protocolStreamClosed state id then return Except.ok none
+    let ticket : CallLifecycle.Ticket := ⟨id, state.nextAuthorizationTicket⟩
+    let step := CallLifecycle.step (CallLifecycle.initial ticket deadline)
+      { ticket, now := ← MonoInstantNs.now, command := .activate }
+    unless step.action == .admit do return Except.error ()
+    let scheduler ← if deadline.isSome && state.deadlineScheduler.isNone then
+        some <$> DeadlineScheduler.new else pure state.deadlineScheduler
+    let streaming := entry.shape == .serverStreaming || entry.shape == .bidirectionalStreaming
+    let call : Call := {
+      ticket, owner, release := ← (if deadline.isSome then some <$> IO.mkRef none else pure none)
+      requestCancel := ← (if incremental entry.shape then some <$> IO.mkRef none else pure none)
+      responseCancel := ← (if streaming then some <$> IO.mkRef none else pure none)
+      body := ← (if endStream || incremental entry.shape then pure none else some <$> IO.Promise.new) }
+    let stream : StreamState := {
+      streamId := id, authorizationTicket := some ticket.generation, peerEnded := endStream
+      requestMetadata := some metadata, requestPreflight := some preflight
+      endHeadersReceivedAt := some receivedAt, deadline }
+    let ctx : Authorization.Context := ⟨id, ticket.generation, registry, entry, request⟩
+    let task ← Async.toIO (runCall mutex emit call ctx preflight gate.result?)
+    let dispatch : ActiveDispatch := { call, lifecycle := step.state, task }
+    set { state with
+      deadlineScheduler := scheduler, streams := replaceStream state.streams stream
+      activeDispatches := state.activeDispatches.push dispatch
+      nextAuthorizationTicket := ticket.generation + 1
+      callTasksStarted := state.callTasksStarted + 1 }
+    return Except.ok (some (call, scheduler, ctx.ticket))
+  let (call, scheduler, generation) ← match published with
+    | .error _ => return ← rejectExpired
+    | .ok none => return .ok ()
+    | .ok (some publication) => pure publication
+  try
+    if let (some deadline, some scheduler, some ref) := (deadline, scheduler, call.release) then
+      let release ← scheduler.register deadline
+        (fence mutex emit call.ticket .deadline) (fence mutex emit call.ticket .disconnected)
+      ref.set (some release)
+      -- Shutdown or a very short deadline can race registration.
+      if ← owner.isCancelled then call.releaseTimer
+    match decision with
+    | some (.ok accepted) =>
+        let ctx : Authorization.Context := ⟨id, generation, registry, entry, request⟩
+        let result ← (commitAuthorization mutex emit call ctx preflight accepted).runCatching
+        gate.resolve (.inlineResult result)
+    | some (.error status) => gate.resolve (.inlineResult (.error status))
+    | none => gate.resolve .effectful
+    return .ok ()
+  catch error =>
+    gate.resolve (.inlineResult (.error (Status.ofIOError error)))
+    return .error (Status.ofIOError error)
 
 private def processProtocolEventShared (registry : Registry) (stateMutex : Std.Mutex State)
-    (emit : Array _root_.Http2.Frame -> IO Unit) (receivedAt : MonoInstantNs) :
-    _root_.Http2.Connection.Event → Std.Async.Async (Except Status Unit)
-  | .headers streamId metadata endStream trailers =>
-      processProtocolHeaderEvent registry stateMutex emit streamId metadata endStream trailers receivedAt
-  | .data streamId bytes endStream => do
-      let result ← commitWithFrames stateMutex emit SharedFrameResult.emitted do
-        let state ← get
-        if state.closing || protocolStreamClosed state streamId then
-          pure (Except.ok ({} : SharedFrameResult))
-        else
-          match processProtocolDataEvent registry state streamId bytes endStream with
-          | .error status => pure (Except.error status)
-          | .ok (state, result) =>
-              for dispatch in result.cancelDispatches do dispatch.cancelled.set true
-              set state
-              pure (Except.ok result)
-      match result with
-      | .error status => pure (.error status)
-      | .ok (result, outcome) => do
-          reconcileCurrentPendingBodyDeadline stateMutex emit streamId
-          finishSharedFrameResult stateMutex emit result outcome
-  | .reset streamId _ => do
-      let result ← stateMutex.atomically do
-        let state ← get
-        let (state, result) := cancelProtocolStream state streamId "request stream reset by peer"
-        for dispatch in result.cancelDispatches do dispatch.cancelled.set true
-        for authorization in result.cancelAuthorizations do authorization.cancelled.set true
-        set state
-        pure result
-      reconcileCurrentPendingBodyDeadline stateMutex emit streamId
-      finishSharedFrameResult stateMutex emit result
-  | .streamError streamId _ message => do
-      let result ← stateMutex.atomically do
-        let state ← get
-        let (state, result) := cancelProtocolStream state streamId message
-        for dispatch in result.cancelDispatches do dispatch.cancelled.set true
-        for authorization in result.cancelAuthorizations do authorization.cancelled.set true
-        set state
-        pure result
-      reconcileCurrentPendingBodyDeadline stateMutex emit streamId
-      finishSharedFrameResult stateMutex emit result
+    (emit : Emit) (receivedAt : MonoInstantNs) :
+    _root_.Http2.Connection.Event → Async (Except Status Unit)
+  | .headers streamId metadata endStream trailers => do
+      if trailers then
+        return ← processInput stateMutex emit streamId (fun s => completeProtocolRequest s streamId)
+      if ← stateMutex.atomically (m := IO) do
+          let s ← get
+          return s.closing || protocolStreamClosed s streamId
+        then return .ok ()
+      match Transport.preflightRequest registry metadata with
+      | .rejectHttp code => sendControl stateMutex emit (httpStatusCommands streamId code)
+      | .rejectGrpc status => rejectHeaders stateMutex emit streamId status
+      | .accept entry preflight =>
+          startCall stateMutex emit registry streamId entry preflight metadata endStream receivedAt
+  | .data streamId bytes endStream =>
+      processInput stateMutex emit streamId fun state =>
+        processProtocolDataEvent registry state streamId bytes endStream
+  -- The reset has already fenced its ticket in the protocol transition.
+  | .reset .. | .streamError .. => pure (.ok ())
   | .pingAcknowledged payload => do
       stateMutex.atomically do
         modify fun state =>
@@ -2152,25 +1631,24 @@ private def processProtocolEventShared (registry : Registry) (stateMutex : Std.M
   | .settingsChanged _ | .settingsAcknowledged | .goAway _ _ _ | .priority _ =>
       pure (.ok ())
 
-private def flushProtocolResponsesShared (stateMutex : Std.Mutex State)
-    (emit : Array _root_.Http2.Frame -> IO Unit) : IO (Except Status Unit) := do
-  commitFrames stateMutex emit do
-    let state ← get
-    if state.closing then return .ok #[]
-    match flushResponses state with
-    | .error status => pure (Except.error status)
-    | .ok (state, frames) =>
-        set state
-        pure (Except.ok frames)
+
+/-- Publish peer settings and reset fences atomically with the protocol
+transition. A later reset in the same chunk already supersedes earlier DATA.
+Only detached signals run after unlock, before waiting on writer admission. -/
+private structure Processed where
+  frames : Frames := #[]
+  events : Array _root_.Http2.Connection.Event := #[]
+  terminalError? : Option _root_.Http2.Error := none
+  wakes : Array (IO Unit) := #[]
 
 def processBytesSharedWithOwned (registry : Registry) (stateMutex : Std.Mutex State)
     (chunk : ByteArray)
     (emit : Array _root_.Http2.Frame -> IO Unit) : Std.Async.Async (Except ProcessError Unit) := do
   let receivedAt ← MonoInstantNs.now
-  let processed ← commitWithFrames stateMutex emit Prod.fst do
+  let commit : Std.AtomicT State IO (Except ProcessError Processed) := do
     let state ← get
     if state.closing then
-      pure (Except.ok (#[], #[], none))
+      pure (Except.ok {})
     else
       match _root_.Http2.Connection.processBytes state.protocol chunk with
       | .error error => pure (Except.error (ProcessError.http2 error))
@@ -2185,10 +1663,23 @@ def processBytesSharedWithOwned (registry : Registry) (stateMutex : Std.Mutex St
               result.state.hpackEncode result.state.peerSettings.headerTableSize
           }
           set { state with protocol := protocol }
-          pure (Except.ok (result.outbound, result.events, result.error?))
+          let mut wakes := #[]
+          for event in result.events do
+            match event with
+            | .reset id _ | .streamError id _ _ =>
+                let current ← get
+                if let some dispatch := current.activeDispatches.find? (·.streamId == id) then
+                  wakes := wakes.push (← fenceLocked stateMutex emit dispatch.call.ticket .peerReset)
+                else if let some retiring := current.retiringCalls.find? (·.dispatch.streamId == id) then
+                  discard <| fenceLocked stateMutex emit retiring.dispatch.call.ticket .peerReset
+                modify fun s => clearStream s id
+            | _ => pure ()
+          return .ok ⟨result.outbound, result.events, result.error?, wakes⟩
+  let processed ← commitWithFrames stateMutex emit Processed.frames commit
+    (fun result => do for wake in result.wakes do wake)
   match processed with
   | .error error => pure (.error error)
-  | .ok ((_, events, terminalError?), outcome) =>
+  | .ok (⟨_, events, terminalError?, _⟩, outcome) =>
       let mut applicationError? := match outcome with
         | .error status => some status
         | .ok () => none
@@ -2216,10 +1707,6 @@ def emitEncoded (emit : ByteArray → IO Unit) (frames : Array _root_.Http2.Fram
   | .ok bytes => unless bytes.isEmpty do emit bytes
   | .error status => throw (IO.userError status.messageD)
 
-def expirePendingDeadlinesEncodedSharedWith (stateMutex : Std.Mutex State)
-    (emit : ByteArray -> IO Unit) : IO (Except Status Unit) :=
-  expirePendingDeadlinesSharedWith stateMutex (emitEncoded emit)
-
 def processBytesEncodedSharedWithOwned (registry : Registry) (stateMutex : Std.Mutex State)
     (chunk : ByteArray) (emit : ByteArray -> IO Unit) :
     Std.Async.Async (Except ProcessError Unit) :=
@@ -2228,6 +1715,7 @@ def processBytesEncodedSharedWithOwned (registry : Registry) (stateMutex : Std.M
 theorem defaultStreamWindow_admits_max_message :
     Message.prefixLength + Message.defaultMaxDecompressedSize ≤ defaultStreamWindow := by
   decide
+
 end Connection
 end Http2
 end Grpc

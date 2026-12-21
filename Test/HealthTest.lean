@@ -1,3 +1,4 @@
+import Std.Async.Timer
 import Grpc
 
 open Grpc
@@ -20,12 +21,12 @@ def expectProtoOk (result : Except Protobuf.Encoding.ProtoError α) : IO α := d
   | .error err => throw (IO.userError err.toString)
 
 def runGrpcM (action : GrpcM α) : IO α := do
-  match (← action.run) with
+  match (← action.runBlocking) with
   | .ok value => pure value
   | .error status => throw (IO.userError status.messageD)
 
 def expectGrpcMError (action : GrpcM α) : IO Status := do
-  match (← action.run) with
+  match (← action.runBlocking) with
   | .ok _ => throw (IO.userError "expected gRPC status error")
   | .error status => pure status
 
@@ -44,7 +45,7 @@ def healthBody (request : Health.CheckRequest) : IO ByteArray := do
 def dispatchCheck (registry : Registry) (service : String) : IO (Except Status Health.CheckResponse) := do
   let body ← healthBody { service := service }
   let result ← (registry.dispatchUnary
-    (requestHeadersForPath Health.checkMethodName.path) body).run
+    (requestHeadersForPath Health.checkMethodName.path) body).runBlocking
   match result with
   | .error status => pure (.error status)
   | .ok response => do
@@ -192,9 +193,13 @@ def testBlockedWatchDeadline : IO Unit := do
     let stream := response.messages
     let messages : MessageStream ByteArray := {
       recv? := do
-        let next ← stream.recv?
-        if next.isNone then closed.set true
-        pure next
+        try
+          let next ← stream.recv?
+          if next.isNone then closed.set true
+          pure next
+        catch status =>
+          closed.set true
+          throw status
       cancel := do
         cancellations.modify (· + 1)
         stream.cancel
@@ -205,18 +210,17 @@ def testBlockedWatchDeadline : IO Unit := do
   let response ← runGrpcM ((← IO.ofExcept (Registry.empty.registerServerStreaming Health.watchMethodName observed)).dispatchServerStreaming headers body)
   let stream := response.messages
   expectEq (← recvResponse stream).status .serving "missing initial watch status"
-  let receive ← IO.asTask do
-    let status ← expectGrpcMError stream.recv?
-    expectEq status.code .deadlineExceeded "blocked watch should report deadline exceeded"
-    expect (← closed.get) "deadline returned before joining the blocked receive"
+  let receive ← stream.recv?.runCatching.toIO
   for _ in [0:5000] do
     if ← IO.hasFinished receive then break
     IO.sleep 1
   let finished ← IO.hasFinished receive
   unless finished do runGrpcM stream.cancel
-  let result ← IO.wait receive
+  let result ← receive.block
   expect finished "deadline waited for a watch receive before closing its channel"
-  if let .error err := result then throw err
+  let .error status := result | throw (IO.userError "blocked watch unexpectedly succeeded")
+  expectEq status.code .deadlineExceeded "blocked watch should report deadline exceeded"
+  expect (← closed.get) "deadline returned before joining the blocked receive"
   expectEq (← cancellations.get) 1 "watch should be cancelled exactly once on expiry"
   expectWatcherCount health 0 "blocked watch retained after deadline"
 
@@ -241,7 +245,7 @@ def testDiscardedWatch : IO Unit := do
   let late : ServerStreamingHandler := fun request => do
     let response ← watch request
     acquired.set true
-    IO.sleep 150
+    GrpcM.ofAsync (Std.Async.sleep 150)
     return response
   let status ← expectGrpcMError ((← IO.ofExcept
     (Registry.empty.registerServerStreaming Health.watchMethodName late)).dispatchServerStreaming
@@ -250,36 +254,23 @@ def testDiscardedWatch : IO Unit := do
     "watch must be acquired and discarded on deadline"
   expectWatcherCount health 0 "late response leaked a watcher"
 
-  -- Expire the managed registration before the child returns but while its
-  -- local clock check would still pass. The retained join must include cleanup.
-  let ready ← IO.Promise.new
-  let release ← IO.Promise.new
-  let retained ← IO.mkRef (none : Option (Std.Async.Async Unit))
-  let runtime : DeadlineRuntime := {
-    externalTimer := true
-    registerTask := fun _ _ expire join => do
-      retained.set (some join)
-      discard <| IO.wait ready.result?
-      expire
-      release.resolve ()
-      pure (pure ())
-  }
+  -- Return a stream only after the exact cancellation signal fires. The
+  -- standalone owner must discard the late response and join its cleanup.
+  let cancelled ← IO.mkRef 0
   let raced : ServerStreamingHandler := fun request => do
     let response ← watch request
-    ready.resolve ()
-    discard <| IO.wait release.result?
-    return response
-  let owner ← Cancellation.create
-  let deadline ← Deadline.fromTimeout? (some (Timeout.ofNanoseconds 3_600_000_000_000))
-  let .error status ← Std.Async.Async.block <| Registry.runPhase owner deadline
-      (raced { method := Health.watchMethodName, metadata := headers, deadline,
-               cancellation := owner.signal, data := (← IO.ofExcept (Health.CheckRequest.encode {})) })
-      (some runtime) (fun response => discard <| response.messages.cancel.run)
-    | throw (IO.userError "managed expiry lost to late successful handler")
-  expect (status.code == .deadlineExceeded) "managed expiry returned wrong status"
-  let some join ← retained.get | throw (IO.userError "no managed task registered")
-  Std.Async.Async.block join
-  expectWatcherCount health 0 "joining expired managed response leaked a watcher"
+    let reason ← request.toRequestContext.waitCancelled
+    unless reason == .deadline do throw reason.toStatus
+    let messages := { response.messages with cancel := do
+      cancelled.modify (· + 1)
+      response.messages.cancel }
+    return { response with messages }
+  let registry ← IO.ofExcept (Registry.empty.registerServerStreaming Health.watchMethodName raced)
+  let status ← expectGrpcMError (registry.dispatchServerStreaming
+    (headers.insert "grpc-timeout" "100m") body)
+  expect (status.code == .deadlineExceeded) "expiry returned wrong status"
+  expectEq (← cancelled.get) 1 "late stream cleanup must finish exactly once before return"
+  expectWatcherCount health 0 "joining expired response leaked a watcher"
 
 def testImmediateCancellationChurn : IO Unit := do
   let health ← Health.Service.new

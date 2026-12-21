@@ -3,6 +3,7 @@ module
 import Std.Async.TCP
 import all Http2.WriterBudget
 
+import Std.Async.Timer
 import Grpc
 import all Grpc.Client
 import all Grpc.Http2.Server
@@ -287,26 +288,23 @@ def testPlaintextClientWriterFailureWakesReader : IO Unit := do
   Std.Async.Async.block (Client.close connection)
   try (peer.shutdown).block catch _ => pure ()
 
-partial def cooperativeResponseWait (started : IO.Ref Bool) : GrpcM (Option ByteArray) := do
+def cooperativeResponseWait (ctx : RequestContext) (started : IO.Ref Bool) : GrpcM (Option ByteArray) := do
   started.set true
-  if ← IO.checkCanceled then
-    throw (Status.cancelled "response handler cancelled")
-  IO.sleep 1
-  cooperativeResponseWait started
+  throw (← ctx.waitCancelled).toStatus
 
 partial def uncooperativeResponseWait (started release : IO.Ref Bool) :
     GrpcM (Option ByteArray) := do
   started.set true
   if ← release.get then
     throw (Status.cancelled "test released uncooperative response handler")
-  IO.sleep 10
+  GrpcM.ofAsync (Std.Async.sleep 10)
   uncooperativeResponseWait started release
 
 partial def neverReturningStreamCancel (release : IO.Ref Bool) : GrpcM Unit := do
   if ← release.get then
     pure ()
   else
-    IO.sleep 10
+    GrpcM.ofAsync (Std.Async.sleep 10)
     neverReturningStreamCancel release
 
 def startStreamingRequest (server : Grpc.Server.Instance) (path : String) :
@@ -329,10 +327,10 @@ def testShutdownOwnsCooperativeStreamCancellation : IO Unit := do
   }
   let recvStarted ← IO.mkRef false
   let cancelCount ← IO.mkRef 0
-  let registry ← IO.ofExcept <| Registry.empty.registerServerStreaming method fun _ => do
+  let registry ← IO.ofExcept <| Registry.empty.registerServerStreaming method fun request => do
     pure {
       messages := {
-        recv? := cooperativeResponseWait recvStarted,
+        recv? := cooperativeResponseWait request.toRequestContext recvStarted,
         cancel := cancelCount.modify fun count => count + 1
       },
       status := Status.ok

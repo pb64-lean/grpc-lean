@@ -487,10 +487,7 @@ lean_assurance_test(
     },
     expected_unsafe_constants = [],
     expected_partial_definitions = [
-        "Grpc.Http2.Connection.DeadlineScheduler.loop",
-        "Grpc.Http2.Connection.emitStreamingMessagesShared",
         "Grpc.Http2.Connection.flushResponses",
-        "Grpc.MessageStream.collect",
         "Grpc.Client.collectResponses",
         "Grpc.Client.readerLoop",
         "Grpc.Client.Call.recvLoop",
@@ -695,6 +692,13 @@ lean_test(
 )
 
 lean_test(
+    name = "async_worker_test",
+    srcs = ["Test/AsyncWorkerTest.lean"],
+    deps = [":grpc_lean"],
+    size = "small",
+)
+
+lean_test(
     name = "cancellation_signal_test",
     srcs = ["Test/CancellationSignalTest.lean"],
     deps = [":grpc_lean"],
@@ -797,7 +801,7 @@ lean_test(
         "--clients", "8",
         "--workers", "4",
         "--connections", "0", "1", "4",
-        "--modes", "direct", "wait", "continuation",
+        "--modes", "direct", "wait", "continuation", "await", "context",
         "--warmup", "2",
         "--ms", "200",
     ],

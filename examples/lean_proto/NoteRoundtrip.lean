@@ -18,7 +18,7 @@ def assertEq [BEq α] (actual expected : α) (msg : String) : IO Unit := do
   ensure (actual == expected) msg
 
 def runGrpcM (action : Grpc.GrpcM α) : IO α := do
-  match (← action.run) with
+  match (← action.runBlocking) with
   | .ok value => pure value
   | .error status => throw (IO.userError status.messageD)
 
@@ -61,8 +61,8 @@ def testGeneratedService : IO Unit := do
       unless ctx.method == _root_.lean.example.proto.NoteService.EchoMethod do
         throw (Grpc.Status.internal "generated handler received the wrong context")
       pure { note with title := note.title ++ " echoed" }
-    handleSlow := fun _ note => do
-      IO.sleep 20
+    handleSlow := fun ctx note => do
+      ctx.sleep 20
       pure { note with title := note.title ++ " slow" }
     handleFail := fun _ _note => do
       throw (Grpc.Status.invalidArgument "invalid note from generated service")
@@ -136,7 +136,7 @@ def testGeneratedService : IO Unit := do
     |>.insert "content-type" "application/grpc"
     |>.insert "te" "trailers"
     |>.insert "grpc-timeout" "1m"
-  let slowStatus ← match (← (registry.dispatchUnary slowHeaders requestBody).run) with
+  let slowStatus ← match (← (registry.dispatchUnary slowHeaders requestBody).runBlocking) with
     | .ok _ => throw (IO.userError "generated slow service should exceed grpc-timeout")
     | .error status => pure status
   assertEq slowStatus.code Grpc.Code.deadlineExceeded
@@ -148,7 +148,7 @@ def testGeneratedService : IO Unit := do
     |>.insert ":path" "/lean.example.proto.NoteService/Fail"
     |>.insert "content-type" "application/grpc"
     |>.insert "te" "trailers"
-  let failStatus ← match (← (registry.dispatchUnary failHeaders requestBody).run) with
+  let failStatus ← match (← (registry.dispatchUnary failHeaders requestBody).runBlocking) with
     | .ok _ => throw (IO.userError "generated failing service should return non-OK status")
     | .error status => pure status
   assertEq failStatus.code Grpc.Code.invalidArgument

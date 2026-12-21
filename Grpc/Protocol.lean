@@ -4,7 +4,8 @@ import all Init.Data.String.Legacy
 import all Init.Data.String.Slice
 import all Init.Data.String.TakeDrop
 
-public import Std.Sync.Channel
+public import Std.Async.Timer
+public import Grpc.Internal.StreamPipe
 public import Http2.Bytes
 public import Http2.Header
 public import Grpc.Cancellation
@@ -200,9 +201,8 @@ Rounding is *up*, and a zero duration renders as the smallest representable
 one, because `grpc-timeout` has no encoding for zero — `parse?` rejects it, so
 a value rounded down to zero would be dropped and read by the peer as "no
 deadline at all", which is the opposite of what a propagated deadline means.
-Rounding up can overshoot by at most one unit, which cannot outlive the caller:
-the caller enforces its own deadline independently (`runWithDeadlineUntil`), so
-the downstream call is cut off at the caller's deadline regardless. -/
+Rounding up can overshoot by at most one unit. The caller must continue to
+enforce its own absolute deadline independently of the rendered value. -/
 def ofNanoseconds (nanoseconds : Nat) : Timeout :=
   ofNanosecondsIn (Nat.max nanoseconds 1) renderUnits
 
@@ -340,97 +340,6 @@ theorem parse?_render_ofNanoseconds (nanoseconds : Nat) :
 
 end Timeout
 
-structure MessageStream (α : Type) where
-  recv? : GrpcM (Option α)
-  cancel : GrpcM Unit := pure ()
-
-namespace MessageStream
-
-inductive Event (α : Type) where
-  | item : α -> Event α
-  | error : Status -> Event α
-
-structure Producer (α : Type) where
-  stream : MessageStream α
-  send : α -> GrpcM Unit
-  fail : Status -> GrpcM Unit
-  close : GrpcM Unit
-  cancel : GrpcM Unit
-
-def ofArray (items : Array α) : GrpcM (MessageStream α) := do
-  let cursor ← IO.mkRef 0
-  pure {
-    recv? := do
-      let i ← cursor.get
-      match items[i]? with
-      | none => pure none
-      | some item =>
-          cursor.set (i + 1)
-          pure (some item)
-    cancel := pure ()
-  }
-
-def mapM (stream : MessageStream α) (f : α -> GrpcM β) : MessageStream β :=
-  {
-    recv? := do
-      match ← stream.recv? with
-      | none => pure none
-      | some item => pure (some (← f item))
-    cancel := stream.cancel
-  }
-
-partial def collect (stream : MessageStream α) (out : Array α := #[]) : GrpcM (Array α) := do
-  match ← stream.recv? with
-  | none => pure out
-  | some item => collect stream (out.push item)
-
-def empty : GrpcM (MessageStream α) :=
-  ofArray #[]
-
-private def channelClosedStatus : Status :=
-  Status.cancelled "gRPC message stream is closed"
-
-private def channelErrorStatus : Std.CloseableChannel.Error -> Status
-  | .closed => channelClosedStatus
-  | .alreadyClosed => channelClosedStatus
-
-private def sendEvent (ch : Std.CloseableChannel.Sync (Event α)) (event : Event α) : GrpcM Unit := do
-  -- Run the synchronous channel action in the current task. Spawning a second
-  -- task and immediately waiting for it can exhaust the default task pool when
-  -- several producers run concurrently (and is unnecessary for an unbounded
-  -- channel, whose underlying send always returns an already-resolved task).
-  let result ← (Std.CloseableChannel.Sync.send ch event).toBaseIO
-  GrpcM.ofExcept <| result.mapError channelErrorStatus
-
-private def closeChannel (ch : Std.CloseableChannel.Sync (Event α)) : GrpcM Unit := do
-  let result ← (Std.CloseableChannel.Sync.close ch).toBaseIO
-  match result with
-  | Except.ok () => pure ()
-  | .error .alreadyClosed => pure ()
-  | .error err => GrpcM.ofExcept (.error (channelErrorStatus err))
-
-def pipe (capacity : Option Nat := some 16) : GrpcM (Producer α) := do
-  let ch ← Std.CloseableChannel.Sync.new (α := Event α) capacity
-  let stream : MessageStream α := {
-    recv? := do
-      match ← Std.CloseableChannel.Sync.recv ch with
-      | none => pure none
-      | some (.item item) => pure (some item)
-      | some (.error status) => throw status
-    cancel := closeChannel ch
-  }
-  pure {
-    stream := stream,
-    send := fun item => sendEvent ch (.item item),
-    fail := fun status => do
-      sendEvent ch (.error status)
-      closeChannel ch,
-    close := closeChannel ch,
-    cancel := closeChannel ch
-  }
-
-end MessageStream
-
 /-! ### Deadlines
 
 A request's `grpc-timeout` is a *duration*, so on its own it cannot answer the
@@ -503,6 +412,140 @@ def remainingHeaderValue? (deadline? : Option MonoInstantNs) : IO (Except Status
 
 end Deadline
 
+def CancellationReason.toStatus : CancellationReason → Status
+  | .deadline => Deadline.exceededStatus
+  | .peerReset => Status.cancelled "gRPC stream reset by peer"
+  | .disconnected => Status.cancelled "gRPC connection closed"
+  | .shutdown => Status.cancelled "gRPC server shutting down"
+  | .cancelled => Status.cancelled "gRPC call cancelled"
+
+open Std.Async
+
+/-- A pull-based stream with explicit, idempotent abandonment. -/
+structure MessageStream (α : Type) where
+  recv? : GrpcM (Option α)
+  cancel : GrpcM Unit := pure ()
+
+namespace MessageStream
+
+def ofArray (items : Array α) : GrpcM (MessageStream α) := do
+  let cursor ← IO.mkRef 0
+  pure {
+    recv? := do
+      cursor.modifyGet fun i => (items[i]?, i + 1)
+    cancel := do cursor.set items.size
+  }
+
+def empty : GrpcM (MessageStream α) := ofArray #[]
+
+def mapM (stream : MessageStream α) (f : α → GrpcM β) : MessageStream β :=
+  { recv? := do
+      match ← stream.recv? with
+      | none => pure none
+      | some item => pure (some (← f item))
+    cancel := stream.cancel }
+
+private def readAll (stream : MessageStream α) (limit : Option Nat) :
+    GrpcM (Array α) := do
+  let mut items := #[]
+  repeat
+    let some item ← stream.recv? | return items
+    if limit.any (items.size ≥ ·) then
+      throw (Status.resourceExhausted "gRPC message stream exceeded collection limit")
+    items := items.push item
+
+private def collectWithLimit (stream : MessageStream α) (limit : Option Nat) :
+    GrpcM (Array α) := GrpcM.ofAsyncExcept do
+  let result ← (stream.readAll limit).runCatching
+  -- A map or codec error can leave a live producer waiting on a full pipe.
+  -- Join it on abandonment and preserve the original failure.
+  if let .error _ := result then discard <| stream.cancel.runCatching
+  return result
+
+/-- Collect at most this many messages. An additional item cancels the
+stream and reports RESOURCE_EXHAUSTED instead of silently truncating it. -/
+def collectUpTo (stream : MessageStream α) (limit : Nat) : GrpcM (Array α) :=
+  collectWithLimit stream (some limit)
+
+/-- Collect a stream whose size is already bounded by the application. -/
+def collect (stream : MessageStream α) : GrpcM (Array α) :=
+  collectWithLimit stream none
+
+private def pipeStatus : Internal.StreamPipe.Error → Status
+  | .invalidCapacity => Status.invalidArgument "gRPC stream capacity must be positive"
+  | .closed => Status.cancelled "gRPC message stream is closed"
+  | .failed status => status
+  | .cancelled reason => reason.toStatus
+
+/-- The producer owns the writable end of a pipe. No writable capability
+is retained in the stream interface. -/
+structure Producer (α : Type) where
+  private mk ::
+  private storage : Internal.StreamPipe α
+
+namespace Producer
+
+def stream (producer : Producer α) : MessageStream α :=
+  { recv? := GrpcM.ofAsyncExcept do
+      return (← producer.storage.recv?).mapError pipeStatus
+    cancel := do producer.storage.cancel }
+
+def send (producer : Producer α) (item : α) : GrpcM Unit :=
+  GrpcM.ofAsyncExcept do
+    return (← producer.storage.send item).mapError pipeStatus
+
+/-- Admit without waiting. The returned wake must be run after the
+caller's lock is released, even when admission failed. -/
+def trySendDeferred (producer : Producer α) (item : α) :
+    BaseIO (Except Status Bool × BaseIO Unit) := do
+  let (result, wake) ← producer.storage.trySendDeferred item
+  return (result.mapError pipeStatus, wake)
+
+def fail (producer : Producer α) (status : Status) : GrpcM Unit := do
+  producer.storage.fail status
+
+def close (producer : Producer α) : GrpcM Unit := do
+  producer.storage.close
+
+def cancel (producer : Producer α) : GrpcM Unit := do
+  producer.storage.cancel
+
+end Producer
+
+/-- Positive capacities apply cooperative backpressure. Reserve unbounded
+storage for users with a separate budget, such as HTTP/2 stream windows. -/
+def pipe (capacity : Option Nat := some 16) (cancellation : Option CancellationSignal := none) :
+    GrpcM (Producer α) := do
+  let storage ← Internal.StreamPipe.new capacity cancellation
+  GrpcM.ofExcept ((storage.map Producer.mk).mapError pipeStatus)
+
+/-- Run a producer and own its exact worker until EOF, failure or cancellation.
+Cancellation first closes the pipe to release a backpressured send. Code
+waiting on other events must also cooperate with call cancellation. -/
+def produce (write : Producer α → GrpcM Unit) (capacity : Option Nat := some 16)
+    (cancellation : Option CancellationSignal := none) : GrpcM (MessageStream α) := do
+  let producer ← pipe capacity cancellation
+  let worker : Async Unit := do
+    match ← (write producer).runCatching with
+    | .ok () => producer.storage.close
+    | .error status => producer.storage.fail status
+  let task ← GrpcM.ofIO worker.asTask
+  let join := GrpcM.ofAsync (Async.ofAsyncTask task)
+  let stream := producer.stream
+  return {
+    recv? := do
+      let next ← try stream.recv? catch status => do
+        join
+        throw status
+      if next.isNone then join
+      pure next
+    cancel := do
+      producer.cancel
+      join
+  }
+
+end MessageStream
+
 /-- The exact header-time context shared by authorization and application code.
 The transport retains the cancellation owner. A downstream call can observe
 the signal and propagate the time remaining on the same monotonic clock. -/
@@ -513,8 +556,76 @@ structure RequestContext where
   deadline : Option MonoInstantNs := none
   cancellation : CancellationSignal
 
-def RequestContext.remainingDeadline (context : RequestContext) : IO Deadline.Remaining :=
-  Deadline.remaining? context.deadline
+namespace RequestContext
+
+def remainingDeadline (context : RequestContext) : GrpcM Deadline.Remaining :=
+  GrpcM.ofIO (Deadline.remaining? context.deadline)
+
+private def stopped? (context : RequestContext) : BaseIO (Option CancellationReason) := do
+  if let some reason ← context.cancellation.reason? then return some reason
+  if let some deadline := context.deadline then
+    if deadline.expiredAt (← MonoInstantNs.now) then return some .deadline
+  return none
+
+def checkActive (context : RequestContext) : GrpcM Unit := do
+  if let some reason ← context.stopped? then throw reason.toStatus
+
+def waitCancelled (context : RequestContext) : GrpcM CancellationReason := do
+  if let some reason ← context.stopped? then return reason
+  GrpcM.ofAsync context.cancellation.wait
+
+/-- The call owner arms the deadline once. Check it on both sides of a
+suspension to cover a delayed scheduler callback. Selector continuations
+return immediately so cleanup finishes before onCancel or application IO. -/
+private def await (context : RequestContext) (selector : Selector α)
+    (onCancel : BaseIO Unit) : GrpcM α := do
+  let stop : CancellationReason → GrpcM α := fun reason => do
+    onCancel
+    throw reason.toStatus
+  if let some reason ← context.stopped? then return ← stop reason
+  let result : Except CancellationReason α ← GrpcM.ofAsync <| Selectable.one #[
+    .case selector fun value => pure (.ok value),
+    .case context.cancellation.selector fun reason => pure (.error reason)
+  ]
+  match result with
+  | .error reason => stop reason
+  | .ok value =>
+      if let some reason ← context.stopped? then return ← stop reason
+      pure value
+
+def awaitSelector (context : RequestContext) (selector : Selector α) : GrpcM α :=
+  context.await selector (pure ())
+
+/-- Observe a shared task without cancelling the task when this call ends. -/
+def awaitTask (context : RequestContext) (task : AsyncTask α) : GrpcM α := do
+  match ← context.awaitSelector (← Internal.taskSelector task) with
+  | .ok value => pure value
+  | .error error => throw (Status.ofIOError error)
+
+/-- A lost race drops the waiter and runs onCancel once. The completion
+callback left on the promise result holds only an empty cell. -/
+def awaitPromise (context : RequestContext) (promise : IO.Promise α)
+    (onCancel : BaseIO Unit := pure ()) : GrpcM α := do
+  match ← context.await (← Internal.taskSelector promise.result?) onCancel with
+  | some value => pure value
+  | none => throw (Status.internal "gRPC promise was dropped")
+
+def sleep (context : RequestContext) (milliseconds : Nat) : GrpcM Unit := do
+  context.checkActive
+  let target := (← MonoInstantNs.now).add (.ofMilliseconds milliseconds)
+  repeat
+    let remaining := target.remainingAt (← MonoInstantNs.now)
+    if remaining.nanos == 0 then return ← context.checkActive
+    let timer ← GrpcM.ofAsync <| Selector.sleep
+      (Std.Time.Millisecond.Offset.ofNat remaining.timerChunkMs)
+    context.awaitSelector timer
+
+def pipe (context : RequestContext) (capacity : Option Nat := some 16) :
+    GrpcM (MessageStream.Producer α) := do
+  context.checkActive
+  MessageStream.pipe capacity (some context.cancellation)
+
+end RequestContext
 
 structure UnaryRequest extends RequestContext where
   data : ByteArray

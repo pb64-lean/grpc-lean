@@ -84,6 +84,23 @@ def registeredWaiters (event : OneShot α) : BaseIO Nat :=
 
 end OneShot
 
+/-- Single-use selector for observing a shared task. The task runtime
+cannot remove a chained callback, so it retains only an empty cell after
+another selector wins. The task itself is never cancelled by this observer. -/
+def taskSelector (task : Task α) : BaseIO (Selector α) := do
+  let cell ← IO.mkRef (none : Option (Waiter α))
+  return {
+    tryFn := do
+      if ← IO.hasFinished task then return some task.get
+      return none
+    registerFn waiter := do
+      cell.set (some waiter)
+      BaseIO.chainTask task (sync := true) fun value => do
+        if let some pending ← cell.swap none then
+          pending.race (pure ()) fun promise => promise.resolve (.ok value)
+    unregisterFn := cell.set none
+  }
+
 /-- Adapt a transport token for selection. Publish through
 `Http2.CancellationToken.cancel` so the signalling side also releases the
 token lock before resolving waiters. -/

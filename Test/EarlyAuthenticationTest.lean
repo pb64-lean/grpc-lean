@@ -1,3 +1,4 @@
+import Std.Async.Timer
 import Grpc
 
 -- The authorizer matches on a method entry whose handler type depends on it.
@@ -171,7 +172,7 @@ def testAuthorizerInstallersAreLastWins : IO Unit := do
   let pureLast := (base.withRequestHeaderAuthorizer effectful)
     |>.withPureRequestHeaderAuthorizer bounded
   let pureDecision ← expectOk
-    (← pureLast.authorizeRequestHeaders entry context |>.run)
+    (← pureLast.authorizeRequestHeaders entry context |>.runBlocking)
     "run last-installed pure authorizer"
   match pureDecision with
   | .reject status =>
@@ -182,7 +183,7 @@ def testAuthorizerInstallersAreLastWins : IO Unit := do
   let effectfulLast := (base.withPureRequestHeaderAuthorizer bounded)
     |>.withRequestHeaderAuthorizer effectful
   let effectfulDecision ← expectOk
-    (← effectfulLast.authorizeRequestHeaders entry context |>.run)
+    (← effectfulLast.authorizeRequestHeaders entry context |>.runBlocking)
     "run last-installed effectful authorizer"
   match effectfulDecision with
   | .reject status =>
@@ -221,8 +222,13 @@ def testOwnedConnectionAuthenticatesAtHeaders (purePolicy : Bool := false) : IO 
       Grpc.Http2.Connection.processBytesSharedWithOwned
         rejectedRegistry rejectedState headerWire emitRejected)
       "reject unauthenticated request headers"
+    waitUntil "header rejection did not finish" 3000 do
+      return !(← rejectedFrames.get).isEmpty
     expect ((← rejectedAuthorizerCalls.get) == expectedAuthorizerCalls)
       "request-header authorizer did not run exactly once at END_HEADERS"
+    if purePolicy then
+      expect ((← rejectedState.atomically get).callTasksStarted == 0)
+        "pure rejection should not spawn a call task"
     expect ((← rejectedHandlerCalls.get) == 0)
       "unauthenticated headers entered the RPC handler"
     let status ← rejectedStatus (← rejectedFrames.get)
@@ -266,6 +272,8 @@ def testOwnedConnectionAuthenticatesAtHeaders (purePolicy : Bool := false) : IO 
       Grpc.Http2.Connection.processBytesSharedWithOwned
         acceptedRegistry acceptedState headerWire emitAccepted)
       "authorize request headers"
+    waitUntil "accepted method was not committed" 3000 do
+      return (← acceptedState.atomically get).streams.any (·.authorization.isSome)
     expect ((← acceptedAuthorizerCalls.get) == expectedAuthorizerCalls)
       "accepted request was not authorized exactly once"
     expect ((← acceptedHandlerCalls.get) == 0)
@@ -309,7 +317,7 @@ def testLateAuthorizationCannotDispatch : IO Unit := do
   let registry := registry.withRequestHeaderAuthorizer
     fun entry _ => do
       started.set true
-      waitUntil "authorization release timed out" 5000 release.get
+      while !(← release.get) do GrpcM.ofAsync (Std.Async.sleep 1)
       pure (.accept entry.handler)
   let state ← Std.Mutex.new readyState
   let emitted ← IO.mkRef (#[] : Array _root_.Http2.Frame)

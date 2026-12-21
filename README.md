@@ -35,9 +35,9 @@ flowchart TB
 
 | Area | Status |
 | --- | --- |
-| RPC shapes | Unary, server-streaming, client-streaming, bidirectional — each in a batched (`Array`) and an incremental `MessageStream` variant, with raw-`ByteArray` and typed-codec registration (`registerUnary` … `registerBidirectionalStreamingStreamCodec`) |
-| Deadlines | Server-enforced from `grpc-timeout`: the absolute instant is captured at END_HEADERS (so authorization and body time consume the budget), expiry cancels the handler/stream task and returns `DEADLINE_EXCEEDED`, and each managed connection multiplexes its active calls onto one independent libuv-backed scheduler without parking a worker. The same instant reaches the handler as `request.deadline` (or `context.deadline` via the `register*CodecWithContext` variants for typed handlers), and `CallOptions.propagating` turns what is left of it into a downstream call's `grpc-timeout` — or `DEADLINE_EXCEEDED` when nothing is left. No default deadline: a request without `grpc-timeout` takes the direct path and runs unbounded |
-| Early authorization | `Registry.withRequestHeaderAuthorizer` runs after header validation and **before any request body is accepted**; its IO is connection-owned, cancellable, deadline-bounded, and runs without the connection-state lock. Rejected streams get a trailers-only status while the body is drained without dispatch |
+| RPC shapes | Unary, server streaming, client streaming, and bidirectional streaming. Both raw and typed handlers receive the call context. Every streaming direction uses `MessageStream`. |
+| Deadlines | `grpc-timeout` becomes an absolute `MonoInstantNs` at END_HEADERS. Each connection uses one scheduler for authorization, request bodies, handlers and output waits. Expiry sends `DEADLINE_EXCEEDED` at a message boundary or resets a partially transmitted message. Calls without a timeout run unbounded. |
+| Early authorization | Registered methods and pure policies resolve inline at END_HEADERS. Effectful policies run in the call task while the reader stages a bounded amount of raw DATA. Only authorized calls can decode messages and enter a handler. |
 | Message limits | Per-registry and per-client send/receive caps (`RESOURCE_EXHAUSTED`); 4 MiB default. Client stream flow control also caps cumulative normalized response bytes retained before application consumption, so gzip expansion cannot bypass the receive-window memory bound |
 | Compression | gzip both directions (see below) |
 | Metadata | ASCII + `-bin` base64 binary metadata, full validation (pseudo-header rules, forbidden connection headers, reserved response/trailer names) |
@@ -46,7 +46,7 @@ flowchart TB
 | Keepalive | Opt-in server PING keepalive with ack timeout over plaintext and TLS managed paths |
 | Graceful shutdown | `shutdown` sends GOAWAY(NO_ERROR), refuses streams beyond the GOAWAY boundary with `REFUSED_STREAM`, and `wait` drains with a timeout — over both h2c and TLS |
 | Connection lifecycle | Every managed plaintext/TLS teardown records one `CloseCause`, with the last 64 readable from `Grpc.Server.closedConnections`. Once HTTP/2 is established and the peer is still readable, teardown makes a best-effort GOAWAY carrying that cause (sealed through TLS); a peer that already closed, or a connection still in TLS handshake, cannot receive one. After shutdown, exact connection owners are observed with a finite bound but never cancelled out from under nested work: timeout leaves the owner and connection registered and returns an ownership error. `acceptFailure?`/`checkAccepting` expose the accept loop while it runs |
-| Cancellation | RST_STREAM and peer disconnect cancel in-flight dispatches and take request/response stream callbacks exactly once; each handler and arbitrary callback remains beneath the exact connection owner until it finishes. Handler exceptions become gRPC statuses |
+| Cancellation | Each call has a read-only `CancellationSignal`. Deadlines, peer resets, disconnects and forced shutdown wake cooperative waits. The connection retains the exact operation and its stream cleanup until they finish. |
 | Error scope | Framing failures are split per RFC 9113 §5.4. Newly invalid DATA on a previously closed stream, HEADERS over `MAX_CONCURRENT_STREAMS`, an open stream exceeding its own receive window, or a PRIORITY frame whose length is not 5 octets (§6.3, FRAME_SIZE_ERROR) answer RST_STREAM while the connection keeps serving. Once a stream has been locally reset, late in-flight DATA is absorbed with connection-only flow credit and no repeat reset, and late field blocks are HPACK-decoded before being discarded. Connection errors — preface violation, CONTINUATION sequencing, stream-id monotonicity, connection-window overflow, or an undecodable field block — still end the connection with GOAWAY. Well-formed deprecated PRIORITY dependency semantics are ignored, including on idle streams; PRIORITY on stream 0 stays connection-fatal. Every connection-scoped check names the RFC rule it follows, and a header refusal is deferred until HPACK has consumed the complete field block |
 
 ## Server
@@ -54,78 +54,88 @@ flowchart TB
 ```lean
 import Grpc
 
-def registry : Grpc.Registry :=
-  NoteService.register Grpc.Registry.empty {
-    handleEcho := fun request => ...   -- typed handlers, generated per service
-    ...
-  }
+def registry : Except Grpc.DuplicateMethod Grpc.Registry :=
+  Grpc.Registry.empty.registerUnary ⟨"demo.Echo", "Call"⟩ fun request => do
+    request.toRequestContext.checkActive
+    return { data := request.data, status := Grpc.Status.ok }
 
 def main : IO Unit := do
-  let server ← Grpc.Server.serve registry { address := Grpc.Server.anyIPv4 50051 }
+  let server ← Grpc.Server.serve (← IO.ofExcept registry) { address := Grpc.Server.anyIPv4 50051 }
   Grpc.Server.wait server
 ```
 
+### Async handlers and streams
+
+`GrpcM α` is `ExceptT Grpc.Status Std.Async.Async α`. Use `throw` for a gRPC
+status, `GrpcM.ofAsync` for native async operations and `GrpcM.ofIO` for short
+IO actions. `GrpcM.ofIO` executes on the current worker, so blocking inside
+it still occupies that worker. Use `action.runCatching` for an async result
+of type `Except Status α` and `action.runBlocking` at an outer IO boundary.
+
+The first argument of every typed handler is a `RequestContext`. Raw requests
+extend it and expose `request.toRequestContext`. Along with the method and
+metadata, this carries the original timeout, the absolute deadline in
+monotonic nanoseconds, and a read-only cancellation signal. The managed
+transport and standalone dispatch helpers drive cancellation. Use
+`ctx.remainingDeadline` to read the remaining budget, `ctx.checkActive` before
+work, `ctx.sleep ms` for an interruptible delay, or `ctx.waitCancelled` to
+observe the reason.
+
+`GrpcM.awaitPromise p` suspends until the promise completes. To withdraw the
+wait on cancellation, use `ctx.awaitPromise p onCancel`. The optional cleanup
+runs at most once. `ctx.awaitTask` observes a shared task without cancelling
+it and `ctx.awaitSelector` accepts a native selector. All three return a typed
+status if the call stops. An abandoned promise reports an internal error.
+
+Read a stream with `recv?`, transform it with `mapM`, or use `collectUpTo n`
+to reject an extra message with `RESOURCE_EXHAUSTED`. Cancel abandoned streams.
+`ctx.pipe` creates a cancellation-aware producer with capacity 16 by default.
+A full pipe suspends sends. `close` and `fail` let queued messages drain first.
+`MessageStream.produce` owns a producer task and joins it on EOF, failure or
+cancellation. Pass `(cancellation := some ctx.cancellation)` and use context
+waits for any other work in the producer.
+
 ### Method-local authentication
 
-An authenticated method can resolve its principal from the completed request
-headers without adding that principal to the protobuf request.  The resolver
-runs at `END_HEADERS`, before request DATA is accepted, and the selected
-handler closes over an `Authenticated Principal` capability:
+An authenticated method resolves a principal from the completed request
+headers. The selected handler receives an `Authenticated Principal` capability.
 
 ```lean
-def authenticator : Grpc.RequestAuthenticator Principal := .pure fun metadata =>
-  match metadata.getLast? "authorization" with
+def authenticator : Grpc.RequestAuthenticator Principal := .pure fun ctx =>
+  match ctx.metadata.getLast? "authorization" with
   | some bearer => resolveBearer bearer       -- Except Grpc.Status Principal
   | none => .error (Grpc.Status.error .unauthenticated "missing bearer token")
 
-def registry : Grpc.Registry :=
+def registry : Except Grpc.DuplicateMethod Grpc.Registry :=
   Grpc.Registry.empty.registerAuthenticatedUnaryCodec
     createWidgetMethod authenticator CreateWidgetRequest.decode Widget.encode
-    fun principal request =>
+    fun ctx principal request => do
+      ctx.checkActive
       createWidget principal.value request
 ```
 
-`Authenticated` has a public `value` projection and a private constructor, so
-ordinary handlers can consume the established principal but cannot mint the
-capability. `RequestAuthenticator.pure` is for bounded, non-blocking token
-checks and remains on the inline header path. `RequestAuthenticator.effectful`
-accepts a `GrpcM` lookup; only methods using it enter the connection-owned,
-deadline-bounded cancellation path. Unrelated public and pure-authenticated
-methods retain their fast paths.
+`RequestAuthenticator.pure` is for bounded, non-blocking checks.
+`RequestAuthenticator.effectful` accepts a `GrpcM` lookup. All four shapes
+support authenticated codecs. `Registry.registerAuthenticated` accepts a raw
+handler indexed by shape. Method-local authentication runs first, followed by
+the last installed global policy (`withPureRequestHeaderAuthorizer` or
+`withRequestHeaderAuthorizer`). Each `withHandlerInterceptor` wrapper sees the
+selected handler. In-memory `Registry.dispatch*` calls use the same policies.
 
-Authenticated `*Codec` and `*CodecWithContext` variants exist for unary and
-both aggregate (`Array`) and incremental (`MessageStream`) forms of all
-streaming shapes. The lower-level `Registry.registerAuthenticated` accepts an
-arbitrary shape-indexed raw handler. Resolution composes in this order:
-method-local authentication, `withPureRequestHeaderAuthorizer` or
-`withRequestHeaderAuthorizer`, then every `withHandlerInterceptor` wrapper.
-Use `withHandlerInterceptor` for logging, tracing, or policy wrappers that
-must see the effective capability handler; `mapEntries` only rewrites the
-registered fallback and can therefore be bypassed by a resolved handler.
+Each method registration returns `Except DuplicateMethod Registry`. Generated
+services chain these checks and return the new registry only if all methods
+are available. A duplicate within the service or in the existing registry
+rejects the whole operation. See the [generated-service example](examples/lean_proto/NoteServer.lean)
+for all four shapes and reflection registration.
 
-Generated and hand-written multi-method services should preflight their whole
-method-name array with `Registry.ensureMethodsAvailable`, then append every
-ordinary and authenticated entry only after that check succeeds. This rejects
-both an existing registry collision and a duplicate inside the new batch,
-making mixed-service registration all-or-nothing. For individual protected
-methods, `registerAuthenticatedChecked` and every authenticated codec's
-`...Checked` variant return `Except DuplicateMethod Registry`. The original
-unchecked registrations remain for source compatibility but must not be used
-with names that have not already been atomically preflighted.
+### Serving and shutdown
 
-The method-local resolver belongs to the HTTP/2 `END_HEADERS` lifecycle.
-Low-level in-memory `Registry.dispatch*` helpers deliberately retain their
-legacy behavior and do not run header callbacks; an authenticated entry used
-through them reaches its `UNAUTHENTICATED` fail-closed fallback. Tests or
-adapters that bypass HTTP/2 must call `authorizeRequestHeaders` themselves and
-pass the accepted shape-specific handler to the dispatch helper.
-
-Entry points: `serve` (managed accept loop with connection registry, keepalive,
-and shutdown bookkeeping), `serveTls`, `serveForever`/`acceptOne` (unmanaged),
-and `serveClient` for bring-your-own-socket embedding. `Grpc.Server.Config`
+Use `serve` or `serveTls` for a managed accept loop with connection tracking,
+keepalive and shutdown. Use `serveForever` or `acceptOne` for an unmanaged
+loop and `serveClient` for an existing socket. `Grpc.Server.Config`
 covers address, backlog, read size, `TCP_NODELAY`, `maxConcurrentStreams`,
 `maxHeaderListSize`, and keepalive interval/timeout. The unmanaged and
-bring-your-own-socket entry points return `Std.Async.Async`; spawn them with
+bring-your-own-socket entry points return `Std.Async.Async`. Spawn them with
 `Async.toIO` when crossing into an `IO` lifecycle. Likewise, all in-flight
 client call and stream operations run in `Async`, including bounded
 cooperative `Client.close`; connection setup and explicit `Async.block`
@@ -270,8 +280,9 @@ lean_proto_library(
 and compiles the result with `rules_lean`. The plugin writes ordinary Lean
 source: a structure per message, an inductive per enum and oneof, and their
 codecs. For each proto3 `service` it adds a structure of typed handlers plus a
-`register : Grpc.Registry → Service → Grpc.Registry`; cross-file imports are
-wired with `proto_deps`. Only Lean is emitted — no C++ adapter code.
+`register : Grpc.Registry → Service → Except Grpc.DuplicateMethod Grpc.Registry`
+and transitive `fileDescriptors`. Cross-file imports are wired with
+`proto_deps`. Regenerate service bindings together with the server API.
 
 `google/protobuf/descriptor.proto`, `timestamp.proto`, and `duration.proto` are
 provided by the runtime; other well-known types need their own
@@ -321,6 +332,10 @@ gRPC-facing integration and tests:
   behind committed DATA and sends mandatory HPACK size updates before later
   header blocks. The server keeps its encoder table at zero and always marks
   `authorization` and `proxy-authorization` as never-indexed.
+- Each managed call runs in one published task. A reset fences the stream
+  before the reader processes later frames. A tracked cleanup task cancels
+  the streams and joins the exact application task, so even a suspended
+  cancellation callback leaves the reader free to serve other calls.
 
 Unsupported or intentionally ignored:
 
@@ -331,14 +346,6 @@ Unsupported or intentionally ignored:
   affected calls with `UNAVAILABLE`).
 - Connection-scoped malformed framing answers GOAWAY; stream-scoped failures
   answer RST_STREAM and leave unrelated streams serving (see the table above).
-- Ordinary handlers and response streams run beneath retained per-stream tasks,
-  so slow work and managed deadline publication do not block unrelated streams.
-  Reset and teardown retirement remain owned at connection granularity: after
-  signalling cancellation and emitting any locally required RST_STREAM, the
-  connection owner takes stream-cancel callbacks and joins the exact tasks
-  before processing later frames. A callback or handler that never returns can
-  therefore park that owner. This is deliberate exact ownership, not detached
-  per-stream retirement.
 - No HTTP/1.1 → h2c upgrade; plaintext is prior-knowledge h2c only.
 - Transport retirement cooperatively drains each connection's sole writer,
   bounds that drain and the TCP write-side shutdown, and sends a local FIN even
@@ -586,12 +593,15 @@ Verified scope:
 
 - **Managed execution contracts**: `Registry.Authorization.acceptance_trace`
   requires resolver success followed by global authorization of the same
-  metadata and exact selected handler. `Authorization.committed_authorized`
+  request context and exact selected handler. `Authorization.committed_authorized`
   and `dispatch_enter_requires_authorization` in `Grpc.Http2.Connection` carry
   that result through ticket/metadata-checked atomic commit and publication to
   the actual handler-entry gate. `Authorization.Invocation.authorized` binds
-  the production dispatch runner to that exact handler and metadata; its inputs
-  cannot substitute either. Pure and effectful policies share this path.
+  the production dispatch runner to that handler and context. Pure and
+  effectful policies share this path. The `Grpc.CallLifecycle` kernel proves
+  first-reason stability, single terminal publication, deadline and reset
+  exclusion, and stale-ticket isolation. External retirement requires a join
+  acknowledgment. The connection tests verify that cleanup joins the exact task.
   Direct dispatch APIs and caller-fabricated connection state are outside this
   managed-origin guarantee; resolver/authorizer effects are not handler events.
   `UnaryCall.Ownership.success_trace` and `terminal_acknowledged` certify the

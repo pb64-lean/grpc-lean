@@ -1,4 +1,5 @@
 import Std.Async.TCP
+import Std.Async.Timer
 
 import Grpc
 
@@ -100,7 +101,7 @@ def sharedConnection : IO (Std.Mutex Grpc.Http2.Connection.State × IO.Ref (Arra
 /-- A handler that dies with an IO error still produces a gRPC status response. -/
 def testHandlerCrashReturnsStatus : IO Unit := do
   let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun _ =>
-    ExceptT.mk (throw (IO.userError "handler crashed") : IO (Except Status UnaryResponse))
+    ExceptT.mk (throw (IO.userError "handler crashed") : Std.Async.Async (Except Status UnaryResponse))
   let headerBlock ← encodedRequestHeaderBlock
   let headersWire ← frameWire _root_.Http2.FrameType.headers _root_.Http2.FrameFlag.endHeaders 1 headerBlock
   let body := grpcMessageBytes (repeatByte 3 5)
@@ -115,22 +116,6 @@ def testHandlerCrashReturnsStatus : IO Unit := do
   let sawResponse ← awaitFrame emittedRef _root_.Http2.FrameType.headers 100
   expect sawResponse "crashed handler should still produce a response with a gRPC status"
 
-partial def cancellableHandlerLoop : IO (Except Status UnaryResponse) := do
-  if ← IO.checkCanceled then
-    throw (IO.userError "handler cancelled")
-  else do
-    IO.sleep 5
-    cancellableHandlerLoop
-
-partial def observedCancellableHandlerLoop (sawCancellation : IO.Ref Bool) :
-    IO (Except Status UnaryResponse) := do
-  if ← IO.checkCanceled then
-    sawCancellation.set true
-    throw (IO.userError "handler cancelled")
-  else do
-    IO.sleep 5
-    observedCancellableHandlerLoop sawCancellation
-
 partial def awaitTaskFinished (task : Task α) (remainingMilliseconds : Nat) : IO Bool := do
   if ← IO.hasFinished task then
     pure true
@@ -142,7 +127,8 @@ partial def awaitTaskFinished (task : Task α) (remainingMilliseconds : Nat) : I
 
 partial def awaitNoActiveDispatches (stateMutex : Std.Mutex Grpc.Http2.Connection.State)
     (remainingMilliseconds : Nat) : IO Bool := do
-  if (← stateMutex.atomically get).activeDispatches.isEmpty then
+  let state ← stateMutex.atomically get
+  if state.activeDispatches.isEmpty && state.retiringCalls.isEmpty then
     pure true
   else if remainingMilliseconds == 0 then
     pure false
@@ -381,7 +367,7 @@ def testStreamingDecodedRetentionBound : IO Unit := do
   let state ← stateMutex.atomically get
   expect state.activeRequestStreams.isEmpty
     "streaming gzip expansion must release its producer accounting"
-  expect state.activeDispatches.isEmpty
+  expect (← awaitNoActiveDispatches stateMutex 5000)
     "streaming gzip expansion must cancel and join its handler"
 
 /-- Even if a peer offers a larger table, individual response fields must
@@ -437,8 +423,8 @@ def responseBodyForStream (frames : Array _root_.Http2.Frame) (streamId : Nat) :
       body
 
 /-- A complete, authorized header block with an incomplete body must not rely
-on the socket event loop for deadline delivery.  In particular, arbitrary
-authorization IO on another stream may occupy that loop indefinitely. -/
+on socket activity for deadline delivery. Authorization on another stream
+can suspend without delaying the pending deadline or the reader. -/
 def testPendingBodyDeadlineIndependentOfBlockedAuthorization : IO Unit := do
   let authorizationBlocked ← IO.mkRef false
   let releaseAuthorization ← IO.mkRef false
@@ -449,7 +435,7 @@ def testPendingBodyDeadlineIndependentOfBlockedAuthorization : IO Unit := do
       if _root_.Http2.Headers.get? metadata "authorization" == some "block" then
         authorizationBlocked.set true
         while !(← releaseAuthorization.get) do
-          IO.sleep 1
+          context.sleep 1
       pure (.accept entry.handler))
 
   let scheduler ← Grpc.Http2.Connection.DeadlineScheduler.new
@@ -484,24 +470,22 @@ def testPendingBodyDeadlineIndependentOfBlockedAuthorization : IO Unit := do
       discard <| Std.Async.Async.block <| Grpc.Http2.Connection.cancelActiveSharedOwned stateMutex
       throw (IO.userError status.message)
   | .ok () => pure ()
+  for _ in [:1000] do
+    if (← stateMutex.atomically get).streams.any (·.authorization.isSome) then break
+    IO.sleep 1
   let pendingState ← stateMutex.atomically get
   let some committed := pendingState.streams[0]?.bind (·.authorization)
     | throw (IO.userError "pending body lost its authorization")
-  expect (Grpc.Http2.Connection.nextPendingDeadline? pendingState).isSome
-    "timed request should be waiting for its incomplete body"
-  expect (Grpc.Http2.Connection.nextPendingDeadlineFallback? pendingState).isNone
-    "independent scheduler should suppress the duplicate connection-loop timer"
-  let fallbackState := { pendingState with deadlineScheduler := none }
-  expect (Grpc.Http2.Connection.nextPendingDeadlineFallback? fallbackState).isSome
-    "state owners without an independent scheduler should retain the fallback timer"
+  expectEq (← scheduler.registrationCount) 1
+    "the pending request should have a single deadline registration"
 
   let blockedHeaders := requestHeaders.insert "authorization" "block"
   let blockedBlock ← expectStatusOk
     (_root_.Http2.Hpack.encodeHeaderBlock timedBlock.2 blockedHeaders)
   let blockedWire ← frameWire _root_.Http2.FrameType.headers _root_.Http2.FrameFlag.endHeaders
     3 blockedBlock.1
-  let processing ← IO.asTask <|
-    Std.Async.Async.block <| Grpc.Http2.Connection.processBytesSharedWithOwned registry stateMutex blockedWire emit
+  let processing ← Std.Async.Async.toIO <|
+    Grpc.Http2.Connection.processBytesSharedWithOwned registry stateMutex blockedWire emit
   try
     unless ← awaitFlag authorizationBlocked 1000 do
       throw (IO.userError "second stream did not enter its blocking authorizer")
@@ -510,14 +494,13 @@ def testPendingBodyDeadlineIndependentOfBlockedAuthorization : IO Unit := do
         "pending-body deadline was delayed by another stream's blocking authorizer")
     expectEq (← committed.context.request.cancellation.wait.block) CancellationReason.deadline
       "authorization signal did not expire with the incomplete request"
-    expect (!(← IO.hasFinished processing))
-      "deadline test requires the other stream's authorizer to remain blocked"
+    expect (← awaitTaskFinished processing 1000)
+      "the reader stalled behind a suspended authorizer"
+    expect (!(← releaseAuthorization.get)) "the other stream's authorizer escaped its gate"
     let blocks ← decodeServerHeaderBlocks (← emittedRef.get)
     expectEq (grpcStatusForStream? blocks 1) (some "4")
       "pending-body timer should emit DEADLINE_EXCEEDED"
     releaseAuthorization.set true
-    unless ← awaitTaskFinished processing 1000 do
-      throw (IO.userError "blocked authorizer did not finish after release")
     match processing.get with
     | .error error => throw error
     | .ok (.error status) => throw (IO.userError status.message)
@@ -541,7 +524,7 @@ def testManagedH2CDeadlineThenConnectionReuse : IO Unit := do
   let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun request => do
     if request.data == slowPayload then
       slowStarted.set true
-      IO.sleep 2000
+      request.toRequestContext.sleep 2000
       slowFinishedNaturally.set true
     else if request.data == fastPayload then
       fastHandled.set true
@@ -624,7 +607,7 @@ def testManagedH2CAuthorizerDeadlineThenConnectionReuse : IO Unit := do
       match _root_.Http2.Headers.get? metadata "authorization" with
       | some "slow-deadline" =>
           authorizerStarted.set true
-          IO.sleep 2000
+          context.sleep 2000
           authorizerFinishedNaturally.set true
           pure (.accept entry.handler)
       | _ =>
@@ -697,8 +680,8 @@ def testManagedH2CAuthorizerDeadlineThenConnectionReuse : IO Unit := do
 dispatch and removes stream state without echoing a second RST_STREAM after the
 cancelled handler unwinds. -/
 def testPeerRstCancelsDispatchWithoutEchoReset : IO Unit := do
-  let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun _ =>
-    ExceptT.mk cancellableHandlerLoop
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun request => do
+    throw (← request.toRequestContext.waitCancelled).toStatus
   let headerBlock ← encodedRequestHeaderBlock
   let headersWire ← frameWire _root_.Http2.FrameType.headers _root_.Http2.FrameFlag.endHeaders 1 headerBlock
   let body := grpcMessageBytes (repeatByte 3 5)
@@ -721,14 +704,16 @@ def testPeerRstCancelsDispatchWithoutEchoReset : IO Unit := do
   let sawRst ← awaitFrame emittedRef _root_.Http2.FrameType.rstStream 200
   expect (!sawRst) "peer RST should not provoke a second server RST_STREAM"
 
-/-- A deadline wraps the user handler in a child task.  Peer cancellation must
-reach that exact child rather than merely marking its suspended dispatch owner:
-the polling handler observes cancellation, the dispatch retires without waiting
-for its long deadline, and the peer's terminal RST is not echoed. -/
+/-- A timed handler observes the same reset as its owner. The long-lived
+scheduler registration must disappear without waiting for the deadline. -/
 def testPeerRstCancelsDeadlineHandlerWithoutEchoReset : IO Unit := do
   let sawCancellation ← IO.mkRef false
-  let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun _ =>
-    ExceptT.mk (observedCancellableHandlerLoop sawCancellation)
+  let entered ← IO.mkRef false
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun request => do
+    entered.set true
+    let reason ← request.toRequestContext.waitCancelled
+    sawCancellation.set (reason == .peerReset)
+    throw reason.toStatus
   let timedHeaders := requestHeaders.insert "grpc-timeout" "1H"
   let encodedHeaders ← expectStatusOk (_root_.Http2.Hpack.encodeHeaderBlock {} timedHeaders)
   let headersWire ← frameWire _root_.Http2.FrameType.headers _root_.Http2.FrameFlag.endHeaders 1 encodedHeaders.1
@@ -741,25 +726,28 @@ def testPeerRstCancelsDeadlineHandlerWithoutEchoReset : IO Unit := do
   match ← Std.Async.Async.block <| Grpc.Http2.Connection.processBytesSharedWithOwned registry stateMutex wire emit with
   | .error status => throw (IO.userError status.message)
   | .ok () => pure ()
+  expect (← awaitFlag entered 1000) "timed handler did not begin before reset"
   let rstFrame ← expectStatusOk (_root_.Http2.RstStream.frame 1 _root_.Http2.ErrorCode.cancel)
   let rstWire ← expectStatusOk (_root_.Http2.Frame.encode rstFrame)
-  let rstTask ← IO.asTask
-    (Std.Async.Async.block <| Grpc.Http2.Connection.processBytesSharedWithOwned registry stateMutex rstWire emit)
+  let rstTask ← Std.Async.Async.toIO <|
+    Grpc.Http2.Connection.processBytesSharedWithOwned registry stateMutex rstWire emit
   unless ← awaitTaskFinished rstTask 1000 do
     IO.cancel rstTask
-    throw (IO.userError "peer RST did not promptly retire a deadline-wrapped handler")
+    throw (IO.userError "peer RST did not promptly retire a timed handler")
   match ← IO.wait rstTask with
   | .error error => throw error
   | .ok (.error status) => throw (IO.userError status.message)
   | .ok (.ok ()) => pure ()
+  expect (← awaitNoActiveDispatches stateMutex 1000) "reset left cleanup running"
   expect (← sawCancellation.get)
-    "deadline-wrapped handler did not observe peer cancellation"
+    "timed handler did not observe peer cancellation"
   let state ← stateMutex.atomically get
   expect state.activeDispatches.isEmpty
-    "peer RST should promptly remove the deadline-wrapped dispatch"
+    "peer RST should promptly remove the timed dispatch"
   let sawRst ← awaitFrame emittedRef _root_.Http2.FrameType.rstStream 200
   expect (!sawRst)
-    "peer RST should not provoke a second RST_STREAM from a deadline-wrapped dispatch"
+    "peer RST should not provoke a second RST_STREAM from a timed dispatch"
+  discard <| Std.Async.Async.block <| Grpc.Http2.Connection.cancelActiveSharedOwned stateMutex
 
 private def processShared (registry : Registry) (state : Std.Mutex Grpc.Http2.Connection.State)
     (emit : Array _root_.Http2.Frame → IO Unit) (wire : ByteArray) : IO Unit := do
@@ -804,7 +792,7 @@ private def testResponseHpackCommitOrder : IO Unit := do
       discard <| IO.wait release.result?
     output.modify (·.append frames)
   let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun request => do
-    if request.data == "second".toUTF8 then discard <| IO.wait parked.result?
+    if request.data == "second".toUTF8 then GrpcM.awaitPromise parked
     pure { data := request.data, status := Status.ok }
   let process := processShared registry state emit
   let client := _root_.Http2.Connection.initial .client { headerTableSize := 0 }
@@ -856,7 +844,7 @@ byte just before writer admission. Trigger either an application abort by
 exhausting the pending budget or a protocol reset by a zero window increment. -/
 private def testResetAfterCommittedData (automatic : Bool) : IO Unit := do
   let (state, output) ← sharedConnection
-  let producer ← expectStatusOk <| ← (MessageStream.pipe (α := ByteArray)).run
+  let producer ← expectStatusOk <| ← (MessageStream.pipe (α := ByteArray)).runBlocking
   let registry ← IO.ofExcept <| (Registry.empty.withMaxSendMessageSize 1).registerServerStreaming
     echoMethod fun _ => pure { messages := producer.stream, status := Status.ok }
   state.atomically do
@@ -874,7 +862,7 @@ private def testResetAfterCommittedData (automatic : Bool) : IO Unit := do
   process (← expectStatusOk settings.encode)
   let data ← frameWire .data _root_.Http2.FrameFlag.endStream 1 (grpcMessageBytes .empty)
   process ((← headersFor 1).append data)
-  let send := do expectStatusOk (← (producer.send "x".toUTF8).run)
+  let send := do expectStatusOk (← (producer.send "x".toUTF8).runBlocking)
   send
   let queuedBytes (s : Grpc.Http2.Connection.State) :=
     s.pendingResponses[0]?.bind (·.commands[0]?) |>.map (·.bufferedBytes)
@@ -921,7 +909,7 @@ private def testResetBeforeDataAdmission : IO Unit := do
       if ← sent.swap true then return none
       let data := "late".toUTF8
       ready.resolve ()
-      discard <| IO.wait release.result?
+      GrpcM.awaitPromise release
       return some data
     cancel := do release.resolve ()
   }
@@ -938,6 +926,7 @@ private def testResetBeforeDataAdmission : IO Unit := do
     (some 0) "expected zero stream credit"
   let reset ← expectStatusOk <| _root_.Http2.RstStream.frame 1 .cancel
   process (← expectStatusOk reset.encode)
+  expect (← awaitNoActiveDispatches state 5000) "reset did not finish late cleanup"
   let final ← state.atomically get
   expect final.pendingResponses.isEmpty "late DATA or trailers retained after peer reset"
   let frames := (← output.get).filter (·.header.streamId == 1)
@@ -957,8 +946,10 @@ private def testResetInRejectionChunk : IO Unit := do
   let body := grpcMessageBytes "echo".toUTF8
   let data := fun id => frameWire .data _root_.Http2.FrameFlag.endStream id body
   process ((← headersFor 1) ++ (← data 1))
-  expect (← awaitNoActiveDispatches state 5000) "first echo did not retire"
+  awaitConnection state (fun s => !s.pendingResponses.isEmpty) "first echo was not queued"
   let parked ← state.atomically get
+  expect (parked.activeDispatches.size == 1)
+    "queued trailers must remain owned until DATA is reserved or the peer resets"
   expectEq (_root_.Http2.Connection.outboundCredit? parked.protocol 1) (some 0)
     "expected zero credit on stream 1"
   expect (parked.pendingResponses.any fun q =>
@@ -1061,31 +1052,26 @@ private def testPendingBodyDeadlineRemoval : IO Unit := do
   finally
     discard <| Std.Async.Async.block <| Grpc.Http2.Connection.cancelActiveSharedOwned state
 
-private def testAuthorizationDeadlineFallback : IO Unit := do
+private def testLazyAuthorizationScheduler : IO Unit := do
   let (state, output) ← sharedConnection
   let entered ← IO.mkRef false
-  let release ← IO.mkRef false
   let sawCancel ← IO.mkRef false
-  let registry := (← IO.ofExcept echoRegistry).withRequestHeaderAuthorizer fun entry _ => do
+  let registry := (← IO.ofExcept echoRegistry).withRequestHeaderAuthorizer fun entry ctx => do
     entered.set true
-    while !(← release.get) && !(← IO.checkCanceled) do IO.sleep 1
-    sawCancel.set (← IO.checkCanceled)
+    sawCancel.set ((← ctx.waitCancelled) == .deadline)
     pure (.accept entry.handler)
   let wire ← headersFor 1 (requestHeaders.insert "grpc-timeout" "250m")
-  let process := processShared registry state (fun frames => output.modify (·.append frames))
-  let task ← IO.asTask (process wire)
   try
-    expect (← awaitFlag entered 5000) "fallback authorizer was never entered"
-    expect (← awaitTaskFinished task 5000) "unscheduled authorization never timed out"
-    if let .error error := task.get then throw error
-    expect (← sawCancel.get) "fallback timer did not cancel the exact authorization child"
+    processShared registry state (fun frames => output.modify (·.append frames)) wire
+    expect (← awaitFlag entered 5000) "authorizer was never entered"
+    expect (← awaitFlag sawCancel 5000) "lazy scheduler did not cancel authorization"
+    expect (← awaitNoActiveDispatches state 5000) "authorization cleanup was not joined"
+    let some scheduler := (← state.atomically get).deadlineScheduler
+      | throw (IO.userError "the first timed call did not install the scheduler")
+    expectEq (← scheduler.registrationCount) 0 "expired registration was retained"
     expectEq (grpcStatusForStream? (← decodeServerHeaderBlocks (← output.get)) 1) (some "4")
-      "fallback authorization deadline must produce DEADLINE_EXCEEDED"
-    expect ((← state.atomically get).activeAuthorizations.isEmpty)
-      "fallback deadline retained its authorization"
+      "authorization deadline must produce DEADLINE_EXCEEDED"
   finally
-    release.set true
-    discard <| IO.wait task
     discard <| Std.Async.Async.block <| Grpc.Http2.Connection.cancelActiveSharedOwned state
 
 /-- Keep a streaming handler alive after cancelling only its own request
@@ -1098,7 +1084,7 @@ private def testRequestStreamCancellationIsolation : IO Unit := do
   let registry ← IO.ofExcept <| (← IO.ofExcept echoRegistry).registerClientStreaming method fun request => do
     request.messages.cancel
     cancelled.set true
-    while !(← release.get) do IO.sleep 1
+    while !(← release.get) do request.toRequestContext.sleep 1
     pure { metadata := {}, data := "done".toUTF8, status := Status.ok }
   let process := processShared registry state (fun frames => output.modify (·.append frames))
   let body := grpcMessageBytes "other stream".toUTF8
@@ -1146,20 +1132,19 @@ private def testStreamingRequestTrailers : IO Unit := do
     "valid streaming request did not deliver its complete message"
 
 /-- Exceed the h2c byte budget from a detached handler exactly while the
-connection loop is inside an untimed authorizer for another stream. -/
+call task is inside an untimed authorizer for another stream. -/
 private def testPlaintextWriterOverflow : IO Unit := do
   let entered ← IO.mkRef false
   let release ← IO.mkRef false
   let sawCancel ← IO.mkRef false
-  let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun _ => do
-      while !(← entered.get) && !(← release.get) do IO.sleep 1
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun request => do
+      while !(← entered.get) && !(← release.get) do request.toRequestContext.sleep 1
       pure { metadata := {}, data := repeatByte 4096 42, status := Status.ok }
   let registry := registry.withRequestHeaderAuthorizer (fun entry context => do
       let metadata := context.metadata
       if metadata.get? "authorization" == some "block" then
         entered.set true
-        while !(← release.get) && !(← IO.checkCanceled) do IO.sleep 1
-        sawCancel.set (← IO.checkCanceled)
+        sawCancel.set ((← context.waitCancelled) == .disconnected)
       pure (.accept entry.handler))
   let server ← Grpc.Server.serve registry {
     address := Grpc.Server.loopback 0
@@ -1191,7 +1176,183 @@ private def testPlaintextWriterOverflow : IO Unit := do
     Grpc.Server.shutdown server
     Grpc.Server.wait server
 
+/-- Advancing the lifecycle on enqueue would incorrectly publish OK at zero
+credit, or allow DEADLINE_EXCEEDED between a prefix and its payload. -/
+private def testExpiryAtStreamWindow (credit : Nat) : IO Unit := do
+  let (state, output) ← sharedConnection
+  let signal ← IO.mkRef (none : Option CancellationSignal)
+  let cancelled ← IO.mkRef 0
+  let registry ← IO.ofExcept <| Registry.empty.registerServerStreaming echoMethod fun request => do
+    signal.set (some request.cancellation)
+    let stream ← MessageStream.ofArray #["x".toUTF8]
+    let messages := { stream with cancel := do
+      cancelled.modify (· + 1)
+      stream.cancel }
+    return { messages, status := Status.ok }
+  let process := processShared registry state (fun frames => output.modify (· ++ frames))
+  try
+    let settings ← expectStatusOk <| _root_.Http2.Settings.frame #[{
+      id := .initialWindowSize, value := credit }]
+    process (← expectStatusOk settings.encode)
+    let headers ← headersFor 1 (requestHeaders.insert "grpc-timeout" "300m")
+    let data ← frameWire .data _root_.Http2.FrameFlag.endStream 1 (grpcMessageBytes .empty)
+    process (headers ++ data)
+    awaitConnection state (fun s => s.pendingResponses.any (fun q =>
+      q.commands.size == 2 && q.commands[0]?.any (·.bufferedBytes == 6 - credit)))
+      "queued DATA and trailers were not retained until credit"
+    expect (← awaitNoActiveDispatches state 5000) "deadline did not release the blocked send"
+    let some observed ← signal.get | throw (IO.userError "missing call signal")
+    expectEq (← observed.reason?) (some .deadline) "blocked output did not expire the call"
+    let frames := (← output.get).filter (·.header.streamId == 1)
+    if credit == 0 then
+      expectEq (frames.map (·.header.frameType)) #[.headers, .headers]
+        "zero credit should only produce initial headers and deadline trailers"
+      let blocks ← decodeServerHeaderBlocks frames
+      expectEq (grpcStatusForStream? blocks 1) (some "4") "wrong deadline status"
+      expect (blocks[1]?.all (fun b => (b.headers.get? ":status").isNone))
+        "deadline trailers repeated :status"
+    else
+      expectEq (frames.map (·.header.frameType)) #[.headers, .data, .rstStream]
+        "deadline trailers interleaved with partial DATA"
+      expectEq (← expectStatusOk <| _root_.Http2.RstStream.decode frames[2]!) .cancel
+        "expiry after partial DATA must send CANCEL"
+      expectEq frames[1]!.payload.size credit "incorrect reserved prefix"
+    expectEq (← cancelled.get) 1 "blocked output lost its stream cleanup after EOF"
+    let retired ← state.atomically get
+    expect (retired.pendingResponses.isEmpty && retired.retiringTasksStarted == 1)
+      "expired output lost its external cleanup or retained DATA"
+  finally
+    discard <| (Grpc.Http2.Connection.cancelActiveSharedOwned state).block
+
+/-- Block the transport after a successful terminal commit. Two other
+deadlines must both fence their calls while writer admission is blocked.
+The earlier success must remain the only terminal for its stream. -/
+private def testExpiryBehindWriter : IO Unit := do
+  let (state, output) ← sharedConnection
+  let parked ← IO.Promise.new
+  let release ← IO.Promise.new
+  let first ← IO.mkRef (none : Option CancellationSignal)
+  let cancellations ← IO.mkRef 0
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun request => do
+    if request.data == "first".toUTF8 then
+      first.set (some request.cancellation)
+    else
+      let reason ← request.toRequestContext.waitCancelled
+      if reason == .deadline then cancellations.modify (· + 1)
+      throw reason.toStatus
+    return { data := request.data, status := Status.ok }
+  let emit (frames : Array _root_.Http2.Frame) : IO Unit := do
+    if streamEnded 1 frames then
+      parked.resolve ()
+      discard <| IO.wait release.result?
+    output.modify (· ++ frames)
+  let process := processShared registry state emit
+  let wire (id : Nat) (timeout : String) (text : String) : IO ByteArray := do
+    let headers ← headersFor id (requestHeaders.insert "grpc-timeout" timeout)
+    return headers ++ (← frameWire .data _root_.Http2.FrameFlag.endStream id
+      (grpcMessageBytes text.toUTF8))
+  try
+    process (← wire 1 "200m" "first")
+    expect (← awaitTaskFinished parked.result? 5000) "terminal commit did not reach the writer"
+    let some scheduler := (← state.atomically get).deadlineScheduler
+      | throw (IO.userError "no timed scheduler")
+    expectEq (← scheduler.registrationCount) 0 "terminal commit retained its timer"
+    -- HEADERS alone do not require the writer to return connection DATA credit.
+    let headers ← headersFor 3 (requestHeaders.insert "grpc-timeout" "300m")
+    let later ← headersFor 5 (requestHeaders.insert "grpc-timeout" "450m")
+    process (headers ++ later)
+    awaitConnection state (fun s => s.retiringCalls.size == 2 && s.pendingWrites == 3)
+      "one deadline blocked scheduler delivery to a later call"
+    let some observed ← first.get | throw (IO.userError "first handler not captured")
+    expect (!(← observed.isCancelled)) "deadline overwrote a committed terminal"
+    expectEq (← scheduler.registrationCount) 0 "scheduler retained expired calls"
+    expect ((← output.get).all (·.header.frameType == .windowUpdate))
+      "a response overtook the first writer position"
+  finally
+    release.resolve ()
+  expect (← awaitNoActiveDispatches state 5000) "writer release stranded a retiring call"
+  let blocks ← decodeServerHeaderBlocks (← output.get)
+  expectEq (blocks.filterMap fun b => b.headers.get? "grpc-status") #["0", "4", "4"]
+    "deadline output was duplicated, lost or reordered"
+  expectEq (← cancellations.get) 0 "incomplete requests entered application handlers"
+  discard <| (Grpc.Http2.Connection.cancelActiveSharedOwned state).block
+
+/-- Feed a complete message and part of the next prefix before effectful
+authorization returns. The initial bytes and live feed must stay in order. -/
+private def testStagedStreamingInput : IO Unit := do
+  let (state, output) ← sharedConnection
+  let entered ← IO.mkRef false
+  let allow ← IO.Promise.new
+  let first ← IO.mkRef false
+  let base ← IO.ofExcept <| Registry.empty.registerClientStreaming echoMethod fun request => do
+    let some head ← request.messages.recv? | throw (Status.internal "missing staged head")
+    first.set true
+    let tail ← request.messages.collectUpTo 2
+    return { data := tail.foldl ByteArray.append head, status := Status.ok }
+  let registry := base.withRequestHeaderAuthorizer fun entry ctx => do
+    entered.set true
+    ctx.awaitPromise allow
+    return .accept entry.handler
+  let process := processShared registry state (fun frames => output.modify (· ++ frames))
+  let second := grpcMessageBytes "second".toUTF8
+  let prefixBytes := grpcMessageBytes "first".toUTF8 ++ second.extract 0 3
+  let rest := second.extract 3 second.size ++ grpcMessageBytes "third".toUTF8
+  try
+    process ((← headersFor 1) ++ (← frameWire .data 0 1 prefixBytes))
+    expect (← awaitFlag entered 1000) "authorizer did not start at END_HEADERS"
+    let pending ← state.atomically get
+    expect (pending.activeRequestStreams.isEmpty && !(← first.get) &&
+        pending.streams[0]?.any (fun s => s.authorization.isNone && s.body == prefixBytes))
+      "pre-authorization DATA reached a handler or was discarded"
+    expect (!(← output.get).any (fun f => f.header.streamId == 1))
+      "pre-authorization DATA was credited early"
+    allow.resolve ()
+    expect (← awaitFlag first 1000) "staged message was not available before END_STREAM"
+    process (← frameWire .data _root_.Http2.FrameFlag.endStream 1 rest)
+    expect (← awaitNoActiveDispatches state 5000) "staged stream did not retire"
+    let frames ← output.get
+    expectEq (responseBodyForStream frames 1) (grpcMessageBytes "firstsecondthird".toUTF8)
+      "staged and live streaming fragments were reordered"
+    expectEq (grpcStatusForStream? (← decodeServerHeaderBlocks frames) 1) (some "0")
+      "staged request failed"
+  finally
+    allow.resolve ()
+    discard <| (Grpc.Http2.Connection.cancelActiveSharedOwned state).block
+
+/-- A rejected staged prefix must never reach the gRPC decompressor or handler. -/
+private def testRejectedStagedInput : IO Unit := do
+  let (state, output) ← sharedConnection
+  let deny ← IO.Promise.new
+  let invoked ← IO.mkRef false
+  let base ← IO.ofExcept <| Registry.empty.registerUnary echoMethod fun _ => do
+    invoked.set true
+    return { data := .empty, status := Status.ok }
+  let registry := base.withRequestHeaderAuthorizer fun _ ctx => do
+    ctx.awaitPromise deny
+    return .reject (Status.error .unauthenticated "denied")
+  let process := processShared registry state (fun frames => output.modify (· ++ frames))
+  try
+    let invalid := ByteArray.mk #[0xff, 0xff, 0xff, 0xff, 0xff]
+    process ((← headersFor 1) ++ (← frameWire .data _root_.Http2.FrameFlag.endStream 1 invalid))
+    expect ((← state.atomically get).streams[0]?.any (·.body == invalid))
+      "malformed DATA was processed before authorization"
+    deny.resolve ()
+    expect (← awaitNoActiveDispatches state 5000) "denied request was retained"
+    expect (!(← invoked.get)) "denied request invoked the handler"
+    let blocks ← decodeServerHeaderBlocks (← output.get)
+    expectEq (grpcStatusForStream? blocks 1) (some "16") "DATA error overtook the policy"
+  finally
+    deny.resolve ()
+    discard <| (Grpc.Http2.Connection.cancelActiveSharedOwned state).block
+
 def main : IO Unit := do
+  testStagedStreamingInput
+  testRejectedStagedInput
+  IO.println "authorization preserves staged streaming fragments and fences rejected DATA"
+  testExpiryAtStreamWindow 0
+  testExpiryAtStreamWindow 1
+  testExpiryBehindWriter
+  IO.println "deadline serialization respects DATA boundaries and writer admission"
   testWindowUpdateDuringResponseAdmission
   IO.println "WINDOW_UPDATE respects response admission order"
   testResetAfterCommittedData false
@@ -1203,8 +1364,8 @@ def main : IO Unit := do
   IO.println "peer reset discards queued DATA during another stream's rejection"
   testPendingBodyDeadlineRemoval
   IO.println "pending deadlines removed on completion, trailers and resets"
-  testAuthorizationDeadlineFallback
-  IO.println "authorization uses the local timer without a scheduler"
+  testLazyAuthorizationScheduler
+  IO.println "timed authorization lazily installs the connection scheduler"
   testRequestStreamCancellationIsolation
   IO.println "input cancellation preserves multiplexed streams"
   testStreamingRequestTrailers
@@ -1227,7 +1388,7 @@ def main : IO Unit := do
   testPeerRstCancelsDispatchWithoutEchoReset
   IO.println "peer RST cancels dispatch without an echo reset"
   testPeerRstCancelsDeadlineHandlerWithoutEchoReset
-  IO.println "peer RST cancels a deadline-wrapped handler without an echo reset"
+  IO.println "peer RST cancels a timed handler without an echo reset"
   testManagedH2CDeadlineThenConnectionReuse
   IO.println "managed h2c handler deadline preserves connection reuse"
   testManagedH2CAuthorizerDeadlineThenConnectionReuse

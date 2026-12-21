@@ -224,15 +224,7 @@ private def closeFlushTimeoutMs : Nat := 200
 /-- A failed write also ends the wait. Selecting on completion disarms the
 timeout before the connection owner exits, even when teardown finishes early. -/
 private def waitForFlush (task : AsyncTask Unit) : Async Bool := do
-  let finished : Selector Unit := {
-    tryFn := do
-      if ← IO.hasFinished task then return some ()
-      return none
-    registerFn := fun waiter => do
-      BaseIO.chainTask task fun _ =>
-        waiter.race (pure ()) fun promise => promise.resolve (.ok ())
-    unregisterFn := pure ()
-  }
+  let finished ← Grpc.Internal.taskSelector task
   let timer ← Selector.sleep (Std.Time.Millisecond.Offset.ofNat closeFlushTimeoutMs)
   Selectable.one #[
     Selectable.case finished fun _ => pure true,
@@ -339,15 +331,15 @@ private def getConnectionState (stateMutex : Std.Mutex Connection.State) : IO Co
   stateMutex.atomically get
 
 private def sendInitialSettings (stateMutex : Std.Mutex Connection.State)
-    (send : ByteArray → IO Unit) : IO Unit := do
-  let result ← Connection.commitFrames stateMutex (Connection.emitEncoded send) do
+    (send : ByteArray → IO Unit) : Async Unit := do
+  let result ← Connection.commitFramesAsync stateMutex (Connection.emitEncoded send) do
     let state ← get
     pure <| (ofHttp2 (_root_.Http2.Connection.initialSettingsFrame state.protocol)).map (#[·])
   ofStatusExcept result
 
 private def sendGoAway (writer : SocketWriter) (stateMutex : Std.Mutex Connection.State)
-    (error : Connection.ProcessError) : IO Unit := do
-  discard <| Connection.commitFrames stateMutex (Connection.emitEncoded (sendBytes writer)) do
+    (error : Connection.ProcessError) : Async Unit := do
+  discard <| Connection.commitFramesAsync stateMutex (Connection.emitEncoded (sendBytes writer)) do
     let state ← get
     if !state.protocol.prefaceReceived then return .ok #[]
     pure <| (errorGoAwayFrame state error).map (#[·])
@@ -369,10 +361,10 @@ private def sendGracefulGoAway (connection : ActiveConnection) : IO Unit := do
 tighten a graceful shutdown once while retaining the last stream bound. -/
 private def sendCauseGoAway (plainWriter? : Option SocketWriter)
     (tls? : Option _root_.Http2.Tls.ServerSession)
-    (stateMutex : Std.Mutex Connection.State) (cause : CloseCause) : IO Unit := do
+    (stateMutex : Std.Mutex Connection.State) (cause : CloseCause) : Async Unit := do
   if !cause.notifiesPeer then return
   let emit := Connection.emitEncoded (sendConnectionBytes plainWriter? tls?)
-  discard <| Connection.commitFrames stateMutex emit do
+  discard <| Connection.commitFramesAsync stateMutex emit do
     let state ← get
     let fatal := cause.errorCode != _root_.Http2.ErrorCode.noError
     let eligible :=
@@ -579,48 +571,24 @@ private def stopDrainedConnection (connection : ActiveConnection) : IO Bool := d
 private inductive ConnectionEvent where
   | received (chunk? : Option ByteArray)
   | stop
-  | deadline
-
-private def deadlineMillisecondsFromNow (deadline : MonoInstantNs) : IO Nat := do
-  return (deadline.remainingAt (← MonoInstantNs.now)).timerChunkMs
 
 private def nextConnectionEvent (config : Config) (client : TCP.Socket.Client)
-    (stopToken : Std.CancellationToken) (deadline? : Option MonoInstantNs := none) :
+    (stopToken : Std.CancellationToken) :
     Std.Async.Async ConnectionEvent := do
-  let events := #[
+  Std.Async.Selectable.one #[
     Std.Async.Selectable.case (client.recvSelector config.readSize) fun chunk? =>
       pure (ConnectionEvent.received chunk?),
     Std.Async.Selectable.case (Grpc.Internal.safeTokenSelector stopToken) fun _ =>
       pure ConnectionEvent.stop
   ]
-  match deadline? with
-  | none => Std.Async.Selectable.one events
-  | some deadline =>
-      let remaining ← deadlineMillisecondsFromNow deadline
-      -- Do not race an already-due zero timer with a continuously readable
-      -- socket: repeated recv wins could otherwise starve deadline delivery.
-      if remaining == 0 then
-        pure ConnectionEvent.deadline
-      else
-        let timer ← Std.Async.Selector.sleep
-          (Std.Time.Millisecond.Offset.ofNat remaining)
-        Std.Async.Selectable.one <| events.push <|
-          Std.Async.Selectable.case timer fun _ => pure ConnectionEvent.deadline
 
 private partial def serveClientLoop (registry : Registry) (config : Config)
     (client : TCP.Socket.Client) (writer : SocketWriter)
     (stateMutex : Std.Mutex Connection.State) (stopToken : Std.CancellationToken) :
     Std.Async.Async Connection.State := do
-  let deadline? := Connection.nextPendingDeadlineFallback? (← getConnectionState stateMutex)
-  match ← nextConnectionEvent config client stopToken deadline? with
+  match ← nextConnectionEvent config client stopToken with
   | .stop => Connection.cancelActiveSharedOwned stateMutex .shutdown
   | .received none => Connection.cancelActiveSharedOwned stateMutex
-  | .deadline =>
-      match ← Connection.expirePendingDeadlinesEncodedSharedWith stateMutex (sendBytes writer) with
-      | .ok () => serveClientLoop registry config client writer stateMutex stopToken
-      | .error status =>
-          sendGoAway writer stateMutex (.application status)
-          Connection.cancelActiveSharedOwned stateMutex
   | .received (some chunk) =>
       if chunk.isEmpty then
         serveClientLoop registry config client writer stateMutex stopToken
@@ -637,8 +605,8 @@ private def keepalivePingPayload : ByteArray :=
   ByteArray.mk #[0x67, 0x72, 0x70, 0x63, 0x6c, 0x65, 0x61, 0x6e]
 
 private def sendKeepalivePing (send : ByteArray -> IO Unit)
-    (stateMutex : Std.Mutex Connection.State) : IO Bool := do
-  let result ← Connection.commitFrames stateMutex (Connection.emitEncoded send) do
+    (stateMutex : Std.Mutex Connection.State) : Async Bool := do
+  let result ← Connection.commitFramesAsync stateMutex (Connection.emitEncoded send) do
     let state ← get
     if state.closing then return .error (Status.cancelled "HTTP/2 connection is closing")
     match ofHttp2 <| _root_.Http2.Ping.frame keepalivePingPayload with
@@ -759,8 +727,7 @@ private partial def serveManagedClientLoop (registry : Registry) (config : Confi
     (stateMutex : Std.Mutex Connection.State)
     (stopToken : Std.CancellationToken) (closeCause : IO.Ref (Option CloseCause)) :
     Std.Async.Async Connection.State := do
-  let deadline? := Connection.nextPendingDeadlineFallback? (← getConnectionState stateMutex)
-  match ← nextConnectionEvent config client stopToken deadline? with
+  match ← nextConnectionEvent config client stopToken with
   | ConnectionEvent.stop =>
       -- Whoever cancelled the token recorded why; a bare shutdown did not.
       reportCloseCause closeCause CloseCause.serverShutdown
@@ -768,14 +735,6 @@ private partial def serveManagedClientLoop (registry : Registry) (config : Confi
   | ConnectionEvent.received none =>
       reportCloseCause closeCause CloseCause.peerClosed
       Connection.cancelActiveSharedOwned stateMutex
-  | ConnectionEvent.deadline =>
-      match ← Connection.expirePendingDeadlinesEncodedSharedWith
-          stateMutex (sendBytes writer) with
-      | .ok () =>
-          serveManagedClientLoop registry config client writer stateMutex stopToken closeCause
-      | .error status =>
-          reportCloseCause closeCause (CloseCause.protocolError (.application status))
-          Connection.cancelActiveSharedOwned stateMutex
   | ConnectionEvent.received (some chunk) =>
       if chunk.isEmpty then
         if Connection.isDrainedAfterOutboundGoAway (← getConnectionState stateMutex) then
@@ -835,9 +794,9 @@ private def finishManagedClient (server : Server) (id : Nat) (client : TCP.Socke
   | none => pure ()
   | some task =>
       try Std.Async.Async.ofAsyncTask task catch _ => pure ()
-  -- Full dispatch and user-stream cancellation runs only here, inside the
-  -- retained connection owner. An uncooperative nested task therefore keeps
-  -- this exact owner registered and is reported by finite Server.wait.
+  -- Join both active and retiring calls inside the retained connection
+  -- owner. An uncooperative task keeps this exact owner registered and
+  -- is reported by finite Server.wait.
   discard <| Connection.cancelActiveSharedOwned stateMutex
   let cause := (← closeCause.get).getD CloseCause.peerClosed
   recordClosedConnection server id cause
@@ -1042,10 +1001,9 @@ private inductive TlsConnectionEvent where
   | received (chunk? : Option ByteArray)
   | stop
   | writerFailed
-  | deadline
 
 private def nextTlsConnectionEvent (config : Config) (session : _root_.Http2.Tls.ServerSession)
-    (stopToken : Std.CancellationToken) (deadline? : Option MonoInstantNs := none) :
+    (stopToken : Std.CancellationToken) :
     Std.Async.Async TlsConnectionEvent := do
   if ← stopToken.isCancelled then return .stop
   -- A final read can include close_notify, but a local writer failure can
@@ -1053,7 +1011,7 @@ private def nextTlsConnectionEvent (config : Config) (session : _root_.Http2.Tls
   if ← session.peerClosed then
     if (← session.writerFailure?).isSome then return .writerFailed
     return .received none
-  let events := #[
+  Std.Async.Selectable.one #[
     Std.Async.Selectable.case (session.socket.recvSelector config.readSize) fun chunk? =>
       pure (TlsConnectionEvent.received chunk?),
     Std.Async.Selectable.case (Grpc.Internal.safeTokenSelector stopToken) fun _ =>
@@ -1061,26 +1019,15 @@ private def nextTlsConnectionEvent (config : Config) (session : _root_.Http2.Tls
     Std.Async.Selectable.case session.writerFailureSelector fun _ =>
       pure TlsConnectionEvent.writerFailed
   ]
-  match deadline? with
-  | none => Std.Async.Selectable.one events
-  | some deadline =>
-      let remaining ← deadlineMillisecondsFromNow deadline
-      if remaining == 0 then
-        pure TlsConnectionEvent.deadline
-      else
-        let timer ← Std.Async.Selector.sleep
-          (Std.Time.Millisecond.Offset.ofNat remaining)
-        Std.Async.Selectable.one <| events.push <|
-          Std.Async.Selectable.case timer fun _ => pure TlsConnectionEvent.deadline
 
-/-- A reader can already be joining a handler or a stream-local cancellation
-callback when the writer fails. The retained watcher fences dispatches and
+/-- A reader may be awaiting writer admission when the writer fails.
+The retained watcher fences dispatches and
 retires the failed transport independently. Return true if it did so. -/
 private def watchTlsWriterFailure (session : _root_.Http2.Tls.ServerSession)
     (stateMutex : Std.Mutex Connection.State) (stopToken finalizing : Std.CancellationToken)
     (closeCause : IO.Ref (Option CloseCause)) : Std.Async.Async Bool := do
-  -- Keepalive or forced stop can fire while the reader is stuck in a reset
-  -- callback and a committed response is still waiting for TLS admission.
+  -- Keepalive or forced stop can fire while a committed response is
+  -- still waiting for TLS admission.
   -- Only the finalizer can take over transport retirement from this watcher.
   Std.Async.Selectable.one #[
     Std.Async.Selectable.case session.writerFailureSelector fun _ => pure (),
@@ -1123,19 +1070,11 @@ private partial def serveTlsClientLoop (registry : Registry) (config : Config)
     (session : _root_.Http2.Tls.ServerSession) (stateMutex : Std.Mutex Connection.State)
     (stopToken : Std.CancellationToken) (closeCause : IO.Ref (Option CloseCause)) :
     Std.Async.Async Unit := do
-  let deadline? := Connection.nextPendingDeadlineFallback? (← getConnectionState stateMutex)
-  match ← nextTlsConnectionEvent config session stopToken deadline? with
+  match ← nextTlsConnectionEvent config session stopToken with
   | TlsConnectionEvent.stop =>
       reportTlsCloseCause session closeCause .serverShutdown
   | TlsConnectionEvent.writerFailed =>
       reportTlsCloseCause session closeCause (.transportError "TLS record writer stopped")
-  | TlsConnectionEvent.deadline =>
-      match ← Connection.expirePendingDeadlinesEncodedSharedWith
-          stateMutex (tlsServerSend session stateMutex) with
-      | .ok () =>
-          serveTlsClientLoop registry config session stateMutex stopToken closeCause
-      | .error status =>
-          reportTlsCloseCause session closeCause (.protocolError (.application status))
   | TlsConnectionEvent.received none =>
       session.receiveEOF
       reportTlsCloseCause session closeCause .peerClosed

@@ -43,13 +43,9 @@ private def settleTask (task : Task α) : IO Unit := do
   | none => IO.cancel task
 
 private def awaitPromise (promise : IO.Promise α) (description : String) : IO α := do
-  let waiter ← IO.asTask do
-    match ← IO.wait promise.result? with
-    | some value => pure value
-    | none => throw (IO.userError s!"{description}: promise was dropped")
-  match ← awaitTaskResult waiter description with
-  | .ok value => pure value
-  | .error error => throw error
+  let some value ← awaitTaskResult promise.result? description
+    | throw (IO.userError s!"{description}: promise was dropped")
+  return value
 
 private partial def awaitCondition (description : String) (remaining : Nat)
     (condition : IO Bool) : IO Unit := do
@@ -174,11 +170,25 @@ private def cancelHarness (harness : ConnectionHarness) : IO Unit := do
   catch _ =>
     pure ()
 
-/- A peer reset removes the stream from connection state before joining its
-exact handler task. A handler suspended on a Promise deliberately ignores task
-cancellation; the next decoded stream must remain behind that join and then
-run normally once the original task is released. -/
-private def testResetWaitsForUncooperativeHandler : IO Unit := do
+/-- The reader is free to admit later streams. The connection owner must
+still keep the cancelled operation and wait for its exact retirement. -/
+private def checkRetirement (harness : ConnectionHarness) (release : IO.Promise Unit) : IO Unit := do
+  let state ← harness.state.atomically get
+  let some retiring := state.retiringCalls[0]?
+    | throw (IO.userError "reset dropped the exact cancelled task")
+  expect (state.retiringCalls.size == 1 && state.retiringTasksStarted == 1 &&
+      retiring.dispatch.streamId == 1) "unexpected retirement owner"
+  expect (!(← IO.hasFinished retiring.task)) "retirement escaped a blocked handler"
+  let joining ← Std.Async.Async.toIO (Grpc.Http2.Connection.cancelActiveSharedOwned harness.state)
+  expect (!(← IO.hasFinished joining)) "connection cleanup skipped a retiring call"
+  release.resolve ()
+  let .ok final ← awaitTaskResult joining "join the retiring call"
+    | throw (IO.userError "retirement join failed")
+  expect (final.retiringCalls.isEmpty && final.activeDispatches.isEmpty &&
+    (← IO.hasFinished retiring.dispatch.task) && (← IO.hasFinished retiring.task))
+    "connection cleanup returned before the exact tasks"
+
+private def testResetDuringUncooperativeHandler : IO Unit := do
   let slowMethod := methodNamed "SlowUnary"
   let fastMethod := methodNamed "FastAfterUnaryReset"
   let handlerEntered ← IO.Promise.new
@@ -188,10 +198,8 @@ private def testResetWaitsForUncooperativeHandler : IO Unit := do
   let registry ← IO.ofExcept <| Registry.empty.registerUnary slowMethod (fun request => do
       observed.set (some request.cancellation)
       handlerEntered.resolve ()
-      match ← IO.wait releaseHandler.result? with
-      | none => throw (Status.internal "slow unary release gate was dropped")
-      | some () =>
-          pure { data := request.data, status := Status.ok })
+      GrpcM.awaitPromise releaseHandler
+      pure { data := request.data, status := Status.ok })
   let registry ← IO.ofExcept <| registry.registerUnary fastMethod (fun request => do
       fastEntered.resolve ()
       pure { data := request.data, status := Status.ok })
@@ -214,24 +222,19 @@ private def testResetWaitsForUncooperativeHandler : IO Unit := do
     let some signal ← observed.get | throw (IO.userError "handler context was not captured")
     awaitCondition "handler did not observe peer reset" watchdogMilliseconds do
       pure ((← signal.reason?) == some .peerReset)
-    expect (!(← IO.hasFinished processing))
-      "frame processing escaped an uncooperative cancelled handler"
-    expect (!(← fastEntered.isResolved))
-      "the later stream entered while cancelled-handler cleanup was blocked"
-
-    releaseHandler.resolve ()
-    awaitProcess processing "finish reset-time handler cleanup"
+    awaitProcess processing "later frames stalled behind a cancelled handler"
     expectFastResponseEventually harness fastEntered
+    checkRetirement harness releaseHandler
+    expect (!(← harness.emitted.get).any (·.header.streamId == 1))
+      "a late unary result escaped the reset fence"
   finally
     releaseHandler.resolve ()
     if let some processing ← processingRef.get then settleTask processing
     cancelHarness harness
 
-/- Response-stream cancellation is taken exactly once before the cancelled
-dispatch is joined. Holding that callback proves that later frames on the same
-connection remain parked; releasing it also wakes the cancelled recv task so
-the owner can retire and process the following stream. -/
-private def testResetWaitsForUncooperativeStreamCancel : IO Unit := do
+/-- The response cancel callback deliberately suspends. The later frame
+must complete before the callback releases the blocked receive. -/
+private def testResetDuringUncooperativeStreamCancel : IO Unit := do
   let streamMethod := methodNamed "SlowResponseStream"
   let fastMethod := methodNamed "FastAfterStreamReset"
   let recvEntered ← IO.Promise.new
@@ -245,16 +248,13 @@ private def testResetWaitsForUncooperativeStreamCancel : IO Unit := do
         messages := {
           recv? := do
             recvEntered.resolve ()
-            match ← IO.wait releaseRecv.result? with
-            | none => throw (Status.internal "response recv release gate was dropped")
-            | some () => pure none
+            GrpcM.awaitPromise releaseRecv
+            pure none
           cancel := do
             cancelCount.modify fun count => count + 1
             cancelEntered.resolve ()
-            match ← IO.wait releaseCancel.result? with
-            | none => throw (Status.internal "response cancel release gate was dropped")
-            | some () =>
-                releaseRecv.resolve ()
+            GrpcM.awaitPromise releaseCancel
+            releaseRecv.resolve ()
         }
         status := Status.ok
       })
@@ -280,14 +280,9 @@ private def testResetWaitsForUncooperativeStreamCancel : IO Unit := do
     expectResetCleanupEntered harness
     expectEq (← cancelCount.get) 1
       "reset must take the response stream cancel callback exactly once"
-    expect (!(← IO.hasFinished processing))
-      "frame processing escaped an uncooperative stream cancel callback"
-    expect (!(← fastEntered.isResolved))
-      "the later stream entered while stream-cancel cleanup was blocked"
-
-    releaseCancel.resolve ()
-    awaitProcess processing "finish reset-time response stream cleanup"
+    awaitProcess processing "later frames stalled behind stream cancellation"
     expectFastResponseEventually harness fastEntered
+    checkRetirement harness releaseCancel
     expectEq (← cancelCount.get) 1
       "response stream cancellation ran more than once during retirement"
   finally
@@ -313,6 +308,8 @@ private def testPendingBodySignal : IO Unit := do
         "encode pending request"
       let headers ← frameWire .headers _root_.Http2.FrameFlag.endHeaders 1 encoded.1
       discard <| expectOk (← harness.process registry headers) "authorize pending request"
+      awaitCondition "authorization was not committed" watchdogMilliseconds do
+        return (← harness.state.atomically get).streams.any (·.authorization.isSome)
       let some signal ← observed.get | throw (IO.userError "authorization did not run")
       expect (!(← signal.isCancelled)) "pending request was born cancelled"
       if reason == .peerReset then
@@ -325,10 +322,10 @@ private def testPendingBodySignal : IO Unit := do
 
 def run : IO Unit := do
   testPendingBodySignal
-  testResetWaitsForUncooperativeHandler
-  IO.println "RST_STREAM parks later frames until cancelled handler retirement"
-  testResetWaitsForUncooperativeStreamCancel
-  IO.println "RST_STREAM parks later frames until stream-cancel retirement"
+  testResetDuringUncooperativeHandler
+  IO.println "RST_STREAM allows later frames while retaining the cancelled handler"
+  testResetDuringUncooperativeStreamCancel
+  IO.println "RST_STREAM allows later frames while retaining the stream cancellation callback"
 
 end Test.CancellationParking
 

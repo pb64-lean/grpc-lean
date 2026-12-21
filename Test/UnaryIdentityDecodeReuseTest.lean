@@ -64,7 +64,7 @@ private def runCandidate (registry : Registry) (preflight : Headers.RequestPrefl
   }
   let entry : MethodEntry := { name := method, shape := .unary, handler }
   let now := MonoInstantNs.mk <$> now?.getD IO.monoNanosNow
-  match ← (registry.invoke context entry preflight (.body body) now).run with
+  match ← (registry.invoke context entry preflight (.body body) now).runBlocking with
   | .error status => pure (.error status)
   | .ok (.unary response) => pure (.ok response)
   | .ok _ => fail "unexpected streaming response"
@@ -146,15 +146,15 @@ private def validateCompressedAggregates (headers : _root_.Http2.Headers)
     let input ← match entry.shape with
       | .unary | .serverStreaming => pure (Registry.Input.body wire)
       | .clientStreaming | .bidirectionalStreaming => do
-          let messages ← expectOk (← (MessageStream.ofArray (decoded.map (·.data))).run) "input stream"
+          let messages ← expectOk (← (MessageStream.ofArray (decoded.map (·.data))).runBlocking) "input stream"
           pure (Registry.Input.stream messages)
-    let result ← (registry.invoke context entry checked input).run
+    let result ← (registry.invoke context entry checked input).runBlocking
     match ← expectOk result "compressed aggregate dispatch" with
     | .unary response =>
         expect (response.status.isOk && response.data == data)
           "compressed aggregate returned incorrect unary result"
     | .streaming response =>
-        let messages ← expectOk (← response.messages.collect.run) "collect aggregate result"
+        let messages ← expectOk (← response.messages.collect.runBlocking) "collect aggregate result"
         expect (response.status.isOk && messages == #[data])
           "compressed aggregate returned incorrect streaming result"
 
@@ -261,7 +261,7 @@ private def validateDispatchCorpus : IO Nat := do
   validateCompressedAggregates headers compressedWire large
   let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun request =>
     pure { data := request.data }
-  let response ← (registry.dispatchUnary headers compressedWire).run
+  let response ← (registry.dispatchUnary headers compressedWire).runBlocking
   expect ((← expectOk response "compressed HTTP request").data == large)
     "raw metadata dispatch lost the gzip payload"
   pure cases

@@ -1,5 +1,6 @@
 import Std.Async.TCP
 
+import Std.Async.Timer
 import Grpc
 
 open Grpc
@@ -214,27 +215,25 @@ def readHttp2FramesUntilWithTimeout (client : Std.Async.TCP.Socket.Client)
       throw (IO.userError message)
 
 def runGrpcM (action : GrpcM α) : IO α := do
-  match (← action.run) with
+  match (← action.runBlocking) with
   | .ok value => pure value
   | .error status => throw (IO.userError status.messageD)
 
 def expectGrpcMError (action : GrpcM α) : IO Status := do
-  match (← action.run) with
+  match (← action.runBlocking) with
   | .ok _ => throw (IO.userError "expected gRPC status error")
   | .error status => pure status
 
 def throwGrpcIo {α} (message : String) : GrpcM α :=
-  ExceptT.mk (throw (IO.userError message) : IO (Except Status α))
+  ExceptT.mk (throw (IO.userError message) : Std.Async.Async (Except Status α))
 
 def rawByteCodec (data : ByteArray) : Except String ByteArray :=
   .ok data
 
-partial def cancelledRecvLoop (seen : IO.Ref Bool) : GrpcM (Option ByteArray) := do
-  if ← IO.checkCanceled then
-    seen.set true
-    throw (Status.cancelled "stream cancelled")
-  IO.sleep 1
-  cancelledRecvLoop seen
+def cancelledRecv (ctx : RequestContext) (seen : IO.Ref Bool) : GrpcM (Option ByteArray) := do
+  let reason ← ctx.waitCancelled
+  seen.set (reason == .peerReset)
+  throw reason.toStatus
 
 def testStatus : IO Unit := do
   expectEq (Code.ofString? "0") (some Code.ok) "grpc-status 0 should parse as OK"
@@ -632,7 +631,7 @@ def testReflectionService : IO Unit := do
   let alphaBody ← reflectionBody { kind := some (.listServices "") }
   let alphaResult ← (stableRegistry.dispatchBidirectionalStreaming
     (requestHeadersForPath Services.Reflection.v1alphaMethodName.path)
-    (← runGrpcM (MessageStream.ofArray #[alphaBody]))).run
+    (← runGrpcM (MessageStream.ofArray #[alphaBody]))).runBlocking
   let alphaStatus ← expectStatusError alphaResult
   expectEq alphaStatus.code Code.unimplemented
     "stable reflection unexpectedly registered the v1alpha route"
@@ -800,16 +799,25 @@ def testStreamNativeDispatch : IO Unit := do
   let incrementalProducer ← runGrpcM (MessageStream.pipe (α := ByteArray) (capacity := some 1))
   let incrementalHeaders :=
     requestHeadersForPath "/lean.example.proto.NoteService/IncrementalStreamCollect"
-  let incrementalTask ← IO.asTask do
-    runGrpcM (incrementalRegistry.dispatchClientStreaming
-      incrementalHeaders incrementalProducer.stream)
+  let incrementalTask ← (incrementalRegistry.dispatchClientStreaming
+    incrementalHeaders incrementalProducer.stream).runCatching.toIO
   runGrpcM (incrementalProducer.send (bytes [6, 7]))
   waitUntil "stream-native client-streaming handler did not observe first message before close" observeTimeoutMs
     incrementalSeenFirst.get
-  let incrementalResponse ← awaitIoTask incrementalTask
+  let incrementalResponse ← expectStatusOk (← awaitIoTask incrementalTask)
   expectEq incrementalResponse.data (bytes [6, 7])
     "stream-native client-streaming message-stream dispatch should not wait for request close"
-  runGrpcM incrementalProducer.cancel
+  let stopped ← expectGrpcMError (incrementalProducer.send (bytes [8]))
+  expectEq stopped.code Code.cancelled "early return abandoned a live request producer"
+  let joined ← IO.mkRef false
+  let upload ← runGrpcM <| MessageStream.produce (α := ByteArray) (capacity := some 1) fun out => do
+    try
+      for i in [:16] do out.send (bytes [i])
+    finally
+      joined.set true
+  let first ← runGrpcM (incrementalRegistry.dispatchClientStreaming incrementalHeaders upload)
+  expectEq first.data (bytes [0]) "unexpected early response"
+  expect (← joined.get) "early client-streaming return did not join its blocked producer"
 
   let lazyBidiRegistry ← IO.ofExcept <| Registry.empty.registerBidirectionalStreamingCodec
     lazyChatMethod rawByteCodec rawByteCodec fun _ input => do
@@ -818,8 +826,7 @@ def testStreamNativeDispatch : IO Unit := do
   let lazyHeaders := requestHeadersForPath "/lean.example.proto.NoteService/LazyStreamChat"
   let lazyResponse ← runGrpcM
     (lazyBidiRegistry.dispatchBidirectionalStreaming lazyHeaders lazyProducer.stream)
-  let lazyRecvTask ← IO.asTask do
-    lazyResponse.messages.recv?.run
+  let lazyRecvTask ← lazyResponse.messages.recv?.runCatching.toIO
   runGrpcM (lazyProducer.send (bytes [8, 8]))
   match ← awaitIoTask lazyRecvTask with
   | .ok (some message) =>
@@ -827,20 +834,16 @@ def testStreamNativeDispatch : IO Unit := do
         "stream-native bidi response should emit before client request stream closes"
   | .ok none => throw (IO.userError "stream-native bidi response ended before first message")
   | .error status => throw (IO.userError status.messageD)
-  runGrpcM lazyProducer.cancel
+  runGrpcM lazyResponse.messages.cancel
+  let stopped ← expectGrpcMError (lazyProducer.send (bytes [7]))
+  expectEq stopped.code Code.cancelled "cancelling a forwarded stream left the input live"
 
-  let asyncProducerTask ← IO.mkRef (none : Option (Task (Except IO.Error Unit)))
   let asyncRegistry ← IO.ofExcept <| Registry.empty.registerServerStreamingCodec
-    asyncListMethod rawByteCodec rawByteCodec fun _ input => do
-      let producer ← MessageStream.pipe (α := ByteArray) (capacity := some 1)
-      let task ← IO.asTask do
-        runGrpcM do
-          producer.send (input.append (bytes [7]))
-          IO.sleep 1
-          producer.send (bytes [8, 9])
-          producer.close
-      asyncProducerTask.set (some task)
-      pure producer.stream
+    asyncListMethod rawByteCodec rawByteCodec fun ctx input =>
+      MessageStream.produce (capacity := some 1) (cancellation := some ctx.cancellation) fun producer => do
+        producer.send (input.append (bytes [7]))
+        ctx.sleep 1
+        producer.send (bytes [8, 9])
   let asyncHeaders := requestHeadersForPath "/lean.example.proto.NoteService/AsyncStreamList"
   let asyncResponse ← runGrpcM (asyncRegistry.dispatchServerStreaming asyncHeaders body)
   expectEq asyncResponse.status.code Code.ok "producer-backed server-streaming status should be OK"
@@ -850,9 +853,6 @@ def testStreamNativeDispatch : IO Unit := do
     "producer-backed server-streaming should transform the unary request"
   expectEq messages[1]! (bytes [8, 9])
     "producer-backed server-streaming should emit asynchronous stream values"
-  match ← asyncProducerTask.get with
-  | none => throw (IO.userError "expected producer task to start")
-  | some task => awaitIoTask task
 
 def testMessageStreamPipe : IO Unit := do
   let producer ← runGrpcM (MessageStream.pipe (α := ByteArray) (capacity := some 1))
@@ -878,8 +878,7 @@ def testMessageStreamPipe : IO Unit := do
   awaitIoTask failTask
 
   let cancelledProducer ← runGrpcM (MessageStream.pipe (α := ByteArray) (capacity := some 1))
-  let recvTask ← IO.asTask do
-    cancelledProducer.stream.recv?.run
+  let recvTask ← cancelledProducer.stream.recv?.runCatching.toIO
   runGrpcM cancelledProducer.cancel
   match ← awaitIoTask recvTask with
   | .ok none => pure ()
@@ -894,28 +893,28 @@ def testDeadlineExceededDispatch : IO Unit := do
   let chatMethod : MethodName := { service := "lean.example.proto.NoteService", method := "Chat" }
   let registry ← IO.ofExcept <| Registry.empty
     |>.registerUnary echoMethod (fun request => do
-      IO.sleep 20
+      request.toRequestContext.sleep 20
       pure {
         metadata := _root_.Http2.Headers.empty,
         data := request.data,
         status := Status.ok
       })
   let registry ← IO.ofExcept <| registry.registerServerStreaming listMethod (fun request => do
-      IO.sleep 20
+      request.toRequestContext.sleep 20
       pure {
         metadata := _root_.Http2.Headers.empty,
         messages := ← MessageStream.ofArray #[request.data],
         status := Status.ok
       })
   let registry ← IO.ofExcept <| registry.registerClientStreaming collectMethod (fun request => do
-      IO.sleep 20
+      request.toRequestContext.sleep 20
       pure {
         metadata := _root_.Http2.Headers.empty,
         data := (← request.messages.collect).foldl (fun out message => out.append message) ByteArray.empty,
         status := Status.ok
       })
   let registry ← IO.ofExcept <| registry.registerBidirectionalStreaming chatMethod (fun request => do
-      IO.sleep 20
+      request.toRequestContext.sleep 20
       pure {
         metadata := _root_.Http2.Headers.empty,
         messages := request.messages,
@@ -943,7 +942,7 @@ def testDeadlineExceededDispatch : IO Unit := do
     |>.registerServerStreaming listMethod (fun _request => do
       let stream : MessageStream ByteArray := {
         recv? := do
-          IO.sleep 20
+          GrpcM.ofAsync (Std.Async.sleep 20)
           pure none,
         cancel := do
           streamCancelled.set true
@@ -970,11 +969,11 @@ def testDeadlineExceededDispatch : IO Unit := do
       let stream : MessageStream ByteArray := {
         recv? := do
           if ← sent.get then
-            IO.sleep 70
+            GrpcM.ofAsync (Std.Async.sleep 70)
             pure none
           else
             sent.set true
-            IO.sleep 70
+            GrpcM.ofAsync (Std.Async.sleep 70)
             pure (some request.data),
         cancel := do
           cumulativeStreamCancelled.set true
@@ -1013,11 +1012,11 @@ def testDeadlineExceededDispatch : IO Unit := do
   let slowInputStream : MessageStream ByteArray := {
     recv? := do
       if ← slowInputSent.get then
-        IO.sleep 70
+        GrpcM.ofAsync (Std.Async.sleep 70)
         pure none
       else
         slowInputSent.set true
-        IO.sleep 70
+        GrpcM.ofAsync (Std.Async.sleep 70)
         pure (some (bytes [9, 9, 9]))
   }
   let streamCollectStatus ← expectGrpcMError <|
@@ -1048,7 +1047,7 @@ def testConcurrentAsyncDeadlineDispatch : IO Unit := do
   let callCount : Nat := 64
   let mut tasks : Array (Task (Except IO.Error (Except Status UnaryResponse))) := #[]
   for _ in [0:callCount] do
-    tasks := tasks.push (← IO.asTask (registry.dispatchUnary metadata body).run)
+    tasks := tasks.push (← Std.Async.Async.toIO (registry.dispatchUnary metadata body).runCatching)
 
   let allFinished : IO Bool := do
     let mut finished := true
@@ -1120,7 +1119,7 @@ def testExpiredInjectedDeadlineSkipsHandler : IO Unit := do
     pure { metadata := _root_.Http2.Headers.empty, data := request.data, status := Status.ok }
   let body ← expectStatusOk (Message.encode { data := bytes [4, 5, 6] })
   let result ← (registry.dispatchUnary
-    (requestHeaders.insert "grpc-timeout" "30S") body (headerDeadline := some ⟨0⟩)).run
+    (requestHeaders.insert "grpc-timeout" "30S") body (headerDeadline := some ⟨0⟩)).runBlocking
   let status ← expectStatusError result
   expectEq status.code Code.deadlineExceeded
     "an already-expired injected deadline should return DEADLINE_EXCEEDED"
@@ -1142,7 +1141,7 @@ def testInjectedHeaderDeadlinePreserved : IO Unit := do
   -- this injected instant proves dispatch did not recompute the deadline.
   let result ← (registry.dispatchUnary
     (requestHeaders.insert "grpc-timeout" "1H") body
-    (headerDeadline := some injectedDeadline)).run
+    (headerDeadline := some injectedDeadline)).runBlocking
   let response ← expectStatusOk result
   expectEq response.data (bytes [7, 8, 9])
     "a live injected deadline should allow an immediate handler to complete"
@@ -2042,7 +2041,7 @@ def testHttp2H2CServerCancelsStreamOnRst : IO Unit := do
   let registry ← IO.ofExcept <| Registry.empty.registerServerStreaming method fun _request => do
     startedRef.set true
     let stream : MessageStream ByteArray := {
-      recv? := cancelledRecvLoop cancelledRef,
+      recv? := cancelledRecv _request.toRequestContext cancelledRef,
       cancel := cancelCountRef.modify fun count => count + 1
     }
     pure {
@@ -2138,7 +2137,7 @@ def testHttp2H2CServerCancelsStreamOnDisconnect : IO Unit := do
     let producer ← MessageStream.pipe (α := ByteArray) (capacity := some 1)
     let producerTask ← IO.asTask do
       waitUntil "h2c disconnect test did not release producer send" observeTimeoutMs attemptSendRef.get
-      let result ← (producer.send (bytes [5, 5, 5])).run
+      let result ← (producer.send (bytes [5, 5, 5])).runBlocking
       producerSendResultRef.set (some result)
     producerTaskRef.set (some producerTask)
     pure {
@@ -2222,7 +2221,7 @@ def testHttp2H2CServerCancelsPipeStreamOnRst : IO Unit := do
     let producer ← MessageStream.pipe (α := ByteArray) (capacity := some 1)
     let producerTask ← IO.asTask do
       waitUntil "h2c cancel-pipe test did not release producer send" observeTimeoutMs attemptSendRef.get
-      let result ← (producer.send (bytes [9, 9, 9])).run
+      let result ← (producer.send (bytes [9, 9, 9])).runBlocking
       producerSendResultRef.set (some result)
     producerTaskRef.set (some producerTask)
     pure {

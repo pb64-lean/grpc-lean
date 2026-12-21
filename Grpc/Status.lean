@@ -1,5 +1,6 @@
 module
 
+public import Std.Async.Basic
 public import Http2.Error
 
 public section
@@ -162,12 +163,42 @@ def ofIOError (err : IO.Error) : Status :=
 
 end Status
 
-abbrev GrpcM := ExceptT Status IO
+open Std.Async
+
+/-- One server execution monad. An application status stays distinct from
+an IO failure until a gRPC boundary translates that failure. -/
+abbrev GrpcM := ExceptT Status Std.Async.Async
 
 namespace GrpcM
 
 def ofExcept (result : Except Status α) : GrpcM α :=
   ExceptT.mk (pure result)
+
+def ofAsyncExcept (action : Async (Except Status α)) : GrpcM α :=
+  ExceptT.mk do
+    try action catch error => pure (.error (Status.ofIOError error))
+
+def ofAsync (action : Async α) : GrpcM α :=
+  ofAsyncExcept (.ok <$> action)
+
+def ofIO (action : IO α) : GrpcM α :=
+  ofAsync (do action)
+
+/-- Suspend on a promise without attaching a cancellation observer. A
+dropped promise is a typed failure. Use RequestContext.awaitPromise to
+withdraw from a wait when the call is cancelled. -/
+def awaitPromise (promise : IO.Promise α) : GrpcM α := do
+  match ← ofAsync (Async.ofTask promise.result?) with
+  | some value => pure value
+  | none => throw (Status.internal "gRPC promise was dropped")
+
+/-- Translate uncaught IO errors, including ones raised after suspension. -/
+def runCatching (action : GrpcM α) : Async (Except Status α) :=
+  (ofAsyncExcept action.run).run
+
+/-- Synchronous boundary for a top-level IO program. -/
+def runBlocking (action : GrpcM α) : IO (Except Status α) :=
+  action.runCatching.block
 
 end GrpcM
 

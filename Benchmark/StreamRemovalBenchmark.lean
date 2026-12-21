@@ -1,6 +1,4 @@
-module
-
-import all Grpc.Http2.Connection
+import Grpc
 
 open Grpc
 
@@ -154,7 +152,7 @@ private def parseAlgorithm : String → Option Algorithm
   | "production" => some .production
   | _ => none
 
-public def main (args : List String) : IO Unit := do
+def main (args : List String) : IO Unit := do
   let iterations ← parsePositive "iterations" args[0]? 100000
   let rounds ← parsePositive "rounds" args[1]? 7
   unless rounds >= 3 && rounds % 2 == 1 do
