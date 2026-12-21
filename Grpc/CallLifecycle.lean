@@ -122,7 +122,7 @@ structure Input where
 
 inductive Action where
   | ignore
-  | admit
+  | allow
   /-- Signal once. The new phase determines who owns cleanup. -/
   | fence (reason : CancellationReason)
   | publish (terminal : Terminal)
@@ -157,12 +157,12 @@ private def activeStep (output : Output) (expired : Bool) (command : Command)
   | _ =>
     if expired then expire output onExpiry
     else match command with
-      | .check => (.active output, .admit)
+      | .check => (.active output, .allow)
       | .headers =>
-        if output = .unopened then (.active .betweenMessages, .admit) else unchanged
+        if output = .unopened then (.active .betweenMessages, .allow) else unchanged
       | .data endsMessage =>
         if output = .unopened then unchanged
-        else (.active (if endsMessage then .betweenMessages else .inMessage), .admit)
+        else (.active (if endsMessage then .betweenMessages else .inMessage), .allow)
       | .finish outcome =>
         if output = .inMessage then unchanged else publish (.result outcome) none .self
       | _ => unchanged
@@ -173,7 +173,7 @@ private def advance (phase : Phase) (expired : Bool) (command : Command)
   | .starting =>
     match command with
     | .activate =>
-      if expired then expire .unopened onExpiry else (.active .unopened, .admit)
+      if expired then expire .unopened onExpiry else (.active .unopened, .allow)
     | .cancel reason => externalCancel phase .unopened expired reason
     | _ => (phase, .ignore)
   | .active output => activeStep output expired command onExpiry

@@ -1013,7 +1013,7 @@ private partial def flushResponses (batch : Flush) (now : MonoInstantNs) (blocke
     | .reset .. => throw (Status.internal "unexpected queued reset")
   let (dispatch, action) := advance dispatch now event
   let completed ← match action with
-    | .admit => pure batch.completed
+    | .allow => pure batch.completed
     | .publish (.result _) => pure (batch.completed.push dispatch)
     | _ => throw (Status.internal "invalid gRPC output reservation")
   let (state, frames, remainder) ← reserveCommand state command credit
@@ -1617,7 +1617,7 @@ private def startCall (mutex : Std.Mutex State) (emit : Emit)
     let ticket : CallLifecycle.Ticket := ⟨id, state.nextAuthorizationTicket⟩
     let step := CallLifecycle.step (CallLifecycle.initial ticket deadline)
       { ticket, now := ← MonoInstantNs.now, command := .activate }
-    unless step.action == .admit do return .expired
+    unless step.action == .allow do return .expired
     if let some (.error status) := decision then return .rejected status
     let scheduler ← if deadline.isSome && state.deadlineScheduler.isNone then
         some <$> DeadlineScheduler.new else pure state.deadlineScheduler

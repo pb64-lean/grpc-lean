@@ -20,13 +20,13 @@ private def drive (state : State) (command : Command) (expected : Action)
   return result.state
 
 private def testCommitted : IO Unit := do
-  let started ← drive fresh .activate .admit
-  let active ← drive started .check .admit
-  let headers ← drive active .headers .admit
-  let message ← drive headers (.data false) .admit
+  let started ← drive fresh .activate .allow
+  let active ← drive started .check .allow
+  let headers ← drive active .headers .allow
+  let message ← drive headers (.data false) .allow
   let held ← drive message (.finish .success) .ignore
   expect (held == message) "trailing status split a message"
-  let boundary ← drive held (.data true) .admit
+  let boundary ← drive held (.data true) .allow
   let done ← drive boundary (.finish .success) (.publish (.result .success)) 9
   for cmd in [Command.cancel .deadline, .emitDeadline, .cancel .peerReset,
       .data true, .finish .failure, .joined] do
@@ -45,7 +45,7 @@ private def testCommitted : IO Unit := do
   expect (publications untimed inputs == [.result .failure]) "untimed failure publication"
 
 private def testExternalCancellation : IO Unit := do
-  let running ← drive fresh .activate .admit
+  let running ← drive fresh .activate .allow
   for state in [fresh, running] do
     for reason in [CancellationReason.peerReset, .shutdown, .disconnected, .cancelled] do
       let fenced ← drive state (.cancel reason) (.fence reason)
@@ -60,12 +60,12 @@ private def testExternalCancellation : IO Unit := do
       discard <| drive retired .joined .ignore 12
 
 private def testDeadline : IO Unit := do
-  let active ← drive fresh .activate .admit
+  let active ← drive fresh .activate .allow
   let early ← drive active (.cancel .deadline) .ignore 9
   expect (early == active) "early timer fenced an active call"
-  let headers ← drive active .headers .admit
-  let partialMessage ← drive headers (.data false) .admit
-  let boundary ← drive partialMessage (.data true) .admit
+  let headers ← drive active .headers .allow
+  let partialMessage ← drive headers (.data false) .allow
+  let boundary ← drive partialMessage (.data true) .allow
   for state in [fresh, active, headers, boundary, partialMessage] do
     let expected := if state == partialMessage then Terminal.reset else .deadlineExceeded
     let due ← drive state (.cancel .deadline) (.fence .deadline) 10
@@ -94,7 +94,7 @@ private def testDeadline : IO Unit := do
   discard <| drive expired .check .ignore 11
 
 private def testTickets : IO Unit := do
-  let active ← drive fresh .activate .admit
+  let active ← drive fresh .activate .allow
   let fenced ← drive active (.cancel .peerReset) (.fence .peerReset)
   for stale in [Ticket.mk 7 2, Ticket.mk 5 3] do
     for state in [fresh, active, fenced] do
