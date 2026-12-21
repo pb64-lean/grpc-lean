@@ -547,15 +547,30 @@ private inductive ConnectionEvent where
   | received (chunk? : Option ByteArray)
   | stop
 
+/-- Race shutdown against readability without consuming bytes. The socket's
+sole reader starts a receive only after the race has been cleaned up. A
+synchronous callback can run on the libuv thread, so it only forwards the
+result. Neither receiving nor cancelling may run in that callback. -/
+private def readable (client : TCP.Socket.Client) : Selector Bool where
+  -- An eager probe would arm and cancel a second libuv read on every miss.
+  tryFn := pure none
+  registerFn waiter := do
+    let ready ← client.native.waitReadable
+    BaseIO.chainTask ready.result? (sync := true) fun result =>
+      waiter.race (pure ()) fun promise =>
+        promise.resolve (result.getD (.error (IO.userError "socket readiness promise dropped")))
+  unregisterFn := client.native.cancelRecv
+
 private def nextConnectionEvent (config : Config) (client : TCP.Socket.Client)
-    (stopToken : Std.CancellationToken) :
-    Std.Async.Async ConnectionEvent := do
-  Std.Async.Selectable.one #[
-    Std.Async.Selectable.case (client.recvSelector config.readSize) fun chunk? =>
-      pure (ConnectionEvent.received chunk?),
-    Std.Async.Selectable.case (Grpc.Internal.safeTokenSelector stopToken) fun _ =>
-      pure ConnectionEvent.stop
+    (stopToken : Std.CancellationToken) : Async ConnectionEvent := do
+  let ready ← Selectable.one #[
+    .case (readable client) fun openSocket => pure (some openSocket),
+    .case (Grpc.Internal.safeTokenSelector stopToken) fun _ => pure none
   ]
+  match ready with
+  | none => return .stop
+  | some false => return .received none
+  | some true => return .received (← client.recv? config.readSize)
 
 private def serveClientLoop (registry : Registry) (config : Config)
     (client : TCP.Socket.Client) (writer : SocketWriter)

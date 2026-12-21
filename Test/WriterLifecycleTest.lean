@@ -105,6 +105,52 @@ private def testClosedAdmission : IO Unit := do
     (Grpc.Client.close connection).block
     try peer.shutdown.block catch _ => pure ()
 
+private def readWithin (task : AsyncTask Grpc.Http2.Server.ConnectionEvent) :
+    IO Grpc.Http2.Server.ConnectionEvent := do
+  check (← (Grpc.Internal.waitTaskWithin task 2000).block) "server reader stalled"
+  task.block
+
+/-- A stop that beats readability must retire the registration without
+consuming bytes. Reuse the socket to detect abandoned or overlapping reads. -/
+private def testServerRead : IO Unit := do
+  let listener ← TCP.Socket.Server.mk
+  listener.bind (Grpc.Server.loopback 0)
+  listener.listen 1
+  let accepted ← Async.toIO listener.accept
+  let peer ← TCP.Socket.Client.mk
+  (peer.connect (← listener.getSockName)).block
+  let client ← accepted.block
+  let read := fun token => (Grpc.Http2.Server.nextConnectionEvent { readSize := 1 } client token).toIO
+  try
+    let stop ← Std.CancellationToken.new
+    let idle ← read stop
+    discard <| Http2.CancellationToken.cancel stop
+    let .stop ← readWithin idle | throw (IO.userError "idle stop lost")
+    for i in [:16] do
+      let token ← Std.CancellationToken.new
+      let task ← read token
+      let byte := ByteArray.mk #[i.toUInt8]
+      let sending ← (peer.send byte).toIO
+      discard <| Http2.CancellationToken.cancel token
+      sending.block
+      let event ← readWithin task
+      let received ← match event with
+        | .received data => pure data
+        | .stop => do
+          let .received data ← readWithin (← read (← Std.CancellationToken.new))
+            | throw (IO.userError "old stop reached the next read")
+          pure data
+      check (received == some byte) "read/stop race lost or reordered data"
+    let token ← Std.CancellationToken.new
+    let eof ← read token
+    peer.shutdown.block
+    let .received none ← readWithin eof | throw (IO.userError "reader lost EOF")
+    check (← token.state.atomically do return (← get).consumers.isEmpty)
+      "finished reader left a cancellation observer"
+  finally
+    try client.shutdown.block catch _ => pure ()
+    try peer.shutdown.block catch _ => pure ()
+
 /-- Preload enough distinct buffers for two full vectored sends and a
 tail. Closing admission must drain every byte in FIFO order and return
 each individual reservation. -/
@@ -191,6 +237,7 @@ public def main (args : List String) : IO Unit := do
     env := #[("LEAN_NUM_THREADS", some "1")] }
   unless result.exitCode == 0 do
     throw (IO.userError s!"writer retirement child failed ({result.exitCode}) {result.stderr}{result.stdout}")
+  testServerRead
   testServerBatch
   testOpeningRollback
   testClosedAdmission
