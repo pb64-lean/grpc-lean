@@ -1041,8 +1041,9 @@ private def testStalledUnary (expected : UnaryCall.Error) : IO Unit :=
     waitUntil "preface did not drain" observeTimeoutMs do
       pure ((← client.writerBudget.snapshot).items == 0)
     session.state.atomically do
+      let instant := (← MonoInstantNs.now).add (.ofMilliseconds timeout)
       let pending ← Std.Async.Async.toIO <| UnaryCall.unaryCancellableWithPermit client
-        { endpoint } token (pure (some timeout)) method codec codec "request".toUTF8
+        { endpoint } token.signal (pure (some instant)) method codec codec "request".toUTF8
       waitUntil "unary request did not half-close" observeTimeoutMs do
         let state ← client.state.atomically get
         pure (state.protocol.streams.any (·.phase == .halfClosedLocal))
@@ -1064,6 +1065,34 @@ private def testStalledUnary (expected : UnaryCall.Error) : IO Unit :=
       expectEq (← Cancellation.TestSupport.registeredWaiters token) 0 "owner leaked a token waiter"
       expect ((← client.writerBudget.snapshot).items ≥ 3) "request writes did not stay stalled"
       expect (← session.writerFailure?).isNone "writer failure completed the RPC"
+
+/-- A peer OK cannot disarm the raw scope until the final request
+acknowledgement settles. Keep that ACK stalled without blocking the reader. -/
+private def testStalledRawDeadline : IO Unit :=
+  withRawTlsPeer fun client _ _ => do
+    let some session := client.tls | throw (IO.userError "missing client TLS session")
+    let parent ← Cancellation.create
+    expect (← (Client.processInboundChunk client (← clientSettingsWire false)).block)
+      "could not process peer SETTINGS"
+    waitUntil "preface did not drain" observeTimeoutMs do
+      pure ((← client.writerBudget.snapshot).items == 0)
+    session.state.atomically do
+      let options : Client.CallOptions := {
+        timeout := some "400m", scope := { cancellation := some parent.signal } }
+      let call ← expectStatusOk (← (Client.start client "/grpc.tls.test.EchoService/Echo" options).block)
+      discard <| expectStatusOk (← (call.send "request".toUTF8).block)
+      discard <| expectStatusOk (← call.closeSend.block)
+      expect (← (Client.processInboundChunk client (← earlyResponse call.streamId .ok)).block)
+        "early peer OK failed"
+      let pending ← Std.Async.Async.toIO call.finish
+      expect ((← Client.TestSupport.pendingAcknowledgements client) > 0)
+        "provisional OK lost the pending ACK"
+      let some (.error status) ← awaitTaskWithin pending 1500
+        | throw (IO.userError "early OK disabled the raw deadline")
+      expectEq status Deadline.exceededStatus "stalled ACK lost raw deadline provenance"
+      expectEq (← Cancellation.TestSupport.registeredWaiters parent) 0 "raw monitor retained parent"
+      expectEq (← Client.TestSupport.pendingAcknowledgements client) 0 "raw deadline leaked an ACK"
+      expect (← client.state.atomically do pure (← get).calls.isEmpty) "raw deadline retained a call"
 
 /-- The 2,034-byte DATA and 9-byte END_STREAM fit together. The first
 TLS record alone needs 2,056 bytes. Hold the session lock until the reader
@@ -1242,8 +1271,9 @@ def testTlsClientEndOfStream (sendNotify : Bool) : IO Unit :=
     for task in #[finishing, sending] do
       waitUntil "streaming call hung on TLS close" observeTimeoutMs (IO.hasFinished task)
       match task.get with
-      | .ok _ => throw (IO.userError "streaming call returned an ordinary result on TLS close")
-      | .error err => expectEq (toString err) status.messageD "streaming lost the transport cause"
+      | .ok (.error failure) => expectEq failure status "streaming lost the typed transport cause"
+      | .ok (.ok _) => throw (IO.userError "streaming call returned an ordinary result on TLS close")
+      | .error err => throw (IO.userError s!"streaming transport failure escaped as IO: {err}")
     expect (← client.state.atomically do pure (← get).calls.isEmpty)
       "transport failure left calls behind"
     if sendNotify then
@@ -1430,6 +1460,7 @@ public def main : IO Unit := do
   IO.println "  stalled unary writer with cancellation, 100 ms deadline and peer status 7"
   testStalledUnary .ownerCancelled
   testStalledUnary .localDeadlineExceeded
+  testStalledRawDeadline
   testStalledUnary (.rpc { code := .permissionDenied })
   IO.println "  first writer failure across queue and TLS layers"
   for outerFirst in [true, false] do testFirstWriterFailure outerFirst

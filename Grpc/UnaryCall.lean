@@ -39,21 +39,21 @@ value containing secret material.
 -/
 private def optionsFor
     (entries : Array CredentialEntry)
-    (timeout : String) :
+    (timeout : Option String) :
     Grpc.Client.CallOptions := {
   metadata := entries.map fun entry =>
     _root_.Http2.Header.of entry.name entry.exposeValue
-  timeout := some timeout
+  timeout := timeout
 }
 
 private theorem optionsFor_timeout
-    (entries : Array CredentialEntry) (timeout : String) :
-    (optionsFor entries timeout).timeout = some timeout := by
+    (entries : Array CredentialEntry) (timeout : Option String) :
+    (optionsFor entries timeout).timeout = timeout := by
   rfl
 
 /-- Exactly the refined credential entries become call metadata headers. -/
 private theorem optionsFor_metadata
-    (entries : Array CredentialEntry) (timeout : String) :
+    (entries : Array CredentialEntry) (timeout : Option String) :
     (optionsFor entries timeout).metadata =
       entries.map (fun entry =>
         _root_.Http2.Header.of entry.name entry.exposeValue) := by
@@ -65,7 +65,7 @@ name with its exact plaintext value.  This in-module certification of header
 installation holds without ever rendering a `CallOptions` value.
 -/
 private theorem optionsFor_singleton_get?
-    (entry : CredentialEntry) (timeout : String) :
+    (entry : CredentialEntry) (timeout : Option String) :
     ((optionsFor #[entry] timeout).metadata.get? entry.name) =
       some entry.exposeValue := by
   simp [optionsFor, _root_.Http2.Headers.get?, _root_.Http2.Headers.getAll,
@@ -149,10 +149,10 @@ structure ArmedDeadline where
 /--
 A deadline source prepared before the call is started. Its argument uses
 the same clock as the permit and starter. Production uses an absolute
-`IO.monoMsNow` instant. Test drivers may supply controlled selectors.
+`IO.monoNanosNow` instant. Test drivers may supply controlled selectors.
 -/
 structure DeadlineDriver where
-  arm : Nat → Async ArmedDeadline
+  arm : MonoInstantNs → Async ArmedDeadline
 
 private def asyncTaskSelector (task : AsyncTask α) : Selector α where
   tryFn := do
@@ -166,14 +166,14 @@ private def asyncTaskSelector (task : AsyncTask α) : Selector α where
         promise.resolve result
   unregisterFn := pure ()
 
-private def deadlineMilliseconds (deadline : RpcDeadline) : Nat :=
-  deadline.seconds * 1000
+private def invocationDeadline (deadline : RpcDeadline) : BaseIO MonoInstantNs := do
+  return (← MonoInstantNs.now).add ⟨deadline.seconds * 1_000_000_000⟩
 
 /-- Arm the timer against the same absolute instant used during admission.
 Only allocate the post-start timer when the exact call is ready to race. -/
 private def systemDeadlineDriver : DeadlineDriver where
-  arm := fun deadlineMs => do
-    let selector ← Grpc.Client.deadlineSelector deadlineMs
+  arm := fun instant => do
+    let selector ← Grpc.Client.deadlineSelector instant
     pure { selector, disarm := selector.unregisterFn }
 
 private def grpcPrimitives : Primitives Grpc.Client.Call where
@@ -614,7 +614,7 @@ inductive OwnerRace (α : Type) where
 private def raceOwner
     (owner : AsyncTask α)
     (deadline : Selector Unit)
-    (cancellation : Option Cancellation) : Async (OwnerRace α) := do
+    (cancellation : Option CancellationSignal) : Async (OwnerRace α) := do
   let base := #[
     Selectable.case (asyncTaskSelector owner) fun value =>
       pure (.completed value),
@@ -624,8 +624,8 @@ private def raceOwner
   let choices := match cancellation with
     | none => base
     | some cancellation =>
-        base.push <| Selectable.case cancellation.selector fun _ =>
-          pure .cancelled
+        base.push <| Selectable.case cancellation.selector fun reason =>
+          pure (if reason == .deadline then .expired else .cancelled)
   Selectable.one choices
 
 private def finishedOwner?
@@ -768,7 +768,7 @@ private structure OwnedRuntime (m : Type → Type) (Handle : Type) where
   finish : Handle → m (Except Grpc.Status
     (Grpc.Status × _root_.Http2.Headers × _root_.Http2.Headers))
   race : {call : Handle} → {request : ByteArray} →
-    AsyncTask (Ownership.Completion call request) → ArmedDeadline → Option Cancellation →
+    AsyncTask (Ownership.Completion call request) → ArmedDeadline → Option CancellationSignal →
     m (OwnerRace (Ownership.Completion call request))
   completed : {call : Handle} → {request : ByteArray} →
     AsyncTask (Ownership.Completion call request) → m (Option (Ownership.Completion call request))
@@ -777,7 +777,7 @@ private structure OwnedRuntime (m : Type → Type) (Handle : Type) where
 
 private def ownedInvocation [Monad m] [MonadExceptOf IO.Error m]
     (runtime : OwnedRuntime m Handle) (call : Handle) (encoded : ByteArray)
-    (armedDeadline : ArmedDeadline) (cancellation : Option Cancellation)
+    (armedDeadline : ArmedDeadline) (cancellation : Option CancellationSignal)
     (decode : ByteArray → Except δ Response) : m (Except Error Response) := do
   let scheduled : Except Error (AsyncTask (Ownership.Completion call encoded)) ←
     try
@@ -927,7 +927,7 @@ inductive Command (Handle : Type) where
   | finish (call : Handle)
   | race (call : Handle) (request : ByteArray)
       (owner : AsyncTask (Ownership.Completion call request))
-      (deadline : ArmedDeadline) (cancellation : Option Cancellation)
+      (deadline : ArmedDeadline) (cancellation : Option CancellationSignal)
   | completed (call : Handle) (request : ByteArray)
       (owner : AsyncTask (Ownership.Completion call request))
   | join (call : Handle) (request : ByteArray)
@@ -965,7 +965,7 @@ private def runtime : OwnedRuntime (M Handle) Handle where
 /-- Post-start execution has no start instruction. It owns the existing call
 through task startup, selection, joining, timer cleanup, and caught exceptions. -/
 def program (call : Handle) (request : ByteArray) (deadline : ArmedDeadline)
-    (cancellation : Option Cancellation) (decode : ByteArray → Except δ Response) :
+    (cancellation : Option CancellationSignal) (decode : ByteArray → Except δ Response) :
     Program Handle (Except IO.Error (Except Error Response)) :=
   (ownedInvocation runtime call request deadline cancellation decode).run
 
@@ -1000,7 +1000,7 @@ private theorem cancelledAndJoined_of_result
 
 set_option maxHeartbeats 2000000 in
 private theorem program_local_checked (call : Handle) (request : ByteArray)
-    (deadline : ArmedDeadline) (cancellation : Option Cancellation)
+    (deadline : ArmedDeadline) (cancellation : Option CancellationSignal)
     (decode : ByteArray → Except δ Response) (localError : Error)
     (isLocal : localError = .ownerCancelled ∨ localError = .localDeadlineExceeded) :
     (program call request deadline cancellation decode).TraceChecks
@@ -1035,7 +1035,7 @@ produce this result. Terminal-result precedence is defined by that commit,
 not by the selector wake order or peer-controlled status text. -/
 theorem local_result_cancelled_and_joined
     {Handle Response δ : Type} {call : Handle} {request : ByteArray}
-    {deadline : ArmedDeadline} {cancellation : Option Cancellation}
+    {deadline : ArmedDeadline} {cancellation : Option CancellationSignal}
     {decode : ByteArray → Except δ Response} {localError : Error}
     {trace : List (Execution.Event (Command Handle) Outcome)}
     (isLocal : localError = .ownerCancelled ∨ localError = .localDeadlineExceeded)
@@ -1047,7 +1047,7 @@ theorem local_result_cancelled_and_joined
 
 def OwnerReturned {call : Handle} {request : ByteArray}
     (owner : AsyncTask (Ownership.Completion call request))
-    (deadline : ArmedDeadline) (cancellation : Option Cancellation)
+    (deadline : ArmedDeadline) (cancellation : Option CancellationSignal)
     (completion : Ownership.Completion call request)
     (trace : List (Execution.Event (Command Handle) Outcome)) : Prop :=
   (⟨.race call request owner deadline cancellation, .ok (.completed completion)⟩ :
@@ -1058,7 +1058,7 @@ def OwnerReturned {call : Handle} {request : ByteArray}
     Execution.Event (Command Handle) Outcome) ∈ trace
 
 def SuccessfulOwner (call : Handle) (request : ByteArray) (deadline : ArmedDeadline)
-    (cancellation : Option Cancellation) (decode : ByteArray → Except δ Response)
+    (cancellation : Option CancellationSignal) (decode : ByteArray → Except δ Response)
     (response : Response) (trace : List (Execution.Event (Command Handle) Outcome)) : Prop :=
   ∃ owner completion bytes,
     (⟨.spawn call request, .ok owner⟩ : Execution.Event (Command Handle) Outcome) ∈ trace ∧
@@ -1067,7 +1067,7 @@ def SuccessfulOwner (call : Handle) (request : ByteArray) (deadline : ArmedDeadl
 
 private theorem successfulOwner_of_result
     {Handle : Type} {call : Handle} {request : ByteArray}
-    {deadline : ArmedDeadline} {cancellation : Option Cancellation}
+    {deadline : ArmedDeadline} {cancellation : Option CancellationSignal}
     {trace : List (Execution.Event (Command Handle) Outcome)}
     (owner : AsyncTask (Ownership.Completion call request))
     (completion : Ownership.Completion call request)
@@ -1081,7 +1081,7 @@ private theorem successfulOwner_of_result
 
 set_option maxHeartbeats 2000000 in
 private theorem program_success_checked (call : Handle) (request : ByteArray)
-    (deadline : ArmedDeadline) (cancellation : Option Cancellation)
+    (deadline : ArmedDeadline) (cancellation : Option CancellationSignal)
     (decode : ByteArray → Except δ Response) (response : Response) :
     (program call request deadline cancellation decode).TraceChecks
       (fun trace result => result = .ok (.ok response) →
@@ -1109,7 +1109,7 @@ this call/request. Its primitive certificate supplies one response, successful
 terminal status, and terminal finish before decoding. -/
 theorem success_has_exact_owner
     {Handle Response δ : Type} {call : Handle} {request : ByteArray}
-    {deadline : ArmedDeadline} {cancellation : Option Cancellation}
+    {deadline : ArmedDeadline} {cancellation : Option CancellationSignal}
     {decode : ByteArray → Except δ Response} {response : Response}
     {trace : List (Execution.Event (Command Handle) Outcome)}
     (executed : Execution.Executes (program call request deadline cancellation decode)
@@ -1120,7 +1120,7 @@ theorem success_has_exact_owner
   exact checked rfl
 
 @[expose] def Completion (call : Handle) (request : ByteArray) (deadline : ArmedDeadline)
-    (cancellation : Option Cancellation) (decode : ByteArray → Except δ Response) :=
+    (cancellation : Option CancellationSignal) (decode : ByteArray → Except δ Response) :=
   { result : Except Error Response // ∃ trace,
     Execution.Executes (program call request deadline cancellation decode) trace (.ok result) }
 
@@ -1140,7 +1140,7 @@ private def invoke (primitives : Primitives Handle)
   catch error => pure (.error error)
 
 private def run (primitives : Primitives Handle) (call : Handle) (request : ByteArray)
-    (deadline : ArmedDeadline) (cancellation : Option Cancellation)
+    (deadline : ArmedDeadline) (cancellation : Option CancellationSignal)
     (decode : ByteArray → Except δ Response) :
     Async (Completion call request deadline cancellation decode) := do
   let completion ← (program call request deadline cancellation decode).interpret (invoke primitives)
@@ -1151,48 +1151,50 @@ private def run (primitives : Primitives Handle) (call : Handle) (request : Byte
 end Owned
 
 inductive Command (Handle : Type) where
-  | isCancelled (cancellation : Cancellation)
+  | cancellationReason (signal : CancellationSignal)
   | permit
-  | arm (milliseconds : Nat)
+  | arm (instant : MonoInstantNs)
   | disarm (deadline : ArmedDeadline)
-  | start (milliseconds : Nat)
+  | start (instant : MonoInstantNs)
   | settle (call : Handle) (request : ByteArray) (deadline : ArmedDeadline)
 
-@[expose] def Command.Return (cancellation : Option Cancellation)
+@[expose] def Command.Return (cancellation : Option CancellationSignal)
     (decode : ByteArray → Except δ Response) : Command Handle → Type
-  | .isCancelled _ => Bool
-  | .permit => Option Nat
+  | .cancellationReason _ => Option CancellationReason
+  | .permit => Option MonoInstantNs
   | .arm _ => ArmedDeadline
   | .disarm _ => Unit
   | .start _ => Except Grpc.Client.StartError Handle
   | .settle call request deadline => Owned.Completion call request deadline cancellation decode
 
-@[expose] def Outcome (cancellation : Option Cancellation)
+@[expose] def Outcome (cancellation : Option CancellationSignal)
     (decode : ByteArray → Except δ Response) (command : Command Handle) : Type :=
   Except IO.Error (command.Return cancellation decode)
 
-abbrev Program (Handle : Type) (cancellation : Option Cancellation)
+abbrev Program (Handle : Type) (cancellation : Option CancellationSignal)
     (decode : ByteArray → Except δ Response) (α : Type) :=
   Execution.Program (Command Handle) (Outcome cancellation decode) α
 
-private abbrev ResultProgram (Handle : Type) (cancellation : Option Cancellation)
+private abbrev ResultProgram (Handle : Type) (cancellation : Option CancellationSignal)
     (decode : ByteArray → Except δ Response) :=
   Program Handle cancellation decode (Except IO.Error (Except Error Response))
 
-private def checkCancellation (cancellation : Option Cancellation)
-    (onCancelled next : ResultProgram Handle cancellation decode) :
+private def checkCancellation (cancellation : Option CancellationSignal)
+    (onCancelled : Error → ResultProgram Handle cancellation decode)
+    (next : ResultProgram Handle cancellation decode) :
     ResultProgram Handle cancellation decode :=
   match cancellation with
   | none => next
-  | some token => .call (.isCancelled token) fun
+  | some signal => .call (.cancellationReason signal) fun
       | .error error => .done (.error error)
-      | .ok true => onCancelled
-      | .ok false => next
+      | .ok (some reason) => onCancelled
+          (if reason == .deadline then .localDeadlineExceeded else .ownerCancelled)
+      | .ok none => next
 
-private def startProgram (Handle : Type) (cancellation : Option Cancellation)
+private def startProgram (Handle : Type) (cancellation : Option CancellationSignal)
     (decode : ByteArray → Except δ Response) (request : ByteArray)
-    (milliseconds : Nat) (deadline : ArmedDeadline) : ResultProgram Handle cancellation decode :=
-  .call (.start milliseconds) fun
+    (instant : MonoInstantNs) (deadline : ArmedDeadline) : ResultProgram Handle cancellation decode :=
+  .call (.start instant) fun
     | .error error => .call (.disarm deadline) fun _ => .done (.error error)
     | .ok (.error failure) => .call (.disarm deadline) fun
         | .error error => .done (.error error)
@@ -1204,44 +1206,44 @@ private def startProgram (Handle : Type) (cancellation : Option Cancellation)
         | .error error => .done (.error error)
         | .ok completion => .done (.ok completion.val)
 
-private def armProgram (Handle : Type) (cancellation : Option Cancellation)
+private def armProgram (Handle : Type) (cancellation : Option CancellationSignal)
     (decode : ByteArray → Except δ Response) (request : ByteArray)
-    (milliseconds : Nat) : ResultProgram Handle cancellation decode :=
-  .call (.arm milliseconds) fun
+    (instant : MonoInstantNs) : ResultProgram Handle cancellation decode :=
+  .call (.arm instant) fun
     | .error error => .done (.error error)
     | .ok deadline => checkCancellation cancellation
-        (.call (.disarm deadline) fun
+        (fun failure => .call (.disarm deadline) fun
           | .error error => .done (.error error)
-          | .ok () => .done (.ok (.error .ownerCancelled)))
-        (startProgram Handle cancellation decode request milliseconds deadline)
+          | .ok () => .done (.ok (.error failure)))
+        (startProgram Handle cancellation decode request instant deadline)
 
-private def claimProgram (Handle : Type) (cancellation : Option Cancellation)
+private def claimProgram (Handle : Type) (cancellation : Option CancellationSignal)
     (decode : ByteArray → Except δ Response) (request : ByteArray) :
     ResultProgram Handle cancellation decode :=
   .call .permit fun
     | .error error => .done (.error error)
-    | .ok none | .ok (some 0) => .done (.ok (.error .ownerCancelled))
-    | .ok (some (milliseconds + 1)) =>
-        armProgram Handle cancellation decode request (milliseconds + 1)
+    | .ok none => checkCancellation cancellation
+        (fun failure => .done (.ok (.error failure))) (.done (.ok (.error .ownerCancelled)))
+    | .ok (some instant) => armProgram Handle cancellation decode request instant
 
 /-- Admission performs at most one transport start and then transfers that
 exact call to the certified post-start program. -/
-def program (Handle : Type) (cancellation : Option Cancellation)
+def program (Handle : Type) (cancellation : Option CancellationSignal)
     (encode : Request → Except ε ByteArray)
     (decode : ByteArray → Except δ Response) (request : Request) :
     Program Handle cancellation decode (Except IO.Error (Except Error Response)) :=
   match encode request with
   | .error _ => checkCancellation cancellation
-      (.done (.ok (.error .ownerCancelled))) (.done (.ok (.error .requestEncoding)))
+      (fun failure => .done (.ok (.error failure))) (.done (.ok (.error .requestEncoding)))
   | .ok encoded => checkCancellation cancellation
-      (.done (.ok (.error .ownerCancelled)))
+      (fun failure => .done (.ok (.error failure)))
       (claimProgram Handle cancellation decode encoded)
 
 def Command.startCost : Command Handle → Nat
   | .start _ => 1
   | _ => 0
 
-private theorem program_startBound (cancellation : Option Cancellation)
+private theorem program_startBound (cancellation : Option CancellationSignal)
     (encode : Request → Except ε ByteArray)
     (decode : ByteArray → Except δ Response) (request : Request) :
     (program Handle cancellation encode decode request).CostBound Command.startCost 1 := by
@@ -1257,7 +1259,7 @@ private theorem program_startBound (cancellation : Option Cancellation)
 /-- Every completed admission trace invokes the supplied transport starter at
 most once. The post-start instruction set has no start operation. -/
 theorem starts_at_most_once
-    {Handle Request Response ε δ : Type} {cancellation : Option Cancellation}
+    {Handle Request Response ε δ : Type} {cancellation : Option CancellationSignal}
     {encode : Request → Except ε ByteArray} {decode : ByteArray → Except δ Response}
     {request : Request}
     {trace : List (Execution.Event (Command Handle) (Outcome cancellation decode))}
@@ -1270,7 +1272,7 @@ theorem starts_at_most_once
 /-- The same no-replay bound holds before completion, including invocations
 whose primitive or owner task never returns. -/
 theorem starts_at_most_once_prefix
-    {Handle Request Response ε δ : Type} {cancellation : Option Cancellation}
+    {Handle Request Response ε δ : Type} {cancellation : Option CancellationSignal}
     {encode : Request → Except ε ByteArray} {decode : ByteArray → Except δ Response}
     {request : Request}
     {before : List (Execution.Event (Command Handle) (Outcome cancellation decode))}
@@ -1282,12 +1284,12 @@ theorem starts_at_most_once_prefix
 
 /-- An admitted ordinary return retains the post-start certificate for the
 same handle returned by the actual start instruction. -/
-def AdmittedReturn (cancellation : Option Cancellation)
+def AdmittedReturn (cancellation : Option CancellationSignal)
     (decode : ByteArray → Except δ Response)
     (trace : List (Execution.Event (Command Handle) (Outcome cancellation decode)))
     (result : Except Error Response) : Prop :=
-  ∀ milliseconds (call : Handle),
-    (⟨.start milliseconds, .ok (.ok call)⟩ :
+  ∀ instant (call : Handle),
+    (⟨.start instant, .ok (.ok call)⟩ :
       Execution.Event (Command Handle) (Outcome cancellation decode)) ∈ trace →
     ∃ bytes deadline, ∃ (completion : Owned.Completion call bytes deadline cancellation decode),
       (⟨.settle call bytes deadline, .ok completion⟩ :
@@ -1295,7 +1297,7 @@ def AdmittedReturn (cancellation : Option Cancellation)
       result = completion.val
 
 set_option maxHeartbeats 2000000 in
-private theorem program_admittedReturn (cancellation : Option Cancellation)
+private theorem program_admittedReturn (cancellation : Option CancellationSignal)
     (encode : Request → Except ε ByteArray) (decode : ByteArray → Except δ Response)
     (request : Request) :
     (program Handle cancellation encode decode request).TraceChecks
@@ -1311,13 +1313,13 @@ private theorem program_admittedReturn (cancellation : Option Cancellation)
 
   all_goals simp_all [AdmittedReturn, heq_eq_eq]
   all_goals
-    intro milliseconds call sameMilliseconds returned
+    intro instant call sameInstant returned
     have same := eq_of_heq returned
     cases same <;>
       exact ⟨_, _, _, ⟨⟨rfl, rfl, rfl⟩, .rfl⟩, rfl⟩
 
 theorem admitted_return_has_exact_completion
-    {Handle Request Response ε δ : Type} {cancellation : Option Cancellation}
+    {Handle Request Response ε δ : Type} {cancellation : Option CancellationSignal}
     {encode : Request → Except ε ByteArray} {decode : ByteArray → Except δ Response}
     {request : Request} {result : Except Error Response}
     {trace : List (Execution.Event (Command Handle) (Outcome cancellation decode))}
@@ -1327,17 +1329,17 @@ theorem admitted_return_has_exact_completion
     (program_admittedReturn cancellation encode decode request) executed
   exact checked result rfl
 
-private def invoke (deadlineDriver : DeadlineDriver) (cancellation : Option Cancellation)
-    (decode : ByteArray → Except δ Response) (permit : Async (Option Nat))
-    (start : Nat → Async (Except Grpc.Client.StartError Handle)) (primitives : Primitives Handle)
+private def invoke (deadlineDriver : DeadlineDriver) (cancellation : Option CancellationSignal)
+    (decode : ByteArray → Except δ Response) (permit : Async (Option MonoInstantNs))
+    (start : MonoInstantNs → Async (Except Grpc.Client.StartError Handle)) (primitives : Primitives Handle)
     (command : Command Handle) : Async (Outcome cancellation decode command) := do
   try
     match command with
-    | .isCancelled token => pure (.ok (← token.isCancelled))
+    | .cancellationReason signal => pure (.ok (← signal.reason?))
     | .permit => pure (.ok (← permit))
-    | .arm milliseconds => pure (.ok (← deadlineDriver.arm milliseconds))
+    | .arm instant => pure (.ok (← deadlineDriver.arm instant))
     | .disarm deadline => pure (.ok (← deadline.disarm))
-    | .start milliseconds => pure (.ok (← start milliseconds))
+    | .start instant => pure (.ok (← start instant))
     | .settle call request deadline =>
         pure (.ok (← Owned.run primitives call request deadline cancellation decode))
   catch error => pure (.error error)
@@ -1347,8 +1349,8 @@ end Lifecycle
 /-- Execute the certified invocation program with the production asynchronous
 operations. The evidence is erased; public results and exceptions are retained. -/
 private def runUnary
-    (deadlineDriver : DeadlineDriver) (cancellation : Option Cancellation)
-    (permit : Async (Option Nat)) (start : Nat → Async (Except Grpc.Client.StartError Handle))
+    (deadlineDriver : DeadlineDriver) (cancellation : Option CancellationSignal)
+    (permit : Async (Option MonoInstantNs)) (start : MonoInstantNs → Async (Except Grpc.Client.StartError Handle))
     (primitives : Primitives Handle) (encode : Request → Except ε ByteArray)
     (decode : ByteArray → Except δ Response) (request : Request) :
     Async (Except Error Response) := do
@@ -1358,36 +1360,37 @@ private def runUnary
   | .ok result => pure result
   | .error error => throw error
 
-/-- Transport-injected lifecycle. The permit and starter use relative
-milliseconds. A transport status retains RPC provenance. -/
+/-- Transport-injected lifecycle. The permit, timer and starter share the
+same absolute instant. A transport status retains RPC provenance. -/
 def unaryWithCancellationAndPermit
-    (deadlineDriver : DeadlineDriver) (cancellation : Option Cancellation)
-    (permit : Async (Option Nat)) (start : Nat → Async (Except Grpc.Status Handle))
+    (deadlineDriver : DeadlineDriver) (cancellation : Option CancellationSignal)
+    (permit : Async (Option MonoInstantNs)) (start : MonoInstantNs → Async (Except Grpc.Status Handle))
     (primitives : Primitives Handle) (encode : Request → Except ε ByteArray)
     (decode : ByteArray → Except δ Response) (request : Request) :
     Async (Except Error Response) :=
   runUnary deadlineDriver cancellation permit
-    (fun milliseconds => do pure ((← start milliseconds).mapError .failed))
+    (fun instant => do pure ((← start instant).mapError .failed))
     primitives encode decode request
 
 /--
-Transport-injected unary lifecycle used by deterministic tests.  Its permit
-admits the original relative deadline immediately after request encoding.
+Transport-injected unary lifecycle used by deterministic tests. Its budget
+starts before request encoding.
 Production shared channels use `unaryCancellableWithPermit` below so lazy
 setup and encoding consume the same outer absolute budget.
 -/
 def unaryWithCancellation
     (deadline : RpcDeadline)
     (deadlineDriver : DeadlineDriver)
-    (cancellation : Option Cancellation)
+    (cancellation : Option CancellationSignal)
     (start : Async (Except Grpc.Status Handle))
     (primitives : Primitives Handle)
     (encode : Request → Except ε ByteArray)
     (decode : ByteArray → Except δ Response)
     (request : Request) :
-    Async (Except Error Response) :=
+    Async (Except Error Response) := do
+  let instant ← invocationDeadline deadline
   unaryWithCancellationAndPermit deadlineDriver cancellation
-    (pure (some (deadlineMilliseconds deadline))) (fun _ => start)
+    (pure (some instant)) (fun _ => start)
     primitives encode decode request
 
 /--
@@ -1406,74 +1409,76 @@ def unaryWith
   unaryWithCancellation deadline deadlineDriver none
     start primitives encode decode request
 
-private def grpcTimeoutValueForMilliseconds (milliseconds : Nat) : String :=
-  if milliseconds % 1000 == 0 then
-    toString (milliseconds / 1000) ++ "S"
-  else if milliseconds ≤ 99_999_999 then
-    toString milliseconds ++ "m"
-  else
-    -- The gRPC timeout grammar permits at most eight digits.  Flooring to
-    -- seconds keeps peer enforcement inside, never beyond, the local budget.
-    toString (milliseconds / 1000) ++ "S"
+private def admissionError (reason : CancellationReason) : Grpc.Client.StartError :=
+  if reason == .deadline then .deadlineExceeded else .cancelled
 
-/-- One absolute monotonic instant covers credential acquisition, waiting
-for an HTTP/2 stream, and the admitted call. Encode the peer timeout from
-the budget still available when the stream actually opens. -/
+/-- Credential acquisition, stream admission and completion all use the
+same instant. A provider can cooperate via the scope even before the call
+exists. Never treat a peer status as a local cancellation. -/
 private def runGrpc
     (connection : Grpc.Client.Connection)
     (configuration : ManagedChannel.Config)
-    (cancellation : Option Cancellation)
-    (ownerCancellation : Option Cancellation)
-    (permit : Async (Option Nat))
+    (cancellation : Option CancellationSignal)
+    (ownerCancellation : Option CancellationSignal)
+    (permit : Async (Option MonoInstantNs))
     (method : Grpc.MethodName)
     (encode : Request → Except ε ByteArray)
     (decode : ByteArray → Except δ Response)
     (request : Request) :
     Async (Except Error Response) :=
   runUnary systemDeadlineDriver cancellation permit
-    (fun deadlineMs => do
-      let entries ← configuration.credentials.fresh
-      Grpc.Client.startBefore connection method.path deadlineMs cancellation
-        (fun remaining => optionsFor entries (grpcTimeoutValueForMilliseconds remaining))
-        ownerCancellation)
+    (fun instant => do
+      let scope : CallScope := { deadline := some instant, cancellation }
+      if let some reason ← scope.stopped? then return .error (admissionError reason)
+      let entries ← try configuration.credentials.fresh scope
+        catch error =>
+          if let some reason ← scope.stopped? then return .error (admissionError reason)
+          throw error
+      Grpc.Client.startBefore connection method.path instant cancellation
+        (optionsFor entries) ownerCancellation)
     grpcPrimitives encode decode request
 
-/-- Run one generated unary method with fresh per-call credential metadata and
-a locally enforced relative deadline. -/
+/-- Narrow the inbound scope by the configured relative deadline, starting
+before encoding. Only the configured credentials supply outbound metadata. -/
+def unaryScoped
+    (connection : Grpc.Client.Connection)
+    (configuration : ManagedChannel.Config)
+    (scope : CallScope)
+    (method : Grpc.MethodName)
+    (encode : Request → Except ε ByteArray)
+    (decode : ByteArray → Except δ Response)
+    (request : Request) :
+    Async (Except Error Response) := do
+  let scope := scope.narrowDeadline (some (← invocationDeadline configuration.deadline))
+  runGrpc connection configuration scope.cancellation none (pure scope.deadline)
+    method encode decode request
+
+/-- A locally enforced relative deadline with optional owner cancellation. -/
 def unaryCancellable
     (connection : Grpc.Client.Connection)
     (configuration : ManagedChannel.Config)
-    (cancellation : Option Cancellation)
+    (cancellation : Option CancellationSignal)
     (method : Grpc.MethodName)
     (encode : Request → Except ε ByteArray)
     (decode : ByteArray → Except δ Response)
     (request : Request) :
     Async (Except Error Response) :=
-  runGrpc connection configuration cancellation none
-    (do pure (some ((← IO.monoMsNow) + deadlineMilliseconds configuration.deadline)))
-    method encode decode request
+  unaryScoped connection configuration { cancellation } method encode decode request
 
-/-- The managed channel passes the original instant and owner token as well
-as its monitor signal. Admission checks them directly, even if the monitor
-has not yet delivered a cancellation. -/
+/-- The managed permit returns the original instant. Admission also checks
+the original owner directly if delivery through its monitor is delayed. -/
 def unaryCancellableWithPermit
     (connection : Grpc.Client.Connection)
     (configuration : ManagedChannel.Config)
-    (cancellation : Cancellation)
-    (permit : Async (Option Nat))
+    (cancellation : CancellationSignal)
+    (permit : Async (Option MonoInstantNs))
     (method : Grpc.MethodName)
     (encode : Request → Except ε ByteArray)
     (decode : ByteArray → Except δ Response)
     (request : Request)
-    (absoluteDeadlineMs : Option Nat := none)
-    (ownerCancellation : Option Cancellation := none) :
+    (ownerCancellation : Option CancellationSignal := none) :
     Async (Except Error Response) :=
-  runGrpc connection configuration (some cancellation) ownerCancellation
-    (do
-      let some remaining ← permit | return none
-      if remaining == 0 then return none
-      let deadline := (← IO.monoMsNow) + remaining
-      pure (some (min deadline (absoluteDeadlineMs.getD deadline))))
+  runGrpc connection configuration (some cancellation) ownerCancellation permit
     method encode decode request
 
 def unary

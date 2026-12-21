@@ -135,7 +135,7 @@ private def setPeerLimit (peer : TCP.Socket.Client) (connection : Client.Connect
     connection.state.atomically do
       pure ((← get).protocol.peerSettings.maxConcurrentStreams == some limit)
 
-private def readHeaderStreams (peer : TCP.Socket.Client) : IO (Array Nat) := do
+private def readRequestFrames (peer : TCP.Socket.Client) : IO (Array _root_.Http2.Frame) := do
   let mut wire := ByteArray.empty
   while true do
     let some chunk ← (peer.recv? 4096).block | break
@@ -144,7 +144,10 @@ private def readHeaderStreams (peer : TCP.Socket.Client) : IO (Array Nat) := do
   expectEq (wire.extract 0 preface.size) preface "missing HTTP/2 connection preface"
   let .ok frames := _root_.Http2.Frame.decodeAll (wire.extract preface.size wire.size)
     | throw (IO.userError "invalid HTTP/2 request frames")
-  pure <| frames.filterMap fun frame =>
+  return frames
+
+private def readHeaderStreams (peer : TCP.Socket.Client) : IO (Array Nat) := do
+  pure <| (← readRequestFrames peer).filterMap fun frame =>
     if frame.header.frameType == .headers then some frame.header.streamId else none
 
 private def connectManagedPeer :
@@ -161,6 +164,42 @@ private def connectManagedPeer :
     | throw (IO.userError "could not initialize managed channel")
   let peer ← Async.block (Async.ofAsyncTask accepted)
   pure (shared, connection, peer)
+
+/-- No admission failure may advance HPACK or the stream ID, enqueue
+request HEADERS or issue a reset for an uncommitted candidate. -/
+private def testPreAdmissionScopes : IO Unit := do
+  let (shared, connection, peer) ← connectManagedPeer
+  try
+    setPeerLimit peer connection 0
+    let parent ← Cancellation.create
+    let before ← connection.state.atomically get
+    expectStatusCode (← (Client.start connection echoMethod.path
+      { timeout := some "bad" }).block) .invalidArgument "invalid timeout"
+    expectStatusCode (← (Client.start connection echoMethod.path
+      { scope := { deadline := some ⟨0⟩ } }).block) .deadlineExceeded "spent scope"
+    expectStatusCode (← (Client.start connection echoMethod.path {
+      timeout := some "100m", scope := { cancellation := some parent.signal } }).block)
+      .deadlineExceeded "local timeout while queued"
+    expectEq (← Cancellation.TestSupport.registeredWaiters parent) 0
+      "timed admission retained a parent waiter"
+    let options : Client.CallOptions := { scope := { cancellation := some parent.signal } }
+    let waiting ← Async.toIO (Client.start connection echoMethod.path options)
+    waitUntil "scoped call did not wait for capacity" 2000 (hasConnectionWaiter connection)
+    discard <| parent.cancelWith .shutdown
+    waitUntil "shutdown did not interrupt admission" 2000 (IO.hasFinished waiting)
+    expectStatusCode (← waiting.block) .cancelled "shutdown waiting for capacity"
+    expectStatusCode (← (Client.start connection echoMethod.path options).block)
+      .cancelled "already cancelled scope"
+    expect (!(← hasConnectionWaiter connection)) "pre-admission failure retained a waiter"
+    let after ← connection.state.atomically get
+    expect (after.calls.isEmpty && after.protocol.streams.size == before.protocol.streams.size)
+      "pre-admission stop committed an HTTP/2 stream"
+    let .ok () ← shared.close | throw (IO.userError "pre-admission close failed")
+    let frames ← readRequestFrames peer
+    expect (frames.all (·.header.streamId == 0)) "pre-admission failure sent a stream frame"
+  finally
+    discard <| shared.close
+    try peer.shutdown.block catch _ => pure ()
 
 /-- Hold the sole slot open until both managed invocations have returned.
 Releasing it must admit only the live waiter, with no deferred HEADERS from
@@ -219,8 +258,9 @@ private def testReversedAdmissionTokens : IO Unit := do
   let b ← Cancellation.create
   let start (conn : Client.Connection) (first second : Cancellation) :
       IO (Except Client.StartError Client.Call) := do
-    let deadline := (← IO.monoMsNow) + 5000
-    (Client.startBefore conn echoMethod.path deadline (some first) (fun _ => {}) (some second)).block
+    let deadline := (← MonoInstantNs.now).add (.ofMilliseconds 5000)
+    (Client.startBefore conn echoMethod.path deadline (some first.signal)
+      (fun timeout => { timeout }) (some second.signal)).block
   let barrier ← Std.Barrier.new 2
   let exercise := fun conn first second => do
     for _ in [:128] do
@@ -237,6 +277,16 @@ private def testReversedAdmissionTokens : IO Unit := do
 
   setPeerLimit peerL left 0
   setPeerLimit peerR right 0
+  let duplicate ← Cancellation.create
+  let dedup ← IO.asTask (start left duplicate duplicate) .dedicated
+  waitUntil "duplicate signal was not deduplicated" 2000 do
+    return (← hasConnectionWaiter left) &&
+      (← Cancellation.TestSupport.registeredWaiters duplicate) == 1
+  discard <| duplicate.cancelWith .deadline
+  waitUntil "deadline did not interrupt admission" 2000 (IO.hasFinished dedup)
+  let .ok (.error .deadlineExceeded) ← IO.wait dedup
+    | throw (IO.userError "admission lost the propagated deadline reason")
+  expect (!(← hasConnectionWaiter left)) "expired signal retained its capacity waiter"
   let one ← IO.asTask (start left a b) .dedicated
   let two ← IO.asTask (start right b a) .dedicated
   waitUntil "reversed token pairs did not register both waiters" 2000 do
@@ -428,6 +478,128 @@ private def setZeroStreamWindow (peer : TCP.Socket.Client) (connection : Client.
     connection.state.atomically do
       pure ((← get).protocol.peerSettings.initialWindowSize == 0)
 
+private def expectNoParentWaiters (owner : Cancellation) : IO Unit := do
+  expectEq (← Cancellation.TestSupport.registeredWaiters owner) 0
+    "completed call retained a cancellation registration"
+
+/-- A stalled request and receive share one local transition. The public
+status reflects the reason, while the certified record keeps its sentinel. -/
+private def testRawLocalFailure (reason : Grpc.CancellationReason) : IO Unit := do
+  let (connection, peer) ← connectRawPeer
+  let parent ← Cancellation.create
+  try
+    setZeroStreamWindow peer connection
+    let timeout := if reason == .deadline then some "400m" else none
+    let .ok call ← (Client.start connection echoMethod.path {
+        timeout, scope := { cancellation := some parent.signal } }).block
+      | throw (IO.userError "scoped streaming admission failed")
+    let sending ← Async.toIO (call.send "blocked".toUTF8)
+    let receiving ← Async.toIO call.recv?
+    waitUntil "monitor never subscribed to the parent" 2000 do
+      return (← Cancellation.TestSupport.registeredWaiters parent) == 1
+    if reason != .deadline then discard <| parent.cancelWith reason
+    waitUntil "local transition did not wake blocked operations" 2000 do
+      return (← IO.hasFinished sending) && (← IO.hasFinished receiving)
+    let status := reason.toStatus
+    expectStatusCode (← sending.block) status.code "blocked send lost scope status"
+    expectStatusCode (← receiving.block) status.code "blocked receive lost scope status"
+    expectStatusCode (← call.closeSend.block) status.code "half-close lost scope status"
+    expectNoParentWaiters parent
+    let some record := (← connection.state.atomically get).calls[0]?
+      | throw (IO.userError "lost the terminal record before finish")
+    expectEq record.failure (some (Status.cancelled "call cancelled locally"))
+      "raw scope changed the proven sentinel"
+    expectEq record.localCancellationReason (some reason) "missing committed local reason"
+    expectEq record.effectiveFailure? (some status) "wrong raw status"
+    expect (!(← call.cancelIfActive.block)) "local cancellation committed twice"
+    let .error actual ← call.finish.block | throw (IO.userError "local cancellation succeeded")
+    expectEq actual status "raw finish disagreed with send and receive"
+    expect (← connection.state.atomically do return (← get).calls.isEmpty)
+      "cancelled record outlived finish"
+  finally
+    (Client.close connection).block
+    try peer.shutdown.block catch _ => pure ()
+
+/-- Parent registrations disappear even when an incremental handle is kept
+after its peer has sent the final frame, or when the connection closes. -/
+private def testTerminalMonitorRetirement : IO Unit := do
+  let (connection, peer) ← connectRawPeer
+  let parent ← Cancellation.create
+  let options : Client.CallOptions := {
+    timeout := some "1H", scope := { cancellation := some parent.signal } }
+  let openCall : IO Client.Call := do
+    let .ok call ← (Client.start connection echoMethod.path options).block
+      | throw (IO.userError "could not open monitored stream")
+    waitUntil "scoped call did not subscribe" 2000 do
+      return (← Cancellation.TestSupport.registeredWaiters parent) == 1
+    return call
+  try
+    setPeerLimit peer connection 1
+    for code in [Code.ok, .permissionDenied, .cancelled] do
+      let call ← openCall
+      let .ok () ← call.closeSend.block | throw (IO.userError "monitored half-close failed")
+      sendEarlyTrailers peer call.streamId code
+      waitUntil "trailers retained a parent registration until finish" 2000 do
+        return (← Cancellation.TestSupport.registeredWaiters parent) == 0
+      expect (!(← call.cancelIfActive.block)) "late cancellation replaced peer trailers"
+      let .ok (status, _, _) ← call.finish.block | throw (IO.userError "lost peer terminal")
+      expectEq status.code code "peer status changed on monitor retirement"
+    let reset ← openCall
+    (peer.send (← responseFrame .rstStream ⟨#[0, 0, 0, 8]⟩ 0 reset.streamId)).block
+    waitUntil "peer reset retained a parent registration" 2000 do
+      return (← Cancellation.TestSupport.registeredWaiters parent) == 0
+    expectStatusCode (← reset.finish.block) .cancelled "peer reset"
+    let explicit ← openCall
+    -- Ownership follows the connection record, even across handle copies.
+    let copy : Client.Call := { connection, streamId := explicit.streamId }
+    copy.cancel.block
+    expectNoParentWaiters parent
+    expectStatusCode (← explicit.finish.block) .cancelled "explicit cancel"
+    let bodyResult ← (Client.withCall connection echoMethod.path
+      (fun _ => pure (.ok 7)) options).block
+    expectEq bodyResult.toOption (some 7) "incremental scope lost the body result"
+    expectNoParentWaiters parent
+    let threw ← try
+      let _ ← (Client.withCall (α := Unit) connection echoMethod.path
+        (fun _ => throw (IO.userError "body failed")) options).block
+      pure false
+    catch _ => pure true
+    expect threw "scoped body exception was swallowed"
+    expectNoParentWaiters parent
+    expect (← connection.state.atomically do return (← get).calls.isEmpty)
+      "withCall left an unfinished incremental call"
+    let closed ← openCall
+    (Client.close connection).block
+    expectNoParentWaiters parent
+    expectStatusCode (← closed.finish.block) .cancelled "locally closed connection"
+  finally
+    (Client.close connection).block
+    try peer.shutdown.block catch _ => pure ()
+
+private def testAggregateLocalFailure : IO Unit := do
+  let (connection, peer) ← connectRawPeer
+  try
+    setZeroStreamWindow peer connection
+    for streaming in [true, false] do
+      let owner ← Cancellation.create
+      let options : Client.CallOptions := {
+        scope := { cancellation := some owner.signal }
+        timeout := if streaming then none else some "150m" }
+      let pending ← Async.toIO <| if streaming then
+          Client.serverStreaming connection echoMethod.path .empty options
+        else Client.callRaw connection echoMethod.path #[.empty] options
+      waitUntil "aggregate request did not block on flow control" 2000 (hasConnectionWaiter connection)
+      if streaming then owner.cancel
+      waitUntil "aggregate request remained blocked" 2000 (IO.hasFinished pending)
+      expectStatusCode (← pending.block) (if streaming then .cancelled else .deadlineExceeded)
+        "aggregate call lost its local status"
+      expectNoParentWaiters owner
+      expect (← connection.state.atomically do return (← get).calls.isEmpty)
+        "aggregate failure retained a call"
+  finally
+    (Client.close connection).block
+    try peer.shutdown.block catch _ => pure ()
+
 /-- The sender cannot reach receive while its request is flow-controlled.
 The reader must reject message two without trailers or a WINDOW_UPDATE. -/
 private def testManagedUnaryCardinalityDuringSend : IO Unit := do
@@ -465,7 +637,8 @@ private def testEarlyTrailersDuringSend : IO Unit := do
       waitUntil "request did not block on stream credit" 2000 (hasConnectionWaiter connection)
       sendEarlyTrailers peer 1 code
       waitUntil "early trailers stranded request" 2000 (IO.hasFinished pending)
-      let result ← Async.block (Async.ofAsyncTask pending)
+      let .ok result ← Async.block (Async.ofAsyncTask pending)
+        | throw (IO.userError "early peer trailers became a transport failure")
       expectEq (result.trailers.get? "grpc-status") (some code.toHeaderValue)
         "early trailers were lost"
       if code == .ok then
@@ -592,6 +765,12 @@ public def main : IO Unit := do
     "oversized receive window unexpectedly opened a client connection"
   IO.println "client pre-ownership configuration validation ok"
 
+  for reason in [Grpc.CancellationReason.deadline, .peerReset, .shutdown, .cancelled] do
+    testRawLocalFailure reason
+  testTerminalMonitorRetirement
+  testAggregateLocalFailure
+  IO.println "raw deadlines, cancellation, typed aggregate failures and exact monitor retirement ok"
+  testPreAdmissionScopes
   testManagedStreamAdmission
   testManagedUnaryCardinalityDuringSend
   IO.println "managed unary rejects a second response while sending is blocked"

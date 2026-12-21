@@ -421,6 +421,44 @@ def CancellationReason.toStatus : CancellationReason → Status
 
 open Std.Async
 
+/-- Downstream RPC lifetime. Only an absolute monotonic deadline and a
+read-only signal cross this boundary. Metadata is chosen by the caller. -/
+structure CallScope where
+  deadline : Option MonoInstantNs := none
+  cancellation : Option CancellationSignal := none
+
+namespace CallScope
+
+/-- Impose an additional upper bound without restarting an inherited budget. -/
+def narrowDeadline (scope : CallScope) (limit : Option MonoInstantNs) : CallScope :=
+  { scope with deadline := match scope.deadline, limit with
+      | some a, some b => some (if a.nanos ≤ b.nanos then a else b)
+      | a, b => a <|> b }
+
+def stopped? (scope : CallScope) : BaseIO (Option CancellationReason) := do
+  if let some signal := scope.cancellation then
+    if let some reason ← signal.reason? then return some reason
+  if let some deadline := scope.deadline then
+    if deadline.expiredAt (← MonoInstantNs.now) then return some .deadline
+  return none
+
+/-- Cooperatively observe work during setup or execution. With no server
+scheduler, the absolute deadline must also wake a suspended operation. -/
+def awaitSelector (scope : CallScope) (ready : Selector α) :
+    Async (Except CancellationReason α) := do
+  if let some reason ← scope.stopped? then return .error reason
+  match scope.cancellation with
+  | none =>
+    let some value ← Internal.selectUntil ready scope.deadline | return .error .deadline
+    return .ok value
+  | some signal =>
+    let events ← Selectable.combine #[
+      .case ready fun value => pure (Except.ok value),
+      .case signal.selector fun reason => pure (Except.error reason)]
+    return (← Internal.selectUntil events scope.deadline).getD (.error .deadline)
+
+end CallScope
+
 /-- A pull-based stream with explicit, idempotent abandonment. -/
 structure MessageStream (α : Type) where
   recv? : GrpcM (Option α)
@@ -558,14 +596,15 @@ structure RequestContext where
 
 namespace RequestContext
 
+/-- Propagate lifetime only. A downstream call supplies its own credentials. -/
+def downstream (context : RequestContext) : CallScope :=
+  { deadline := context.deadline, cancellation := some context.cancellation }
+
 def remainingDeadline (context : RequestContext) : GrpcM Deadline.Remaining :=
   GrpcM.ofIO (Deadline.remaining? context.deadline)
 
-private def stopped? (context : RequestContext) : BaseIO (Option CancellationReason) := do
-  if let some reason ← context.cancellation.reason? then return some reason
-  if let some deadline := context.deadline then
-    if deadline.expiredAt (← MonoInstantNs.now) then return some .deadline
-  return none
+private def stopped? (context : RequestContext) : BaseIO (Option CancellationReason) :=
+  context.downstream.stopped?
 
 def checkActive (context : RequestContext) : GrpcM Unit := do
   if let some reason ← context.stopped? then throw reason.toStatus

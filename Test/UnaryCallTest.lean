@@ -414,24 +414,24 @@ private def testTimeoutCancelsAndJoinsCleanup : IO Unit := do
     #["send", "closeSend", "recv", "cancel", "recvReleased", "finish", "returned"])
     "timeout did not cancel, finish, and join the exact call before returning"
 
-private def testExternalCancellationCancelsAndJoinsCleanup : IO Unit := do
+private def testExternalCancellationCancelsAndJoinsCleanup
+    (reason : Grpc.CancellationReason) : IO Unit := do
   let events ← IO.mkRef #[]
   let recvEntered : IO.Promise Unit ← IO.Promise.new
   let cancelled : IO.Promise Unit ← IO.Promise.new
   let call : TimeoutCall := { events, recvEntered, cancelled }
   let cancellation ← Cancellation.create
-  let owner ← IO.asTask
-    (Async.block <| unaryWithCancellation RpcDeadline.default neverDeadline
-      (some cancellation) (pure (.ok call)) timeoutPrimitives
-      encodeString decodeString "request")
-    Task.Priority.dedicated
+  let owner ← Async.toIO <| unaryWithCancellation RpcDeadline.default neverDeadline
+    (some cancellation.signal) (pure (.ok call)) timeoutPrimitives
+    encodeString decodeString "request"
   let some () ← IO.wait recvEntered.result?
     | fail "externally cancellable call never entered receive"
-  cancellation.cancel
-  let result ← IO.ofExcept (← IO.wait owner)
+  discard <| cancellation.cancelWith reason
+  let result ← Async.block (Async.ofAsyncTask owner)
   record events "returned"
+  let expected : Error := if reason == .deadline then .localDeadlineExceeded else .ownerCancelled
   match result with
-  | .error .ownerCancelled => pure ()
+  | .error actual => expect (actual == expected) "propagated cancellation lost its reason"
   | other => fail s!"externally cancelled unary call returned {repr other}"
   expect ((← events.get) ==
     #["send", "closeSend", "recv", "cancel", "recvReleased", "finish", "returned"])
@@ -596,7 +596,8 @@ private def postCancelPrimitives : Primitives PostCancelCall where
 
 private def runPostCancel
     (outcome : PostCancelOutcome)
-    (disarmFails : Bool := false) :
+    (disarmFails : Bool := false)
+    (declineCommit : Bool := false) :
     IO (Except Error String × Array String) := do
   let events ← IO.mkRef #[]
   let recvEntered ← IO.Promise.new
@@ -623,8 +624,14 @@ private def runPostCancel
           pure ()
     }
   }
+  let primitives := if declineCommit then
+      { postCancelPrimitives with cancelIfActive? := some fun handle => do
+          record handle.events "declined"
+          postCancelPrimitives.cancel handle
+          return false }
+    else postCancelPrimitives
   let result ← Async.block <| unaryWith RpcDeadline.default deadlineDriver
-    (pure (.ok call)) postCancelPrimitives encodeString decodeString "request"
+    (pure (.ok call)) primitives encodeString decodeString "request"
   pure (result, ← events.get)
 
 private def testPostCancelOwnerEvidenceDominatesLocalDeadline : IO Unit := do
@@ -686,13 +693,13 @@ private def testPeerLocalSentinelBeforeOwnerCompletion : IO Unit := do
   -- The peer's terminal trailers are fixed before the owner's receive is
   -- released. Deadline selection attempts cancellation while that task is
   -- still blocked; the fixture reports no local terminal-state commit.
-  let (result, events) ← runPostCancel (.trailers locallyCancelledStatus)
+  let (result, events) ← runPostCancel (.trailers locallyCancelledStatus) (declineCommit := true)
   match result with
   | .error (.rpc status none) =>
       expect (status == locallyCancelledStatus)
         "peer-controlled local-cancel text was relabelled as local cancellation"
   | other => fail s!"peer sentinel race returned {repr other}"
-  expect (events.contains "cancel" && events.back? == some "finish")
+  expect (events.contains "declined" && events.contains "cancel" && events.back? == some "finish")
     "peer sentinel race did not join its exact terminal owner"
 
 private def testPostCancelPreservesPeerStatusDetails : IO Unit := do
@@ -719,8 +726,11 @@ private def testPostCancelPreservesPeerStatusDetails : IO Unit := do
       disarm := pure ()
     }
   }
+  let primitives := { postCancelPrimitives with cancelIfActive? := some fun handle => do
+      postCancelPrimitives.cancel handle
+      return true }
   let result ← Async.block <| unaryWith RpcDeadline.default deadlineDriver
-    (pure (.ok call)) postCancelPrimitives encodeString decodeString "request"
+    (pure (.ok call)) primitives encodeString decodeString "request"
   match result with
   | .error (.rpc status (some observed)) =>
       expect (status == locallyCancelledStatus && observed == details)
@@ -906,8 +916,9 @@ private def testStartPermitControlsRemainingBudget : IO Unit := do
       (← deniedEvents.get).isEmpty)
     "denied call-start permit armed or started transport work"
 
-  let armedWith ← IO.mkRef (none : Option Nat)
-  let startedWith ← IO.mkRef (none : Option Nat)
+  let instant : MonoInstantNs := ⟨1_234_567_891⟩
+  let armedWith ← IO.mkRef (none : Option MonoInstantNs)
+  let startedWith ← IO.mkRef (none : Option MonoInstantNs)
   let admittedDriver : DeadlineDriver := {
     arm := fun remaining => do
       armedWith.set (some remaining)
@@ -916,7 +927,7 @@ private def testStartPermitControlsRemainingBudget : IO Unit := do
   let admittedEvents ← IO.mkRef #[]
   let admittedCall ← scriptedCall admittedEvents ["response".toUTF8]
   let admitted ← Async.block <|
-    unaryWithCancellationAndPermit admittedDriver none (pure (some 1_234))
+    unaryWithCancellationAndPermit admittedDriver none (pure (some instant))
       (fun remaining => do
         startedWith.set (some remaining)
         pure (.ok admittedCall)) scriptedPrimitives
@@ -924,16 +935,16 @@ private def testStartPermitControlsRemainingBudget : IO Unit := do
   match admitted with
   | .ok "response" => pure ()
   | other => fail s!"admitted call-start permit returned {repr other}"
-  expect ((← armedWith.get) == some 1_234 &&
-      (← startedWith.get) == some 1_234)
+  expect ((← armedWith.get) == some instant &&
+      (← startedWith.get) == some instant)
     "remaining absolute budget diverged between local timer and transport start"
 
   let cancelled ← Cancellation.create
   cancelled.cancel
   let permitCalls ← IO.mkRef 0
   let preCancelled ← Async.block <|
-    unaryWithCancellationAndPermit deniedDriver (some cancelled)
-      (do permitCalls.modify (· + 1); pure (some 1_000))
+    unaryWithCancellationAndPermit deniedDriver (some cancelled.signal)
+      (do permitCalls.modify (· + 1); pure (some instant))
       (fun _ => do
         deniedStarts.modify (· + 1)
         pure (.ok deniedCall)) scriptedPrimitives
@@ -943,6 +954,15 @@ private def testStartPermitControlsRemainingBudget : IO Unit := do
   | other => fail s!"pre-cancelled encoding returned {repr other}"
   expect ((← permitCalls.get) == 0)
     "pre-cancelled encoding claimed transport admission"
+  let expired ← Cancellation.create
+  discard <| expired.cancelWith .deadline
+  let preExpired ← Async.block <| unaryWithCancellationAndPermit deniedDriver (some expired.signal)
+    (do permitCalls.modify (· + 1); pure (some instant))
+    (fun _ => pure (.ok deniedCall)) scriptedPrimitives encodeString decodeString "request"
+  match preExpired with
+  | .error .localDeadlineExceeded => pure ()
+  | other => fail s!"pre-admission propagated deadline returned {repr other}"
+  expect ((← permitCalls.get) == 0) "expired signal reached the transport permit"
 
 private def testNoOrdinarySecretRendering : IO Unit := do
   let configuration ← configuration
@@ -956,7 +976,7 @@ private def testNoOrdinarySecretRendering : IO Unit := do
     "credential entry rendering exposed secret material"
   expect (!(reprStr configuration).contains "production-api-key")
     "configuration rendering exposed secret material"
-  let fetched ← configuration.credentials.fresh
+  let fetched ← (configuration.credentials.fresh {}).block
   expect (fetched.map (fun entry => (entry.name, entry.exposeValue)) ==
       #[("authorization", "Bearer production-api-key")])
     "per-call credentials changed their fresh entries"
@@ -1083,7 +1103,8 @@ def run : IO Unit := do
   testFastActionErrorsRecoverStatusDetails
   testErrorRenderingRedactsPeerEvidence
   testTimeoutCancelsAndJoinsCleanup
-  testExternalCancellationCancelsAndJoinsCleanup
+  for reason in [Grpc.CancellationReason.cancelled, .shutdown, .peerReset, .disconnected, .deadline] do
+    testExternalCancellationCancelsAndJoinsCleanup reason
   testDeadlineWinnerPreservesCompletedOwner
   testPostCancelOwnerEvidenceDominatesLocalDeadline
   testPeerLocalSentinelBeforeOwnerCompletion

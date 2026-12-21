@@ -1,5 +1,7 @@
 module
 
+public import Grpc.Protocol
+
 public section
 
 /-!
@@ -119,21 +121,28 @@ the call boundary.  `anonymous` sends no credential metadata.
 -/
 structure CallCredentials where
   private mk ::
-  fresh : IO (Array CredentialEntry)
+  /-- Providers can use `scope.awaitSelector` while refreshing credentials.
+  The transport rechecks the same scope before opening a stream. -/
+  fresh : CallScope → Std.Async.Async (Array CredentialEntry)
 
 namespace CallCredentials
 
 /-- Credentials that attach no metadata. -/
 def anonymous : CallCredentials :=
-  .mk (pure #[])
+  .mk fun _ => pure #[]
 
 /-- Fixed credential entries attached to every call. -/
 def ofEntries (entries : Array CredentialEntry) : CallCredentials :=
-  .mk (pure entries)
+  .mk fun _ => pure entries
 
-/-- Per-call provider; invoked freshly for each transport invocation. -/
-def ofProvider (provider : IO (Array CredentialEntry)) : CallCredentials :=
+/-- A rotating provider receives the exact lifetime of each invocation. -/
+def ofAsyncProvider (provider : CallScope → Std.Async.Async (Array CredentialEntry)) :
+    CallCredentials :=
   .mk provider
+
+/-- Lift a short IO lookup. Use `ofAsyncProvider` for providers that suspend. -/
+def ofProvider (provider : IO (Array CredentialEntry)) : CallCredentials :=
+  .mk fun _ => do provider
 
 /--
 Fixed bearer-token credentials for every call, when the token is a legal

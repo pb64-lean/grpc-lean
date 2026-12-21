@@ -1210,7 +1210,7 @@ def unaryWithDeadlineAndCancellation
     IO (Except CallError Response) :=
   unaryWith channel fun connection configuration =>
     (UnaryCall.unaryCancellable
-      connection { configuration with deadline } (some cancellation)
+      connection { configuration with deadline } (some cancellation.signal)
       method encode decode request).block
 
 /-- Run a cancellable unary RPC with the channel's default deadline. -/
@@ -4427,7 +4427,7 @@ transitions take this mutex directly; owner-sensitive transitions use the
 fixed token-then-gate lock order.
 -/
 private structure InvocationGate where
-  absoluteDeadline : Nat
+  absoluteDeadline : MonoInstantNs
   phase : Std.Mutex InvocationGatePhase
 
 private def InvocationGate.cancel
@@ -4451,25 +4451,25 @@ private def InvocationGate.observe
     | .pending | .started => pure .monitorFailed
 
 /--
-Atomically admit the one transport start and return its exact remaining local
-budget. A delayed monitor cannot admit a call after wall-clock expiry because
+Atomically admit the one transport start and return its original absolute
+deadline. A delayed monitor cannot admit a call after wall-clock expiry because
 the same mutex transaction checks the absolute monotonic deadline. When an
 owner token exists, `InvocationBudget.claimStart` calls this while holding that
 token's active-state lock.
 -/
 private def InvocationGate.claimStart
     (gate : InvocationGate) :
-    IO (Except InvocationCancellationOutcome Nat) :=
+    IO (Except InvocationCancellationOutcome MonoInstantNs) :=
   gate.phase.atomically do
     match ← get with
     | .pending =>
-        let now ← IO.monoMsNow
-        if gate.absoluteDeadline ≤ now then
+        let now ← MonoInstantNs.now
+        if gate.absoluteDeadline.expiredAt now then
           set (InvocationGatePhase.cancelled .deadline)
           pure (.error .deadline)
         else
           set InvocationGatePhase.started
-          pure (.ok (gate.absoluteDeadline - now))
+          pure (.ok gate.absoluteDeadline)
     | .cancelled outcome => pure (.error outcome)
     | .started | .completed => pure (.error .monitorFailed)
 
@@ -4486,13 +4486,23 @@ private def InvocationGate.finish
     | .cancelled outcome => pure outcome
     | .completed => pure .monitorFailed
     | .pending | .started =>
-        let now ← IO.monoMsNow
-        if gate.absoluteDeadline ≤ now then
+        let now ← MonoInstantNs.now
+        if gate.absoluteDeadline.expiredAt now then
           set (InvocationGatePhase.cancelled .deadline)
           pure .deadline
         else
           set InvocationGatePhase.completed
           pure .disarmed
+
+private def ownerOutcome (reason : Option CancellationReason) : InvocationCancellationOutcome :=
+  if reason == some .deadline then .deadline else .ownerCancelled
+
+private def signalOutcome (signal : Cancellation) (outcome : InvocationCancellationOutcome) :
+    BaseIO Unit := do
+  match outcome with
+  | .disarmed => pure ()
+  | .deadline => discard <| signal.cancelWith .deadline
+  | .ownerCancelled | .monitorFailed => signal.cancel
 
 private def runInvocationCancellation
     (gate : InvocationGate)
@@ -4500,61 +4510,51 @@ private def runInvocationCancellation
     (ownerCancellation : Option Cancellation) :
     IO InvocationCancellationOutcome := do
   try
-    let now ← IO.monoMsNow
-    let candidate ← if gate.absoluteDeadline ≤ now then
-      pure InvocationCancellationOutcome.deadline
-    else
-      let remaining := gate.absoluteDeadline - now
-      let sleeper ← (Std.Async.Sleep.mk
-        (Std.Time.Millisecond.Offset.ofNat remaining)).block
-      let base := #[
-        Std.Async.Selectable.case disarm.selector fun _ =>
-          pure InvocationCancellationOutcome.disarmed,
-        Std.Async.Selectable.case sleeper.selector fun _ =>
-          pure InvocationCancellationOutcome.deadline
-      ]
-      let choices := match ownerCancellation with
-        | none => base
-        | some owner => base.push <|
-            Std.Async.Selectable.case owner.selector fun _ =>
-              pure InvocationCancellationOutcome.ownerCancelled
-      (Std.Async.Selectable.one choices).block
+    let mut choices := #[Selectable.case disarm.selector fun _ =>
+      pure InvocationCancellationOutcome.disarmed]
+    if let some owner := ownerCancellation then
+      choices := choices.push <| Selectable.case owner.selector fun reason =>
+        pure (ownerOutcome (some reason))
+    let ready ← Selectable.combine choices
+    let selected ← (Grpc.Internal.selectUntil ready (some gate.absoluteDeadline)).block
+    let candidate := selected.getD .deadline
     let outcome ← match candidate with
       | .disarmed => gate.observe
       | .deadline | .ownerCancelled | .monitorFailed =>
           gate.cancel candidate
-    if outcome != .disarmed then signal.cancel
+    signalOutcome signal outcome
     pure outcome
   catch _ =>
     -- Fail closed: wake a blocked initializer/call and let the joined monitor
     -- result distinguish infrastructure failure from a real owner deadline.
     let outcome ← gate.cancel .monitorFailed
-    if outcome != .disarmed then signal.cancel
+    signalOutcome signal outcome
     pure outcome
 
 /-- Exact owner of one absolute invocation budget and its monitor task. -/
 private structure InvocationBudget where
-  startedAt : Nat
+  startedAt : MonoInstantNs
   declaredDeadline : RpcDeadline
   ownerCancellation : Option Cancellation
-  signal : Cancellation
+  cancellation : Cancellation
   disarm : Cancellation
   gate : InvocationGate
   owner : InvocationCancellationTask
 
 private def InvocationBudget.startAt
-    (startedAt : Nat)
+    (startedAt : MonoInstantNs)
     (deadline : RpcDeadline)
     (ownerCancellation : Option Cancellation) :
     IO (Except CallError InvocationBudget) := do
   match ownerCancellation with
   | some owner =>
-      if ← owner.isCancelled then return .error .ownerCancelled
+      if let some reason ← owner.signal.reason? then
+        return .error (if reason == .deadline then .localDeadlineExceeded else .ownerCancelled)
   | none => pure ()
   let signal ← Cancellation.create
   let disarm ← Cancellation.create
   let gate : InvocationGate := {
-    absoluteDeadline := startedAt + deadline.seconds * 1_000
+    absoluteDeadline := startedAt.add ⟨deadline.seconds * 1_000_000_000⟩
     phase := ← Std.Mutex.new .pending
   }
   let monitor : Except IO.Error InvocationCancellationTask ← try
@@ -4569,7 +4569,7 @@ private def InvocationBudget.startAt
       startedAt
       declaredDeadline := deadline
       ownerCancellation
-      signal
+      cancellation := signal
       disarm
       gate
       owner
@@ -4580,7 +4580,7 @@ private def InvocationBudget.start
     (ownerCancellation : Option Cancellation) :
     IO (Except CallError InvocationBudget) := do
   let startedAt ← try
-    IO.monoMsNow
+    MonoInstantNs.now
   catch _ =>
     return .error .supervisorInvariant
   InvocationBudget.startAt startedAt deadline ownerCancellation
@@ -4591,21 +4591,21 @@ to the inner adapter's `ownerCancelled`; `finish` below restores the exact
 deadline/owner/monitor provenance from the authoritative gate.
 -/
 private def InvocationBudget.claimStart
-    (budget : InvocationBudget) : IO (Option Nat) := do
+    (budget : InvocationBudget) : IO (Option MonoInstantNs) := do
   let admitted ← try
     match budget.ownerCancellation with
     | none => budget.gate.claimStart
     | some owner =>
         match ← owner.linearizeIfActive budget.gate.claimStart with
         | some admitted => pure admitted
-        | none => pure (.error .ownerCancelled)
+        | none => pure (.error (ownerOutcome (← owner.signal.reason?)))
   catch _ =>
     pure (.error .monitorFailed)
   match admitted with
-  | .ok remaining => pure (some remaining)
+  | .ok instant => pure (some instant)
   | .error candidate =>
       let outcome ← budget.gate.cancel candidate
-      if outcome != .disarmed then budget.signal.cancel
+      signalOutcome budget.cancellation outcome
       pure none
 
 private def InvocationBudget.finishCore
@@ -4618,10 +4618,10 @@ private def InvocationBudget.finishCore
     | some owner =>
         match ← owner.linearizeIfActive budget.gate.finish with
         | some outcome => pure outcome
-        | none => budget.gate.cancel .ownerCancelled
+        | none => budget.gate.cancel (ownerOutcome (← owner.signal.reason?))
   catch _ =>
     budget.gate.cancel .monitorFailed
-  if completion != .disarmed then budget.signal.cancel
+  signalOutcome budget.cancellation completion
   budget.disarm.cancel
   let monitorFailed ← match ← IO.wait budget.owner with
     | .error _ => pure true
@@ -4656,7 +4656,7 @@ private def InvocationBudget.finish
   try
     budget.finishCore result
   catch _ =>
-    try budget.signal.cancel catch _ => pure ()
+    try budget.cancellation.cancel catch _ => pure ()
     try budget.disarm.cancel catch _ => pure ()
     try discard <| IO.wait budget.owner catch _ => pure ()
     pure (.error .supervisorInvariant)
@@ -4680,7 +4680,7 @@ private def withInvocationDeadline
     | .error error => return .error error
     | .ok budget => pure budget
   let result ← shared.withLease do
-    let result ← shared.useGeneration (cancellation := some budget.signal)
+    let result ← shared.useGeneration (cancellation := some budget.cancellation)
       fun generation => do
         let raw : Except CallError Response ← try
           action generation budget
@@ -4707,9 +4707,8 @@ private def unaryWithBudget
     IO (Except CallError Response) :=
   Subchannel.unaryWithDeferred channel fun connection configuration =>
     (UnaryCall.unaryCancellableWithPermit connection
-      { configuration with deadline } budget.signal budget.claimStart
-      method encode decode request (some budget.gate.absoluteDeadline)
-      budget.ownerCancellation).block
+      { configuration with deadline } budget.cancellation.signal budget.claimStart
+      method encode decode request (budget.ownerCancellation.map (·.signal))).block
 
 /-- Runtime phase of one exact-generation callback capability. -/
 private inductive GenerationScopePhase where
@@ -4859,7 +4858,7 @@ private structure AdmittedInvocation where
 
 private def takeBudget
     (generation : Generation Resource)
-    (requestedAt : Nat)
+    (requestedAt : MonoInstantNs)
     (deadline : RpcDeadline)
     (cancellation : Option Cancellation) :
     IO (Except CallError InvocationBudget) := do
@@ -4906,7 +4905,7 @@ private def rejectAdmission
 
 private def admitAt
     (generation : Generation Resource)
-    (requestedAt : Except CallError Nat)
+    (requestedAt : Except CallError MonoInstantNs)
     (deadline : RpcDeadline)
     (cancellation : Option Cancellation) :
     IO (Except CallError AdmittedInvocation) :=
@@ -4949,7 +4948,7 @@ private def admit
   -- Queueing behind the serialized first-policy decision consumes this
   -- invocation's own budget and observes its owner cancellation.
   let requestedAt ← try
-    pure (Except.ok (← IO.monoMsNow) : Except CallError Nat)
+    pure (Except.ok (← MonoInstantNs.now) : Except CallError MonoInstantNs)
   catch _ =>
     pure (.error .supervisorInvariant)
   generation.admitAt requestedAt deadline cancellation
@@ -4996,7 +4995,7 @@ private def invokeWithPolicy
 /-- Deterministic test seam with an already-captured invocation timestamp. -/
 private def invokeWithPolicyAt
     (generation : Generation Resource)
-    (requestedAt : Nat)
+    (requestedAt : MonoInstantNs)
     (deadline : RpcDeadline)
     (cancellation : Option Cancellation)
     (action :
@@ -5040,9 +5039,8 @@ def invoke
       let call ← (UnaryCall.unaryCancellableWithPermit
         generation.resource { generation.configuration with
           deadline := effectiveDeadline }
-        admitted.budget.signal admitted.budget.claimStart
-        method encode decode request (some admitted.budget.gate.absoluteDeadline)
-        admitted.budget.ownerCancellation).block
+        admitted.budget.cancellation.signal admitted.budget.claimStart
+        method encode decode request (admitted.budget.ownerCancellation.map (·.signal))).block
       pure (call.mapError mapCallError)
 
 end Generation
@@ -5083,7 +5081,7 @@ private def withGenerationUsingPolicy
     return ← budget.finish (.error .supervisorInvariant)
   let result ← shared.withLease do
     let result ←
-    shared.useGeneration (cancellation := some budget.signal) fun connected => do
+    shared.useGeneration (cancellation := some budget.cancellation) fun connected => do
       match ← connected.owner.withResourceCheckedDeferred fun resource => do
           let scope ← GenerationScope.create
           let admission ← Std.Mutex.new ()
@@ -5788,7 +5786,7 @@ def unaryWithInvocationPermit
     (shared : ManagedChannel Resource)
     (deadline : RpcDeadline)
     (action :
-      Resource → ManagedChannel.Config → IO (Option Nat) →
+      Resource → ManagedChannel.Config → IO (Option MonoInstantNs) →
         IO (Except UnaryCall.Error Response)) :
     IO (Except CallError Response) :=
   shared.withInvocationDeadline deadline none fun generation budget =>
@@ -5826,7 +5824,7 @@ structure GenerationInvoker (Resource InvocationResponse : Type) where
         IO (Except UnaryCall.Error InvocationResponse)) →
       IO (Except CallError InvocationResponse)
   invokeWithDeadlineAt :
-    Nat → RpcDeadline →
+    MonoInstantNs → RpcDeadline →
       (Resource → ManagedChannel.Config →
         IO (Except UnaryCall.Error InvocationResponse)) →
       IO (Except CallError InvocationResponse)

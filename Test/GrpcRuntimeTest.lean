@@ -2566,29 +2566,24 @@ def testDeadlinePropagation : IO Unit := do
 
   -- CallOptions.propagating threads it into a downstream call.
   let base : Client.CallOptions := { metadata := _root_.Http2.Headers.empty.insert "x-trace" "downstream" }
-  match ← base.propagating none with
-  | .ok options =>
-      expectEq options.timeout none "no deadline should leave the downstream timeout unset"
-      expectEq (options.metadata.get? "x-trace") (some "downstream")
-        "propagating must preserve the caller's metadata"
-  | .error status => throw (IO.userError s!"unexpected error: {status.messageD}")
-  let now ← IO.monoNanosNow
-  match ← base.propagating (some ⟨now + 2000000000⟩) with
-  | .ok options =>
-      match options.timeout with
-      | none => throw (IO.userError "a live deadline should set a downstream grpc-timeout")
-      | some raw =>
-          match Timeout.parse? raw with
-          | none => throw (IO.userError s!"downstream grpc-timeout {raw} should be parseable")
-          | some timeout =>
-              expect (timeout.toNanoseconds <= 2000000000 + timeout.unit.nanoseconds)
-                "downstream grpc-timeout should not exceed the caller's remaining time"
-  | .error status => throw (IO.userError s!"unexpected error: {status.messageD}")
-  match ← base.propagating (some ⟨0⟩) with
-  | .ok _ => throw (IO.userError "an expired deadline should not produce call options")
-  | .error status =>
-      expectEq status.code Code.deadlineExceeded
-        "an expired deadline should refuse the downstream call with DEADLINE_EXCEEDED"
+  let owner ← Cancellation.create
+  let inbound : RequestContext := {
+    method := { service := "inbound", method := "Call" }
+    metadata := _root_.Http2.Headers.empty.insert "authorization" "inbound"
+    cancellation := owner.signal }
+  let options := base.propagating inbound
+  expectEq options.timeout none "unbounded propagation fabricated a timeout"
+  expectEq (options.metadata.get? "x-trace") (some "downstream")
+    "propagating must preserve explicit outbound metadata"
+  expectEq (options.metadata.get? "authorization") none "inbound credentials escaped"
+  let some signal := options.scope.cancellation | throw (IO.userError "missing propagated signal")
+  expect (← signal.same owner.signal) "propagation changed cancellation identity"
+  let deadline := (← MonoInstantNs.now).add (.ofMilliseconds 2000)
+  let timed := base.propagating { inbound with deadline := some deadline }
+  expectEq timed.scope.deadline (some deadline) "propagation changed the absolute instant"
+  expectEq timed.timeout none "propagation eagerly rounded the deadline"
+  let expired := base.propagating { inbound with deadline := some ⟨0⟩ }
+  expectEq (← expired.scope.stopped?) (some .deadline) "propagation revived a spent budget"
 
   -- The server hands the absolute deadline to the handler.
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "Echo" }

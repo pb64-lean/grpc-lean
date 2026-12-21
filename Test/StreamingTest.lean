@@ -70,7 +70,7 @@ def testRegistry : Except DuplicateMethod Registry := do
         })
 
 def testServerStreamingBasic (client : Client.Connection) : Async Unit := do
-  let result ← Client.serverStreaming client (pathOf "Range") (ByteArray.mk #[5])
+  let result ← expectOk (← Client.serverStreaming client (pathOf "Range") (ByteArray.mk #[5])) "Range"
   expectEq result.status.code Code.ok "Range should succeed"
   expectEq result.messages.size 5 "Range should stream five messages"
   for i in [0:5] do
@@ -80,7 +80,7 @@ def testServerStreamingBasic (client : Client.Connection) : Async Unit := do
   IO.println "server-streaming basic ok"
 
 def testServerStreamingLarge (client : Client.Connection) : Async Unit := do
-  let result ← Client.serverStreaming client (pathOf "BigRange") ByteArray.empty
+  let result ← expectOk (← Client.serverStreaming client (pathOf "BigRange") ByteArray.empty) "BigRange"
   expectEq result.status.code Code.ok "BigRange should succeed"
   expectEq result.messages.size 4 "BigRange should stream four messages"
   for i in [0:4] do
@@ -141,7 +141,7 @@ def testBidiPingPong (client : Client.Connection) : Async Unit := do
   IO.println "bidi ping-pong interleaved ok"
 
 def testMidStreamError (client : Client.Connection) : Async Unit := do
-  let result ← Client.serverStreaming client (pathOf "FailAfterTwo") ByteArray.empty
+  let result ← expectOk (← Client.serverStreaming client (pathOf "FailAfterTwo") ByteArray.empty) "FailAfterTwo"
   expectEq result.messages.size 2 "FailAfterTwo should deliver two messages before failing"
   expectEq result.status.code Code.invalidArgument "FailAfterTwo should surface the error status"
   expectEq result.status.message (some "stream failed mid-way")
@@ -149,9 +149,15 @@ def testMidStreamError (client : Client.Connection) : Async Unit := do
   IO.println "mid-stream error ok"
 
 def testStreamingDeadline (client : Client.Connection) : Async Unit := do
-  let result ← Client.serverStreaming client (pathOf "ExpireAfterOne") .empty { timeout := some "500m" }
-  expectEq result.messages #["delivered".toUTF8] "deadline lost a committed message"
-  expectEq result.status.code .deadlineExceeded "stream deadline did not end with status 4"
+  let call ← expectOk (← Client.start client (pathOf "ExpireAfterOne") { timeout := some "500m" })
+    "start deadline stream"
+  discard <| expectOk (← call.send .empty) "deadline stream request"
+  discard <| expectOk (← call.closeSend) "deadline stream half-close"
+  let first ← expectOk (← call.recv?) "deadline stream first receive"
+  expectEq first (some "delivered".toUTF8) "deadline lost a committed message"
+  let terminal := match ← call.finish with
+    | .error status | .ok (status, _, _) => status
+  expectEq terminal.code .deadlineExceeded "stream deadline did not end with status 4"
   let (_, data) ← expectOk (← Client.call client (pathOf "Echo") "next".toUTF8)
     "reuse after streaming deadline"
   expectEq data "next".toUTF8 "stream expiry affected a later call"
@@ -239,7 +245,7 @@ def testConcurrencyStress (client : Client.Connection) : Async Unit := do
   let n := 200
   let calls : Array (Async Unit) := (Array.range n).map fun i =>
     (do
-      let result ← Client.serverStreaming client (pathOf "Range") (ByteArray.mk #[6])
+      let result ← expectOk (← Client.serverStreaming client (pathOf "Range") (ByteArray.mk #[6])) "Range"
       if result.status.code != Code.ok then
         throw (IO.userError s!"stress call {i} failed: {result.status.messageD}")
       if result.messages.size != 6 then

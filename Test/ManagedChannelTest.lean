@@ -820,7 +820,7 @@ private def testCallLeaseAndCloseLifecycle : IO Unit := do
   let worker ← IO.asTask <| Subchannel.unaryWith channel fun resource current => do
     expect (resource == 41) "call lease exposed the wrong shared resource"
     expect (
-      (← current.credentials.fresh).map (·.exposeValue) ==
+      (← (current.credentials.fresh {}).block).map (·.exposeValue) ==
         #[testCredentialValue])
       "call lease did not receive fresh credential policy"
     expect (current.deadline.grpcTimeoutValue == "10S")
@@ -4347,7 +4347,7 @@ private def testGenerationAdmissionQueueConsumesDeadline : IO Unit := do
             firstActions.modify (· + 1)
             pure (Except.ok () : Except Grpc.UnaryCall.Error Unit)
         awaitSignal firstSelected
-        let requestedAt ← IO.monoMsNow
+        let requestedAt ← MonoInstantNs.now
         let queued : Task (Except IO.Error (Except CallError Unit)) ←
           IO.asTask <|
             generation.invokeWithDeadlineAt requestedAt queuedDeadline
@@ -4474,9 +4474,10 @@ private def testSetupIsDeductedFromCallBudget : IO Unit := do
   let caller ← IO.asTask <|
     ManagedChannel.TestSupport.unaryWithInvocationPermit shared deadline
       fun _ _ claimStart => do
-        let remaining ← claimStart
-        observedRemaining.set remaining
-        match remaining with
+        let instant ← claimStart
+        let now ← MonoInstantNs.now
+        observedRemaining.set (instant.map fun limit => (limit.remainingAt now).ceilMilliseconds)
+        match instant with
         | some _ => pure (.ok ())
         | none => pure (.error .ownerCancelled)
   awaitSignal connectEntered

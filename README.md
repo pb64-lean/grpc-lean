@@ -188,20 +188,43 @@ bazel run //examples/lean_proto:note_server -- 50051
 
 ## Client
 
-`Grpc.Client.connect` / `connectTls` return a `Connection` multiplexing calls
-over one HTTP/2 connection (background reader + writer tasks). On top of it:
+Use `Grpc.Client.connectAsync` or `connectTlsAsync` in an async caller.
+The synchronous `connect` and `connectTls` wrappers are available at an IO
+boundary. Each connection multiplexes calls over HTTP/2.
 
-- `Client.call` — unary; `Client.serverStreaming`; `Client.callRaw` — batched
-  any-shape;
-- `Client.start` returning a `Call` handle with `send`, `closeSend`, `recv?`,
-  `finish`, `cancel` — this covers all four shapes incrementally.
+- `Client.call` sends one request and expects one response.
+- `Client.serverStreaming` and `Client.callRaw` return
+  `Async (Except Status CallResult)`. Transport and local scope failures
+  return `.error status`. Peer statuses arrive in `CallResult.status`.
+- `Client.start` opens an incremental `Call` with `send`, `closeSend`, `recv?`,
+  `cancel` and `finish`. Call `finish` to consume the terminal record.
+  `Client.withCall` cancels and retires unfinished work when its body exits.
 
-`CallOptions` carry request metadata and a raw `grpc-timeout` value (e.g.
-`"5S"`); `CallOptions.withTimeout` sets it from a `Timeout`, and
-`CallOptions.propagating request.deadline` sets it to the time left on the
-deadline of the request a handler is currently serving. The client advertises `grpc-accept-encoding: identity,gzip` and
-transparently inflates gzip responses; it never compresses requests.
-`Test/ClientTest.lean` and `Test/StreamingTest.lean` are the reference usage.
+To forward a request from a handler, pass `ctx.downstream` as the call scope
+or use `options.propagating ctx`. This inherits the read-only cancellation
+signal and narrows the deadline. Only explicitly supplied outbound metadata
+is sent. Incoming headers and credentials stay with the inbound call.
+
+```lean
+def forward (ctx : Grpc.RequestContext) (conn : Grpc.Client.Connection)
+    (payload : ByteArray) : Grpc.GrpcM ByteArray := do
+  let options : Grpc.Client.CallOptions := { timeout := some "5S" }
+  let (_, reply) ← Grpc.GrpcM.ofAsyncExcept <|
+    Grpc.Client.call conn "/demo.Echo/Call" payload (options.propagating ctx)
+  return reply
+```
+
+`CallOptions.timeout` is a relative budget starting at invocation.
+`options.withTimeout` accepts a parsed `Timeout`. If the scope also carries
+an absolute `MonoInstantNs`, the earlier limit wins. The client sends only
+the time remaining at stream admission in `grpc-timeout`. Local expiry
+returns `DEADLINE_EXCEEDED` and other local cancellation returns `CANCELLED`.
+For typed unary calls, `UnaryCall.unaryScoped` accepts the same scope.
+
+The client advertises `grpc-accept-encoding: identity,gzip` and transparently
+inflates gzip responses. It sends uncompressed requests.
+See `Test/ClientTest.lean`, `Test/StreamingTest.lean` and
+`Test/DownstreamPropagationTest.lean` for examples.
 `Client.callRaw` and `Client.serverStreaming` preserve a failed request
 send even if the peer sent early OK trailers. Early non-OK trailers still
 report the peer's status. The client retains the first writer failure across
@@ -245,6 +268,9 @@ transport cleanup custody.
 
 Per-call `CallCredentials` supply refined `CredentialEntry` metadata whose
 values are visible-ASCII-checked and redacted by every ordinary rendering.
+Use `CallCredentials.ofEntries` for fixed metadata. A rotating provider
+created with `CallCredentials.ofAsyncProvider` receives the call scope in
+`fresh scope`. Use `scope.awaitSelector` for cooperative waits during refresh.
 The options builder in `Grpc.UnaryCall` is deliberately module-private — no
 publicly renderable `CallOptions` value carrying secret material is offered —
 and its timeout, metadata, and header-installation theorems are certified
@@ -424,7 +450,7 @@ TLS 1.3 and ALPN `h2` with **grpcurl** and **OpenSSL `s_client`**.
 TLS readers distinguish an authenticated `close_notify` from a bare TCP
 EOF, which signals truncation. A unary call waiting for trailers reports
 `UNAVAILABLE` on truncation. `Client.callRaw` and `Client.serverStreaming`
-throw on transport failure during stream creation, send, half-close or finish.
+return typed transport failures during stream creation, send, half-close or finish.
 `Grpc.Tls.Rest.connectionFailures` retains
 the last 64 connection failures with the connection ID, stage and message,
 including responses the TLS writer could not finish before the drain deadline.

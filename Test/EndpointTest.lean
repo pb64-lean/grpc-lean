@@ -92,7 +92,7 @@ private def testCredentialRedaction : IO Unit := do
   if toString credentials != "[REDACTED]" ||
       reprStr credentials != "[REDACTED]" then
     fail "call credentials leaked through ordinary rendering"
-  let fetched ← credentials.fresh
+  let fetched ← (credentials.fresh {}).block
   if fetched.map (·.exposeValue) != #["Bearer production-api-key"] then
     fail "call credentials did not supply their fixed entries"
   let configuration : Grpc.ManagedChannel.Config := {
@@ -128,7 +128,7 @@ private def testBearerTokens : IO Unit := do
       if toString credentials != "[REDACTED]" ||
           reprStr credentials != "[REDACTED]" then
         fail "bearer call credentials leaked through ordinary rendering"
-      let fetched ← credentials.fresh
+      let fetched ← (credentials.fresh {}).block
       if fetched.map (·.exposeValue) != #["Bearer fixed-token"] then
         fail "bearer call credentials did not supply the composed entry"
 
