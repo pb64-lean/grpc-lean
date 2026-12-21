@@ -70,17 +70,9 @@ private def awaitSignal (promise : IO.Promise (Option Unit)) : IO Unit := do
   let some (some ()) ← IO.wait promise.result?
     | fail "test synchronization promise was dropped"
 
-private partial def waitForPhase
-    (channel : Subchannel Resource)
-    (expected : Grpc.ChannelLease.Phase)
-    (remaining : Nat := 2_000) : IO Unit := do
-  if (← channel.phase) == expected then
-    pure ()
-  else if remaining = 0 then
-    fail s!"timed out waiting for channel phase {repr expected}"
-  else
-    IO.sleep 1
-    waitForPhase channel expected (remaining - 1)
+private def awaitAsyncSignal (promise : IO.Promise (Option Unit)) : Std.Async.Async Unit := do
+  let some (some ()) ← Std.Async.Async.ofTask promise.result?
+    | fail "async test synchronization promise was dropped"
 
 private partial def waitForSharedPhase
     (channel : ManagedChannel Resource)
@@ -94,15 +86,10 @@ private partial def waitForSharedPhase
     IO.sleep 1
     waitForSharedPhase channel expected (remaining - 1)
 
-private partial def waitForTask
-    (task : Task α) (remaining : Nat := 2_000) : IO Unit := do
-  if ← IO.hasFinished task then
-    pure ()
-  else if remaining = 0 then
+private def waitForTask
+    (task : Task α) (timeoutMs : Nat := 2_000) : IO Unit := do
+  unless ← (Grpc.Internal.waitTaskWithin task timeoutMs).block do
     fail "timed out waiting for task completion"
-  else
-    IO.sleep 1
-    waitForTask task (remaining - 1)
 
 private partial def waitForInitializationCompletionWaiters
     (shared : ManagedChannel Resource)
@@ -264,7 +251,7 @@ private def expectSupervisorSnapshot
 private def forbiddenConnector (detail : String) : Connector Nat := {
   connect := fun _ _register => fail s!"{detail}: connector was invoked"
   selectedAlpn := fun _ => fail s!"{detail}: ALPN hook was invoked"
-  close := fun _ => fail s!"{detail}: close hook was invoked"
+  close := fun _ => do fail s!"{detail}: close hook was invoked"
 }
 
 private def registered
@@ -517,7 +504,7 @@ private def testSanitizedSetupAndResourceFailures : IO Unit := do
         else
           pure .failed
       selectedAlpn := fun _ => fail "plaintext queried ALPN"
-      close := fun _ => fail "connection failure unexpectedly closed"
+      close := fun _ => do fail "connection failure unexpectedly closed"
     }
   }
   let connectResult ← Subchannel.openWith connectDependencies loopbackConfiguration
@@ -763,10 +750,12 @@ private def testHttpsPolicyAndAlpnFallback : IO Unit := do
   expect ((← ipv6Closes.get) == 1)
     "HTTPS IPv6-literal connection was not closed"
 
-private def testCallLeaseAndCloseLifecycle : IO Unit := do
+private def testCallLeaseAndCloseLifecycle : Std.Async.Async Unit := do
   let configuration ← apiConfiguration "http://localhost:50051"
   let destinations ← addresses configuration #["127.0.0.1"]
   let closeCount ← IO.mkRef 0
+  let closeEntered ← IO.Promise.new
+  let allowClose ← IO.Promise.new
   let dependencies : ManagedChannel.Dependencies Nat := {
     resolve := fun _ => pure (.ok destinations)
     loadTrust := fail "call lifecycle loaded trust anchors"
@@ -776,6 +765,8 @@ private def testCallLeaseAndCloseLifecycle : IO Unit := do
       close := fun resource => do
         expect (resource == 41) "channel closed the wrong shared resource"
         closeCount.modify (· + 1)
+        closeEntered.resolve (some ())
+        awaitAsyncSignal allowClose
     }
   }
   let .ok channel ← Subchannel.openWith dependencies configuration
@@ -785,7 +776,7 @@ private def testCallLeaseAndCloseLifecycle : IO Unit := do
   let detailsSecret := "binary-status-details-must-not-escape"
   let statusDetails := some detailsSecret.toUTF8
   let rpcFailure : Except CallError Nat ←
-    Subchannel.unaryWith channel fun _ _ =>
+    channel.unaryWithAsync fun _ _ =>
       pure (.error (.rpc
         (Grpc.Status.error .permissionDenied secret) statusDetails))
   match rpcFailure with
@@ -809,7 +800,7 @@ private def testCallLeaseAndCloseLifecycle : IO Unit := do
   | _ => fail "RPC status was not retained"
 
   let actionFailure : Except CallError Unit ←
-    Subchannel.unaryWith channel fun _ _ =>
+    channel.unaryWithAsync fun _ _ =>
       throw (IO.userError s!"action failure containing {secret}")
   match actionFailure with
   | .error .actionFailed => pure ()
@@ -817,43 +808,49 @@ private def testCallLeaseAndCloseLifecycle : IO Unit := do
 
   let actionEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let allowAction : IO.Promise (Option Unit) ← IO.Promise.new
-  let worker ← IO.asTask <| Subchannel.unaryWith channel fun resource current => do
+  let worker ← Std.Async.Async.toIO <| channel.unaryWithAsync fun resource current => do
     expect (resource == 41) "call lease exposed the wrong shared resource"
     expect (
-      (← (current.credentials.fresh {}).block).map (·.exposeValue) ==
+      (← current.credentials.fresh {}).map (·.exposeValue) ==
         #[testCredentialValue])
       "call lease did not receive fresh credential policy"
     expect (current.deadline.grpcTimeoutValue == "10S")
       "call lease did not receive fresh deadline policy"
     actionEntered.resolve (some ())
-    awaitSignal allowAction
+    awaitAsyncSignal allowAction
     pure (.ok 17)
-  awaitSignal actionEntered
-  let closer ← IO.asTask (Subchannel.close channel)
-  waitForPhase channel .draining
+  awaitAsyncSignal actionEntered
+  let closer ← Std.Async.Async.toIO channel.closeAsync
+  let joiner ← Std.Async.Async.toIO channel.closeAsync
+  expect ((← channel.phase) == .draining) "close did not publish draining"
   let rejected : Except CallError Unit ←
-    Subchannel.unaryWith channel fun _ _ => pure (.ok ())
+    channel.unaryWithAsync fun _ _ => pure (.ok ())
   match rejected with
   | .error .channelDraining => pure ()
   | _ => fail "draining channel admitted a new call"
   expect ((← closeCount.get) == 0)
     "transport closed before the exact call lease drained"
   allowAction.resolve (some ())
-  match ← IO.wait worker with
+  match ← Std.Async.Async.ofTask worker with
   | .ok (.ok 17) => pure ()
   | _ => fail "leased call did not complete cleanly"
-  match ← IO.wait closer with
-  | .ok (.ok ()) => pure ()
-  | _ => fail "channel close did not join the active call"
+  awaitAsyncSignal closeEntered
+  for task in #[closer, joiner] do
+    expect (!(← IO.hasFinished task)) "channel close returned before its hook completed"
+  allowClose.resolve (some ())
+  for task in #[closer, joiner] do
+    match ← Std.Async.Async.ofTask task with
+    | .ok (.ok ()) => pure ()
+    | _ => fail "channel close did not join the active call"
   expect ((← channel.phase) == .closed)
     "clean close did not publish the closed phase"
-  match ← Subchannel.close channel with
+  match ← channel.closeAsync with
   | .ok () => pure ()
   | _ => fail "repeated channel close did not join completion"
   expect ((← closeCount.get) == 1)
     "shared connection close did not run exactly once"
   let afterClose : Except CallError Unit ←
-    Subchannel.unaryWith channel fun _ _ => pure (.ok ())
+    channel.unaryWithAsync fun _ _ => pure (.ok ())
   match afterClose with
   | .error .channelClosed => pure ()
   | _ => fail "closed channel admitted a new call"
@@ -3294,7 +3291,7 @@ private def testInitializationDebtPoisonsAdmissionAtomically : IO Unit := do
         expect (resource == 811) "atomic debt test closed the wrong resource"
         closeCount.modify (· + 1)
         closeEntered.resolve (some ())
-        awaitSignal allowCloseFailure
+        awaitAsyncSignal allowCloseFailure
         throw (IO.userError "deterministic ambiguous initialization close")
     }
     beforeClaimedCloseTask := do
@@ -3458,7 +3455,7 @@ private def testTrustPreparationIsTerminalAndPinned : IO Unit := do
         failedConnects.modify (· + 1)
         pure .failed
       selectedAlpn := fun _ => fail "failed trust preparation queried ALPN"
-      close := fun _ => fail "failed trust preparation acquired a network owner"
+      close := fun _ => do fail "failed trust preparation acquired a network owner"
     }
   }
   let failed ← ManagedChannel.createWith failedDependencies configuration
@@ -4523,18 +4520,18 @@ private def testDeadlineOverridesLateActionEvidence : IO Unit := do
   let success ← IO.asTask <|
     ManagedChannel.TestSupport.unaryWithInvocationDeadline shared deadline
       fun _ _ => do
-        IO.sleep 1_100
+        Std.Async.sleep 1_100
         pure (Except.ok () : Except Grpc.UnaryCall.Error Unit)
   let encoding ← IO.asTask <|
     ManagedChannel.TestSupport.unaryWithInvocationDeadline shared deadline
       fun _ _ => do
-        IO.sleep 1_100
+        Std.Async.sleep 1_100
         pure (Except.error .requestEncoding :
           Except Grpc.UnaryCall.Error Unit)
   let peer ← IO.asTask <|
     ManagedChannel.TestSupport.unaryWithInvocationDeadline shared deadline
       fun _ _ => do
-        IO.sleep 1_100
+        Std.Async.sleep 1_100
         pure (Except.error (.rpc
           (Grpc.Status.invalidArgument "late peer evidence")
           peerStatusDetails) :
@@ -4560,7 +4557,7 @@ private def testDeadlineOverridesLateActionEvidence : IO Unit := do
   let unavailable : Except CallError Unit ←
     ManagedChannel.TestSupport.unaryWithInvocationDeadline shared deadline
       fun _ _ => do
-        IO.sleep 1_100
+        Std.Async.sleep 1_100
         pure (Except.error (.rpc unavailableStatus unavailableDetails) :
           Except Grpc.UnaryCall.Error Unit)
   match unavailable with
@@ -4576,7 +4573,7 @@ private def testDeadlineOverridesLateActionEvidence : IO Unit := do
   let failed : Except CallError Unit ←
     ManagedChannel.TestSupport.unaryWithInvocationDeadline shared deadline
       fun _ _ => do
-        IO.sleep 1_100
+        Std.Async.sleep 1_100
         pure (Except.error .actionFailed :
           Except Grpc.UnaryCall.Error Unit)
   match failed with
@@ -4668,7 +4665,7 @@ private def testBoundedCloseRetainsBlockedEstablishedGeneration : IO Unit := do
           "bounded established close received the wrong generation"
         closeCount.modify (· + 1)
         closeEntered.resolve (some ())
-        awaitSignal allowClose
+        awaitAsyncSignal allowClose
     }
     beforeClaimedCloseTask := closeTaskAttempts.modify (· + 1)
   }
@@ -4742,7 +4739,7 @@ private def testCloseSettlementRepeatedWakeup : IO Unit := do
             "settlement wakeup received the wrong generation"
           closeCount.modify (· + 1)
           closeEntered.resolve (some ())
-          awaitSignal allowClose
+          awaitAsyncSignal allowClose
       }
       beforeClaimedCloseTask := closeTaskAttempts.modify (· + 1)
     }
@@ -4796,7 +4793,7 @@ private def testBoundedClosePreservesLaterFailure : IO Unit := do
           "bounded close failure received the wrong generation"
         closeCount.modify (· + 1)
         closeEntered.resolve (some ())
-        awaitSignal allowFailure
+        awaitAsyncSignal allowFailure
         throw (IO.userError "deterministic bounded transport close failure")
     }
   }
@@ -5323,7 +5320,7 @@ private def testSharedCloseTaskPublicationFailureJoinsLocalOwner : IO Unit := do
           "close-task publication test closed the wrong resource"
         closeCount.modify (· + 1)
         closeEntered.resolve (some ())
-        awaitSignal allowClose
+        awaitAsyncSignal allowClose
     }
     beforeClaimedCloseTaskPublication := do
       publicationAttempts.modify (· + 1)
@@ -6377,7 +6374,7 @@ def run : IO Unit := do
   testPlaintextPolicyAndAddressBound
   testSanitizedSetupAndResourceFailures
   testHttpsPolicyAndAlpnFallback
-  testCallLeaseAndCloseLifecycle
+  testCallLeaseAndCloseLifecycle.block
   testTransportCloseFailure
   testCallCleanupUncertaintyPoisonsChannel
   testClosedChannelReleasesDependencies

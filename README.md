@@ -250,11 +250,20 @@ the resolved addresses in order through connection attempts: TLS attempts
 require an exact `h2` ALPN result, while plaintext attempts speak
 prior-knowledge h2c with no ALPN step.
 
-One connection generation is shared by every caller: each RPC holds an outer
-channel lease and an inner connection lease (both instances of the certified
-`Grpc.ChannelLease` kernel via `Grpc.ChannelOwner`), so close waits for the
-exact active call set. Opening failures are classified as typed dispositions:
-clean transport failures and clean local setup failures admit a fresh
+Callers share a connection generation. Each RPC holds an outer channel
+lease and an inner connection lease. Both use the certified
+`Grpc.ChannelLease` transitions, so close waits for the exact active call set.
+
+`Grpc.ChannelOwner.Owner.withResourceAsync` holds a lease across suspension.
+`Hooks.close` and `Connector.close` now return `Std.Async.Async Unit`. A leased
+action can call `requestCloseAsync` to stop admission immediately. Release
+all leases before calling `awaitCloseAsync` or `closeAsync`. The close hook
+must also avoid joining its own task. All waiters observe the same outcome.
+If an action reports uncertain cleanup, `withResourceCheckedAsync` stops
+admission, releases its lease and joins close. For nested leases, use
+`withResourceCheckedDeferredAsync` and join after the outer lease returns.
+
+Clean transport failures and clean local setup failures admit a fresh
 generation on a later call, while endpoint policy, trust-anchor policy,
 supervisor invariants, and cleanup uncertainty are terminal and drain the
 channel. After an RPC settles with a transport-ambiguous status code

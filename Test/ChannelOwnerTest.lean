@@ -1,9 +1,13 @@
+module
+
 import Grpc
+import all Grpc.ChannelOwner
 
 namespace ChannelOwnerTest
 
 open Grpc.ChannelLease
 open Grpc.ChannelOwner
+open Std.Async
 
 private def fail (message : String) : IO α :=
   throw (IO.userError message)
@@ -140,7 +144,9 @@ private def testRequestedCloseSurvivesCallerCancellation : IO Unit := do
     fail "cancelled requester did not publish its retained close driver"
   IO.cancel worker
   observeCancellation.resolve (some ())
-  discard <| IO.wait worker
+  let .ok (.error (.action error)) ← IO.wait worker
+    | fail "synchronous lease callback lost caller cancellation"
+  if error.toString != "requesting caller observed cancellation" then throw error
   waitForPhase owner .closed
   match ← owner.awaitClose with
   | .ok () => pure ()
@@ -158,7 +164,8 @@ private def testConcurrentRequestAndCloseElection : IO Unit := do
     close := fun _ => do
       closeCount.modify (· + 1)
       closeEntered.resolve (some ())
-      awaitSignal allowClose
+      let some (some ()) ← Async.ofTask allowClose.result?
+        | fail "close gate was dropped"
   }
   let holder ← IO.asTask <| owner.withResource fun _ => do
     leaseEntered.resolve (some ())
@@ -350,7 +357,133 @@ private def testCloseFailureRetainsDraining : IO Unit := do
   if (← closeCount.get) != 1 then
     fail "ambiguous transport close was retried"
 
+private def retainedDriver? (owner : Owner Nat) :
+    BaseIO (Option (AsyncTask (Except OwnerCloseError Unit))) :=
+  owner.state.atomically do return (← get).driver
+
+/-- Cancellation of a requester or observer cannot take the driver's handle.
+The leased action also observes real call cancellation after election. -/
+private def testAsyncElectionAndCancellation : Async Unit := do
+  let elect ← Grpc.Internal.OneShot.new (α := Unit)
+  let published ← Grpc.Internal.OneShot.new (α := Unit)
+  let closing ← Grpc.Internal.OneShot.new (α := Unit)
+  let finish ← Grpc.Internal.OneShot.new (α := Unit)
+  let cancelled ← Grpc.Cancellation.create
+  let closes ← IO.mkRef 0
+  let owner ← Owner.create 59 {
+    close := fun resource => do
+      if resource != 59 then fail "close received the wrong resource"
+      closes.modify (· + 1)
+      discard <| closing.resolve ()
+      finish.wait
+      if ← IO.checkCanceled then fail "observer cancellation reached the close driver"
+  }
+  let early ← Async.toIO owner.awaitCloseAsync
+  let requester ← Async.toIO <| owner.withResourceAsync fun _ => do
+    elect.wait
+    let .claimed ← owner.requestCloseAsync | fail "leased request lost the election"
+    discard <| published.resolve ()
+    let .peerReset ← cancelled.signal.wait | fail "unexpected cancellation reason"
+    throw (IO.userError "leased caller cancelled") (α := Unit)
+  IO.cancel requester
+  discard <| elect.resolve ()
+  published.wait
+  let some driver ← retainedDriver? owner | fail "election lost the exact close driver"
+  let mut observers := #[early]
+  for i in [0:32] do
+    let waiter ← Async.toIO <| if i % 2 == 0 then owner.closeAsync else owner.awaitCloseAsync
+    observers := observers.push waiter
+  let state ← owner.snapshot
+  if state.phase != .draining || state.activeCount != 1 || (← closes.get) != 0 then
+    fail "close did not preserve the cancelled caller's exact lease"
+  discard <| cancelled.cancelWith .peerReset
+  let .ok (.error (.action error)) ← Async.ofTask requester
+    | fail "cancelled action lost its exception or failed to release"
+  if error.toString != "leased caller cancelled" then throw error
+  closing.wait
+  if (← owner.snapshot).activeCount != 0 then fail "close ran before lease release"
+  let late ← Async.toIO owner.awaitCloseAsync
+  IO.cancel late
+  observers := observers.push late
+  for task in observers do
+    if ← IO.hasFinished task then fail "observer returned before the hook settled"
+  if ← IO.hasFinished driver then fail "retained driver finished before the hook"
+  discard <| finish.resolve ()
+  for task in observers do
+    let .ok (.ok ()) ← Async.ofTask task | fail "observer lost the shared completion"
+    unless ← IO.hasFinished driver do fail "observer did not join the exact task"
+  let .completed ← owner.requestCloseAsync | fail "close was re-elected after completion"
+  if (← retainedDriver? owner).isNone || (← closes.get) != 1 then
+    fail "owner did not retain one terminal close task"
+
+/-- The inner uncertain action must leave the outer lease free to return.
+A later failure of the one close hook stays observable to every joiner. -/
+private def testAsyncDeferredPoison : Async Unit := do
+  let closes ← IO.mkRef 0
+  let closing ← Grpc.Internal.OneShot.new (α := Unit)
+  let finish ← Grpc.Internal.OneShot.new (α := Unit)
+  let owner ← Owner.create 61 {
+    close := fun _ => do
+      closes.modify (· + 1)
+      discard <| closing.resolve ()
+      finish.wait
+      throw (IO.userError "deferred close failed")
+  }
+  let result ← owner.withResourceAsync fun _ => do
+    let outer := (← owner.snapshot).activeLeases
+    let inner ← owner.withResourceCheckedDeferredAsync fun _ => do
+      if (← owner.snapshot).activeCount != 2 then fail "inner lease missing"
+      return (.cleanupUncertain : Owner.CheckedResult Unit)
+    let .error .cleanupUncertain := inner | fail "inner cleanup failure was lost"
+    let state ← owner.snapshot
+    if state.phase != .draining || state.activeLeases != outer || (← closes.get) != 0 then
+      fail "deferred poison released the wrong lease or closed early"
+    let .error (.unavailable .draining) ← owner.withResourceAsync (fun _ => pure ())
+      | fail "deferred poison left admission open"
+    let .joined ← owner.requestCloseAsync | fail "poison did not elect a close driver"
+    return 71
+  let .ok 71 := result | fail "outer action could not release its lease"
+  closing.wait
+  let waiter ← Async.toIO owner.closeAsync
+  if ← IO.hasFinished waiter then fail "uncertain close returned before transport settled"
+  discard <| finish.resolve ()
+  for outcome in #[← Async.ofAsyncTask waiter, ← owner.awaitCloseAsync, ← owner.closeAsync] do
+    let .error (.transport error) := outcome | fail "deferred close lost its transport failure"
+    if error.toString != "deferred close failed" then throw error
+  let state ← owner.snapshot
+  if state.phase != .draining || state.activeCount != 0 || (← closes.get) != 1 then
+    fail "ambiguous close was retried or published as clean"
+
+/-- When a different request already claimed close, poison can still own the
+final release. The checked operation must join that close before returning. -/
+private def testAsyncLastReleasePoisons : Async Unit := do
+  let closing ← Grpc.Internal.OneShot.new (α := Unit)
+  let finish ← Grpc.Internal.OneShot.new (α := Unit)
+  let owner ← Owner.create 67 {
+    close := fun _ => do
+      discard <| closing.resolve ()
+      finish.wait
+  }
+  let worker ← Async.toIO <| owner.withResourceCheckedAsync fun _ => do
+    let .claimed ← owner.requestCloseAsync | fail "initial request did not claim close"
+    return (.cleanupUncertain : Owner.CheckedResult Unit)
+  closing.wait
+  if ← IO.hasFinished worker then fail "checked poison skipped its close join"
+  discard <| finish.resolve ()
+  let .ok (.error .cleanupUncertain) ← Async.ofTask worker
+    | fail "checked poison lost its failure"
+  if (← owner.snapshot).phase != .closed then fail "checked poison failed to wake close"
+
+private def runAsyncCase (name : String) (body : Async Unit) : IO Unit := do
+  let task ← body.asTask
+  unless ← (Grpc.Internal.waitTaskWithin task 5_000).block do
+    fail s!"timed out in {name}"
+  task.block
+
 def run : IO Unit := do
+  runAsyncCase "async close election" testAsyncElectionAndCancellation
+  runAsyncCase "deferred poison" testAsyncDeferredPoison
+  runAsyncCase "last release poison" testAsyncLastReleasePoisons
   testDrainAndExactlyOnceClose
   testActionFailureReleasesLease
   testRequestCloseInsideLeaseIsNonblocking
@@ -363,5 +496,5 @@ def run : IO Unit := do
 
 end ChannelOwnerTest
 
-def main : IO Unit :=
+public def main : IO Unit :=
   ChannelOwnerTest.run

@@ -187,6 +187,13 @@ def waitUntil (change : StateChange) (ready : IO Bool) (deadline : Option MonoIn
 
 end StateChange
 
+/-- Synchronous boundary for APIs that accept IO callbacks. `Async.block`
+schedules even the synchronous prefix on a worker, changing the caller's
+cancellation identity and potentially occupying the only worker. Start on
+the calling thread and block once on the resulting task. -/
+def blockOnCaller (action : Async α) : IO α := do
+  (← Async.toIO action).block
+
 /-- Construct the exact handle before publishing ownership. No throwing
 spawn occurs in the handoff. Run the operation only once the gate has
 been released outside the publishing mutex. A dropped gate passes none. -/

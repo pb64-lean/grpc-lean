@@ -110,7 +110,8 @@ structure Connector (Resource : Type) where
       (Resource → BaseIO (Option (RegistrationReceipt Resource))) →
       IO (ConnectResult Resource)
   selectedAlpn : Resource → IO (Option String)
-  close : Resource → IO Unit
+  /-- Join the transport owners cooperatively, including on failed adoption. -/
+  close : Resource → Async Unit
   /--
   Deterministic post-connect adoption-allocation seam. Production leaves this
   empty; tests raise after the accepted receipt is consumed, while `adopt`
@@ -816,7 +817,7 @@ private def closeAttempt
     (connector : Connector Resource) (resource : Resource) :
     IO (Option Resource) := do
   try
-    connector.close resource
+    (connector.close resource).block
     pure none
   catch _ =>
     pure (some resource)
@@ -1080,10 +1081,6 @@ private def grpcConfiguration (attempt : ConnectAttempt) : Grpc.Client.Config :=
   maxReceiveMessageSize := attempt.maxReceiveMessageBytes
 }
 
-/-- Run `Grpc.Client`'s cooperative close to completion at the IO-owned channel boundary. -/
-private def closeGrpcConnection (connection : Grpc.Client.Connection) : IO Unit :=
-  Async.block (Grpc.Client.close connection)
-
 def Connector.production : Connector Grpc.Client.Connection := {
   connect := fun attempt register => do
     try
@@ -1100,7 +1097,7 @@ def Connector.production : Connector Grpc.Client.Connection := {
       -- `register` is `BaseIO`: once the FFI returns a live connection, no
       -- throwable Lean effect occurs before the channel journals ownership.
       let some receipt ← register connection
-        | closeGrpcConnection connection
+        | (Grpc.Client.close connection).block
           return .failed
       pure (.connected receipt)
     catch _ =>
@@ -1112,7 +1109,7 @@ def Connector.production : Connector Grpc.Client.Connection := {
     match connection.tls with
     | some session => _root_.Http2.Tls.ClientSession.alpnSelected session
     | none => pure none
-  close := closeGrpcConnection
+  close := Grpc.Client.close
 }
 
 def ManagedChannel.Dependencies.production : ManagedChannel.Dependencies Grpc.Client.Connection := {
@@ -1146,13 +1143,11 @@ private def mapCallError : UnaryCall.Error → CallError
 
 namespace Subchannel
 
-private def unaryWithDeferred
+private def unaryWithDeferredAsync
     (channel : Subchannel Resource)
-    (action :
-      Resource → ManagedChannel.Config →
-        IO (Except UnaryCall.Error Response)) :
-    IO (Except CallError Response) := do
-  match ← channel.owner.withResourceCheckedDeferred fun resource => do
+    (action : Resource → ManagedChannel.Config → Async (Except UnaryCall.Error Response)) :
+    Async (Except CallError Response) := do
+  match ← channel.owner.withResourceCheckedDeferredAsync fun resource => do
       let result ← action resource channel.configuration
       match result with
       | .error .cleanupUncertain =>
@@ -1171,16 +1166,30 @@ deadline/cancellation.
 Production callers use `unary`; because this hook is generic in `Response`, a
 malicious action could otherwise return the leased `Resource` as its response.
 -/
+def unaryWithAsync
+    (channel : Subchannel Resource)
+    (action : Resource → ManagedChannel.Config → Async (Except UnaryCall.Error Response)) :
+    Async (Except CallError Response) := do
+  let result ← channel.unaryWithDeferredAsync action
+  if let .error .cleanupUncertain := result then
+    discard <| channel.owner.awaitCloseAsync
+  return result
+
+/-- Synchronous callback boundary for a nested managed generation. -/
+private def unaryWithDeferred
+    (channel : Subchannel Resource)
+    (action : Resource → ManagedChannel.Config → IO (Except UnaryCall.Error Response)) :
+    IO (Except CallError Response) :=
+  Grpc.Internal.blockOnCaller <| channel.unaryWithDeferredAsync fun resource config => do
+    action resource config
+
+/-- Synchronous variant of the trusted `unaryWithAsync` test seam. -/
 def unaryWith
     (channel : Subchannel Resource)
-    (action :
-      Resource → ManagedChannel.Config →
-        IO (Except UnaryCall.Error Response)) :
-    IO (Except CallError Response) := do
-  let result ← channel.unaryWithDeferred action
-  if let .error .cleanupUncertain := result then
-    discard <| channel.owner.awaitClose
-  pure result
+    (action : Resource → ManagedChannel.Config → IO (Except UnaryCall.Error Response)) :
+    IO (Except CallError Response) :=
+  Grpc.Internal.blockOnCaller <| channel.unaryWithAsync fun resource config => do
+    action resource config
 
 /-- Run a generated typed unary RPC with an explicit fresh relative deadline. -/
 def unaryWithDeadline
@@ -1191,8 +1200,8 @@ def unaryWithDeadline
     (decode : ByteArray → Except δ Response)
     (request : Request) :
     IO (Except CallError Response) :=
-  unaryWith channel fun connection configuration =>
-    (UnaryCall.unary
+  (channel.unaryWithAsync fun connection configuration =>
+    UnaryCall.unary
       connection { configuration with deadline } method encode decode request).block
 
 /--
@@ -1208,8 +1217,8 @@ def unaryWithDeadlineAndCancellation
     (decode : ByteArray → Except δ Response)
     (request : Request) :
     IO (Except CallError Response) :=
-  unaryWith channel fun connection configuration =>
-    (UnaryCall.unaryCancellable
+  (channel.unaryWithAsync fun connection configuration =>
+    UnaryCall.unaryCancellable
       connection { configuration with deadline } (some cancellation.signal)
       method encode decode request).block
 
@@ -1236,12 +1245,15 @@ def unary
   unaryWithDeadline channel channel.configuration.deadline
     method encode decode request
 
-def close (channel : Subchannel Resource) : IO (Except CloseError Unit) := do
-  match ← channel.owner.close with
+def closeAsync (channel : Subchannel Resource) : Async (Except CloseError Unit) := do
+  match ← channel.owner.closeAsync with
   | .ok () => pure (.ok ())
   | .error (.transport _) => pure (.error .transport)
   | .error (.supervisorInvariant _) => pure (.error .supervisorInvariant)
   | .error .completionDropped => pure (.error .completionDropped)
+
+def close (channel : Subchannel Resource) : IO (Except CloseError Unit) :=
+  channel.closeAsync.block
 
 end Subchannel
 
@@ -4705,8 +4717,8 @@ private def unaryWithBudget
     (decode : ByteArray → Except δ Response)
     (request : Request) :
     IO (Except CallError Response) :=
-  Subchannel.unaryWithDeferred channel fun connection configuration =>
-    (UnaryCall.unaryCancellableWithPermit connection
+  (channel.unaryWithDeferredAsync fun connection configuration =>
+    UnaryCall.unaryCancellableWithPermit connection
       { configuration with deadline } budget.cancellation.signal budget.claimStart
       method encode decode request (budget.ownerCancellation.map (·.signal))).block
 
@@ -5766,16 +5778,15 @@ def unaryWithInitializationCancellation
     shared.useGeneration (cancellation := some cancellation) fun generation =>
       Subchannel.unaryWithDeferred generation action
 
-/-- Exercise the production absolute budget across generic lazy setup. -/
+/-- Exercise the production absolute budget across lazy setup and a
+cooperatively suspended leased action. -/
 def unaryWithInvocationDeadline
     (shared : ManagedChannel Resource)
     (deadline : RpcDeadline)
-    (action :
-      Resource → ManagedChannel.Config →
-        IO (Except UnaryCall.Error Response)) :
+    (action : Resource → ManagedChannel.Config → Async (Except UnaryCall.Error Response)) :
     IO (Except CallError Response) :=
   shared.withInvocationDeadline deadline none fun generation _ =>
-    Subchannel.unaryWithDeferred generation action
+    (generation.unaryWithDeferredAsync action).block
 
 /--
 Deterministic seam exposing only the atomic transport-start permit.  It cannot
