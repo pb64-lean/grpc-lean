@@ -21,7 +21,7 @@ def expectStatusCode
   | .ok _ => throw (IO.userError s!"{msg}: unexpectedly succeeded")
   | .error status =>
       expectEq status.code expected
-        s!"{msg}: got {repr status.code}, expected {repr expected}"
+        s!"{msg}: got {repr status.code}, expected {repr expected}, {status.messageD}"
 
 def echoMethod : MethodName :=
   { service := "lean.example.proto.NoteService", method := "Echo" }
@@ -831,6 +831,10 @@ def testPeerEofRetiresClient : IO Unit := do
   let pending ← Async.toIO (Client.start connection echoMethod.path)
   waitUntil "call did not wait for capacity before EOF" 2000 (hasConnectionWaiter connection)
   (peer.shutdown).block
+  -- The SETTINGS acknowledgement may still be in flight. Keep the peer's
+  -- read side alive through FIN so this exercises a clean half-close.
+  let draining ← Async.toIO (show Async Unit from do
+    while (← peer.recv? 4096).isSome do pure ())
   waitUntil "peer EOF stranded admission" 2000 (IO.hasFinished pending)
   expectStatusCode (← Async.block (Async.ofAsyncTask pending)) .unavailable
     "peer EOF while waiting for capacity"
@@ -838,6 +842,8 @@ def testPeerEofRetiresClient : IO Unit := do
   waitUntil "peer EOF did not retire client background owners" 5000 do
     Client.backgroundTasksFinished connection
   Async.block (Client.close connection)
+  waitUntil "raw peer did not receive FIN" 5000 (IO.hasFinished draining)
+  draining.block
 
 def testProtocolErrorRetiresClient : IO Unit := do
   let (connection, peer) ← connectRawPeer
