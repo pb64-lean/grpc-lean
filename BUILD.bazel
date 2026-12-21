@@ -734,6 +734,29 @@ lean_test(
 )
 
 lean_binary(
+    name = "unary_handoff_benchmark",
+    srcs = ["Benchmark/UnaryHandoffBenchmark.lean"],
+    tags = ["manual"],
+    deps = [":grpc_lean"],
+)
+
+lean_test(
+    name = "unary_handoff_benchmark_test",
+    srcs = ["Benchmark/UnaryHandoffBenchmark.lean"],
+    args = [
+        "--clients", "8",
+        "--workers", "4",
+        "--connections", "0", "1", "4",
+        "--modes", "direct", "wait", "continuation",
+        "--warmup", "2",
+        "--ms", "200",
+    ],
+    # Exercise loopback sockets and the local scheduler without timing assertions.
+    tags = ["no-sandbox", "exclusive"],
+    deps = [":grpc_lean"],
+)
+
+lean_binary(
     name = "timeout_benchmark",
     srcs = ["Benchmark/TimeoutBenchmark.lean"],
     tags = ["manual"],
