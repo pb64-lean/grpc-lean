@@ -73,6 +73,35 @@ private def testNamedEndpointPolicy : IO Unit := do
   expect (addresses[1]!.authority == "[::1]:8443")
     "IPv6 connector authority lost brackets"
 
+private def testAsyncLookup : IO Unit := do
+  let destination ← endpoint "https://api.example.test:8443"
+  let literal ← endpoint "http://127.0.0.1:50051"
+  let entered ← IO.Promise.new
+  let resume ← IO.Promise.new (α := Unit)
+  let calls ← IO.mkRef 0
+  let lookup : _root_.Http2.NameResolver.AsyncLookup := fun host port => do
+    calls.modify (· + 1)
+    entered.resolve (host, port)
+    discard <| Std.Async.Async.ofTask resume.result?
+    pure (.ok #["::1", "::1", "127.0.0.1"])
+  let .ok direct ← (Grpc.NameResolver.resolveWithAsync (fun _ _ => do
+      calls.modify (· + 1)
+      pure (.error (.resolver (IO.userError "literal reached async DNS")))) literal).block
+    | fail "async literal resolution failed"
+  expect ((← calls.get) == 0) "async literal resolution invoked DNS"
+  expectAddress direct[0]! .ipv4 "127.0.0.1" 50051
+  let task ← Std.Async.Async.toIO (Grpc.NameResolver.resolveWithAsync lookup destination)
+  try
+    let some ("api.example.test", 8443) ← IO.wait entered.result?
+      | fail "async DNS lost the effective endpoint"
+    expect (!(← IO.hasFinished task)) "async resolution ignored the pending lookup"
+  finally
+    resume.resolve ()
+  let .ok (.ok resolved) ← IO.wait task | fail "async DNS failed after resumption"
+  expect ((← calls.get) == 1 && resolved.size == 2) "async DNS duplicated a lookup or address"
+  expectAddress resolved[0]! .ipv6 "::1" 8443
+  expectAddress resolved[1]! .ipv4 "127.0.0.1" 8443
+
 private def testFailuresRemainSpecific : IO Unit := do
   let destination ← endpoint "api.example.test"
   let sentinel : IO.Error :=
@@ -117,6 +146,7 @@ private def testProductionEndpointResolution : IO Unit := do
 def run : IO Unit := do
   testLiteralBypassesLookup
   testNamedEndpointPolicy
+  testAsyncLookup
   testFailuresRemainSpecific
   testProductionEndpointResolution
   IO.println "gRPC endpoint resolver tests passed"

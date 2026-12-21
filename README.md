@@ -240,10 +240,12 @@ suspended without a worker until the OS settles it.
 
 `Grpc.ManagedChannel` is a lazily connecting shared channel above
 `Grpc.Client`. `ManagedChannel.create config` performs no network effects;
-the first RPC starts one single-flight initialization task. For `https://`
-endpoints that task first loads and pins system trust anchors
-(`Http2.TrustAnchors`); plaintext (`http://`) endpoints load no trust
-material and must be syntactically loopback. It then resolves the endpoint
+the first RPC starts one shared async initialization task. `Dependencies.resolve`,
+`Dependencies.loadTrust` and all connector hooks return `Std.Async.Async`.
+For `https://` endpoints the channel loads and pins the system trust anchors
+(`Http2.TrustAnchors`) once, isolating the filesystem reads in one dedicated
+task. Plaintext (`http://`) endpoints load no trust material and must be
+syntactically loopback. The initializer then resolves the endpoint
 (`Grpc.NameResolver` over the `Http2.NameResolver` and `Http2.Dns` boundary) —
 plaintext endpoints must also resolve only to loopback addresses — and walks
 the resolved addresses in order through connection attempts: TLS attempts
@@ -270,10 +272,14 @@ channel. After an RPC settles with a transport-ambiguous status code
 (`rpcCodeRequiresGenerationRetirement`), its generation is retired and the
 next call reconnects — the settled RPC is never replayed. A nested RPC can
 return while an enclosing `withGeneration` scope still pins the old connection.
-The last user of that generation joins its transport cleanup. `close` runs
-exactly once with a joined result; `closeWithin` observes that one close
-generation under a monotonic budget without ever abandoning or duplicating
-transport cleanup custody.
+The last user of that generation joins its transport cleanup.
+
+Use `requestCloseAsync` to stop admission and `closeAsync` to join cleanup.
+`closeWithinAsync milliseconds` observes the same close operation for a
+relative budget. `awaitCloseUntilAsync` accepts an absolute `CloseDeadlineMs`
+from `CloseDeadlineMs.after milliseconds`. Timing out leaves cleanup owned by
+the channel. The corresponding IO wrappers use the same clock and ownership
+rules.
 
 Per-call `CallCredentials` supply refined `CredentialEntry` metadata whose
 values are visible-ASCII-checked and redacted by every ordinary rendering.

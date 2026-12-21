@@ -8,8 +8,8 @@ namespace ManagedChannelTest
 open Grpc
 open Grpc.ManagedChannel
 
-private def fail (detail : String) : IO α :=
-  throw (IO.userError detail)
+private def fail [MonadExceptOf IO.Error m] (detail : String) : m α :=
+  throwThe IO.Error (IO.userError detail)
 
 private def expect (condition : Bool) (detail : String) : IO Unit := do
   unless condition do fail detail
@@ -256,7 +256,7 @@ private def forbiddenConnector (detail : String) : Connector Nat := {
 
 private def registered
     (register : Nat → BaseIO (Option (RegistrationReceipt Nat)))
-    (resource : Nat) : IO (ConnectResult Nat) := do
+    (resource : Nat) : Std.Async.Async (ConnectResult Nat) := do
   let some receipt ← register resource
     | fail "test connector registration was rejected"
   pure (.connected receipt)
@@ -343,8 +343,8 @@ private def testRegistrationReceiptsAreOneShotAndSealed : IO Unit := do
         -- A rejected registration never transferred ownership; the connector
         -- remains responsible for closing that exact resource.
         closes.modify (·.push 1_002)
-        let owner ← IO.asTask (do
-          awaitSignal allowLate
+        let owner ← Std.Async.Async.toIO (do
+          awaitAsyncSignal allowLate
           let rejected ← register 1_003
           expect rejected.isNone
             "late registration receipt was accepted after sealing"
@@ -769,7 +769,7 @@ private def testCallLeaseAndCloseLifecycle : Std.Async.Async Unit := do
         awaitAsyncSignal allowClose
     }
   }
-  let .ok channel ← Subchannel.openWith dependencies configuration
+  let .ok channel ← Subchannel.openWithAsync dependencies configuration
     | fail "call lifecycle channel did not open"
 
   let secret := "metadata-or-peer-secret-must-not-escape"
@@ -1037,7 +1037,7 @@ private def testLazySharedSingleFlightAndReconnect : IO Unit := do
       connect := fun _ register => do
         connectCount.modify (· + 1)
         connectEntered.resolve (some ())
-        awaitSignal allowConnect
+        awaitAsyncSignal allowConnect
         let resource ← nextResource.get
         nextResource.set (resource + 1)
         registered register resource
@@ -1784,7 +1784,7 @@ private def testCancelledSoleWaiterTerminalHandoffSelfDrives : IO Unit := do
         connectCount.modify (· + 1)
         discard <| register 1_318
         connectorEntered.resolve (some ())
-        awaitSignal allowFailure
+        awaitAsyncSignal allowFailure
         pure .failed
       selectedAlpn := fun _ =>
         fail "cancelled sole waiter queried plaintext ALPN"
@@ -1863,7 +1863,7 @@ private def testTerminalHandoffDoesNotJoinExistingInlineCloser : IO Unit := do
         connectCount.modify (· + 1)
         discard <| register 1_319
         connectorEntered.resolve (some ())
-        awaitSignal allowFailure
+        awaitAsyncSignal allowFailure
         pure .failed
       selectedAlpn := fun _ =>
         fail "inline-closer handoff queried plaintext ALPN"
@@ -1949,7 +1949,7 @@ private def testExternalInlineCloserRetainsTransferredInitializer :
         connectCount.modify (· + 1)
         discard <| register 1_323
         connectorEntered.resolve (some ())
-        awaitSignal allowFailure
+        awaitAsyncSignal allowFailure
         pure .failed
       selectedAlpn := fun _ =>
         fail "post-transfer inline closer queried plaintext ALPN"
@@ -1963,16 +1963,16 @@ private def testExternalInlineCloserRetainsTransferredInitializer :
     beforeInitializationCloseHandoff := do
       handoffCount.modify (· + 1)
       handoffEntered.resolve (some ())
-      awaitSignal allowHandoff
+      awaitAsyncSignal allowHandoff
     beforeClaimedCloseTask := do
       closeTaskAttempts.modify (· + 1)
       closeAllocationEntered.resolve (some ())
-      awaitSignal allowCloseAllocation
+      awaitAsyncSignal allowCloseAllocation
       throw (IO.userError
         "post-transfer inline closer deterministic task allocation failure")
     afterInlineCloseDriverPublication := do
       inlinePublicationEntered.resolve (some ())
-      awaitSignal allowInlinePublication
+      awaitAsyncSignal allowInlinePublication
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   let cancellation ← Grpc.Cancellation.create
@@ -2080,7 +2080,7 @@ private def testSharedCleanupFailureIsConsumedOnceAcrossTwoWaiters :
         connectCount.modify (· + 1)
         discard <| register 1_307
         connectorEntered.resolve (some ())
-        awaitSignal allowConnectorFailure
+        awaitAsyncSignal allowConnectorFailure
         pure .failed
       selectedAlpn := fun _ =>
         fail "two-waiter cleanup failure queried plaintext ALPN"
@@ -2182,7 +2182,7 @@ private def testMismatchedCleanupFailureIsQuarantined : IO Unit := do
     connector := {
       connect := fun _ register => do
         connectorEntered.resolve (some ())
-        awaitSignal allowConnector
+        awaitAsyncSignal allowConnector
         registered register 1_309
       selectedAlpn := fun _ =>
         fail "mismatch quarantine queried plaintext ALPN"
@@ -2495,7 +2495,7 @@ private def testCopiedCleanupDiagnosticIsSupervisorInert : IO Unit := do
     connector := {
       connect := fun _ register => do
         connectorEntered.resolve (some ())
-        awaitSignal allowConnector
+        awaitAsyncSignal allowConnector
         registered register 1_317
       selectedAlpn := fun _ =>
         fail "copied-diagnostic fixture queried plaintext ALPN"
@@ -2579,7 +2579,7 @@ private def testSameOwnedCleanupFailureAcrossGenerationsTransfersOnce :
     connector := {
       connect := fun _ register => do
         connectorEntered.resolve (some ())
-        awaitSignal allowConnector
+        awaitAsyncSignal allowConnector
         registered register 1_312
       selectedAlpn := fun _ =>
         fail "same-owner shared fixture queried plaintext ALPN"
@@ -2698,7 +2698,7 @@ private def testDistinctOwnedCleanupFailuresAtSameGenerationAreBothRetained :
     connector := {
       connect := fun _ register => do
         connectorEntered.resolve (some ())
-        awaitSignal allowConnector
+        awaitAsyncSignal allowConnector
         registered register 1_315
       selectedAlpn := fun _ =>
         fail "distinct-owner shared fixture queried plaintext ALPN"
@@ -2782,14 +2782,14 @@ private def testCancelledWaiterAfterSuccessfulGenerationRetired : IO Unit := do
         let resource ← connects.modifyGet fun n => (n, n + 1)
         if resource == 0 then
           connecting.resolve (some ())
-          awaitSignal allowConnect
+          awaitAsyncSignal allowConnect
         registered register resource
       selectedAlpn := fun _ => fail "plaintext stale initialization queried ALPN"
       close := fun resource => closes.modify (·.push resource)
     }
     beforeCancelledInitializationSettlement := do
       settling.resolve (some ())
-      awaitSignal allowSettlement
+      awaitAsyncSignal allowSettlement
   } configuration
   let status := Status.error .unavailable "retire before stale observation"
   let first ← IO.asTask <| shared.unaryWith fun resource _ => do
@@ -2845,7 +2845,7 @@ private def testStaleOwnerFreeWaiterUsesAuthoritativeFailure : IO Unit := do
           (count, count + 1)
         if attempt == 0 then
           firstConnectorEntered.resolve (some ())
-          awaitSignal allowFirstFailure
+          awaitAsyncSignal allowFirstFailure
           pure .failed
         else
           discard <| register 1_310
@@ -2861,7 +2861,7 @@ private def testStaleOwnerFreeWaiterUsesAuthoritativeFailure : IO Unit := do
     }
     beforeCancelledInitializationSettlement := do
       cancelledSettlementEntered.resolve (some ())
-      awaitSignal allowCancelledSettlement
+      awaitAsyncSignal allowCancelledSettlement
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   let staleCancellation ← Grpc.Cancellation.create
@@ -3074,14 +3074,14 @@ private def testInitializationWaitsForSupervisorPublication : IO Unit := do
     beforeInitializationTaskBody := do
       taskBodyCount.modify (· + 1)
       taskBodyEntered.resolve (some ())
-      awaitSignal allowTaskBody
+      awaitAsyncSignal allowTaskBody
     beforeInitializationTaskPublication := do
       publicationCount.modify (· + 1)
       publicationEntered.resolve (some ())
-      awaitSignal allowPublication
+      awaitAsyncSignal allowPublication
     beforeCancelledInitializationClaim := do
       claimEntered.resolve (some ())
-      awaitSignal allowClaim
+      awaitAsyncSignal allowClaim
     beforeInitializationOpen := openCount.modify (· + 1)
   }
   let shared ← ManagedChannel.createWith dependencies configuration
@@ -3296,7 +3296,7 @@ private def testInitializationDebtPoisonsAdmissionAtomically : IO Unit := do
     }
     beforeClaimedCloseTask := do
       ownerStartEntered.resolve (some ())
-      awaitSignal allowOwnerStart
+      awaitAsyncSignal allowOwnerStart
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   let first ← IO.asTask <| ManagedChannel.unaryWith shared fun _ _ =>
@@ -3434,6 +3434,99 @@ private def testTerminalPolicyFailureClosesSharedOwner : IO Unit := do
   | .ok () => pure ()
   | .error error =>
       fail s!"clean terminal-policy close changed outcome: {error}"
+
+private def testCloseJoinsUnpublishedInitialization : IO Unit := do
+  let configuration ← apiConfiguration "http://localhost:50051"
+  let entered ← IO.Promise.new
+  let resume ← IO.Promise.new
+  let started ← IO.mkRef false
+  let dependencies : ManagedChannel.Dependencies Nat := {
+    resolve := fun _ => fail "retired reservation reached the resolver"
+    loadTrust := fail "retired reservation loaded trust anchors"
+    connector := {
+      connect := fun _ _ => fail "retired reservation reached the connector"
+      selectedAlpn := fun _ => fail "retired reservation inspected ALPN"
+      close := fun _ => fail "retired reservation acquired a resource"
+    }
+    beforeInitializationTaskPublication := do
+      entered.resolve (some ())
+      awaitAsyncSignal resume
+    beforeInitializationTaskBody := started.set true
+  }
+  let shared ← ManagedChannel.createWith dependencies configuration
+  let owner ← Cancellation.create
+  let caller ← Std.Async.Async.toIO <|
+    ManagedChannel.TestSupport.unaryWithInitializationCancellationAsync
+      shared owner.signal fun resource _ => pure (.ok resource)
+  awaitSignal entered
+  try
+    waitForInitializationCompletionWaiters shared 1
+    expectSupervisorSnapshot shared .accepting 1 0 none [] [] .idle 0 false
+      {} .absent "publication hook held supervisor state or authorized opening early"
+    owner.cancel
+    waitForTask caller
+    let .ok (.error .ownerCancelled) ← IO.wait caller
+      | fail "cancelling the last publication observer did not release its lease"
+    waitForInitializationCompletionWaiters shared 0
+    let .stillClosing ← (shared.closeWithinAsync 5).block
+      | fail "bounded close lost custody of the suspended startup reservation"
+    expect (!(← started.get)) "initialization body ran before publication"
+  finally
+    resume.resolve (some ())
+  let .ok () ← shared.closeAsync.block
+    | fail "close failed to join its unpublished initializer"
+  expect (!(← started.get)) "retired reservation ran its opening action"
+  expectSupervisorSnapshot shared .closed 0 0 none [] [] .idle 0 false
+    {} .detached "retired reservation consumed a generation or retained debt"
+
+private def testSharedTrustWaiterCancellation : IO Unit := do
+  let configuration ← apiConfiguration "https://api.example.test:443"
+  let destinations ← addresses configuration #["127.0.0.1"]
+  let bundle ← trustBundle
+  let entered ← IO.Promise.new
+  let resume ← IO.Promise.new
+  let loads ← IO.mkRef 0
+  let closes ← IO.mkRef (#[] : Array Nat)
+  let shared ← ManagedChannel.createWith {
+    resolve := fun _ => pure (.ok destinations)
+    loadTrust := do
+      loads.modify (· + 1)
+      entered.resolve (some ())
+      awaitAsyncSignal resume
+      pure (.ok bundle)
+    connector := {
+      connect := fun _ register => registered register 41
+      selectedAlpn := fun _ => pure (some requiredAlpn)
+      close := fun resource => closes.modify (·.push resource)
+    }
+  } configuration
+  let start := fun owner =>
+    Std.Async.Async.toIO <|
+      ManagedChannel.TestSupport.unaryWithInitializationCancellationAsync
+        shared owner fun resource _ => pure (.ok resource)
+  let cancelled ← Cancellation.create
+  let survivor ← Cancellation.create
+  let first ← start cancelled.signal
+  awaitSignal entered
+  let second ← start survivor.signal
+  try
+    waitForInitializationCompletionWaiters shared 2
+    cancelled.cancel
+    waitForTask first
+    let .ok (.error .ownerCancelled) ← IO.wait first
+      | fail "cancelled trust observer did not retire"
+    waitForInitializationCompletionWaiters shared 1
+    expect (!(← IO.hasFinished second)) "surviving trust observer lost its initializer"
+    expect ((← loads.get) == 1) "concurrent trust observers duplicated preparation"
+  finally
+    resume.resolve (some ())
+  waitForTask second
+  let .ok (.ok 41) ← IO.wait second | fail "shared trust preparation did not survive cancellation"
+  expect ((← Cancellation.TestSupport.registeredWaiters survivor) == 0)
+    "completed trust observer retained a cancellation waiter"
+  let .ok () ← shared.closeAsync.block | fail "shared trust channel close failed"
+  expect ((← loads.get) == 1 && (← closes.get) == #[41])
+    "shared trust preparation changed exact resource ownership"
 
 private def testTrustPreparationIsTerminalAndPinned : IO Unit := do
   let configuration ← apiConfiguration "https://api.example.test:8443"
@@ -3765,7 +3858,7 @@ private def testCloseOwnsCancelledCompositeOpenFailure : IO Unit := do
           let some _accepted ← register 1_341
             | fail "close-owned composite rejected second registration"
           secondAttemptEntered.resolve (some ())
-          awaitSignal allowInvariant
+          awaitAsyncSignal allowInvariant
           let some stale ← staleReceipt.get
             | fail "close-owned composite lost its stale receipt"
           pure (.connected stale)
@@ -3838,7 +3931,7 @@ private def testInvocationDeadlineStartsBeforeInitialization : IO Unit := do
       connect := fun _ register => do
         connectCount.modify (· + 1)
         connectEntered.resolve (some ())
-        awaitSignal allowConnect
+        awaitAsyncSignal allowConnect
         registered register 991
       selectedAlpn := fun _ =>
         fail "invocation deadline queried plaintext ALPN"
@@ -3892,7 +3985,7 @@ private def testInvocationOwnerCancellationPrecedesDeadline : IO Unit := do
     connector := {
       connect := fun _ register => do
         connectEntered.resolve (some ())
-        awaitSignal allowConnect
+        awaitAsyncSignal allowConnect
         registered register 992
       selectedAlpn := fun _ =>
         fail "combined cancellation queried plaintext ALPN"
@@ -3947,7 +4040,7 @@ private def testGenerationSetupUsesFirstInvocationBudget : IO Unit := do
     connector := {
       connect := fun _ register => do
         connectEntered.resolve (some ())
-        awaitSignal allowConnect
+        awaitAsyncSignal allowConnect
         registered register 993
       selectedAlpn := fun _ =>
         fail "generation setup deadline queried plaintext ALPN"
@@ -4033,7 +4126,7 @@ private def testGenerationFirstPolicyTransfersWithoutRestart : IO Unit := do
     connector := {
       connect := fun _ register => do
         connectEntered.resolve (some ())
-        awaitSignal allowConnect
+        awaitAsyncSignal allowConnect
         registered register 998
       selectedAlpn := fun _ =>
         fail "generation transfer test queried plaintext ALPN"
@@ -4082,7 +4175,7 @@ private def testExplicitGenerationPolicyGovernsSetup : IO Unit := do
     connector := {
       connect := fun _ register => do
         connectEntered.resolve (some ())
-        awaitSignal allowConnect
+        awaitAsyncSignal allowConnect
         registered register 999
       selectedAlpn := fun _ =>
         fail "explicit generation policy queried plaintext ALPN"
@@ -4130,7 +4223,7 @@ private def testExplicitGenerationPolicyCancelsSetup : IO Unit := do
     connector := {
       connect := fun _ register => do
         connectEntered.resolve (some ())
-        awaitSignal allowConnect
+        awaitAsyncSignal allowConnect
         registered register 1000
       selectedAlpn := fun _ =>
         fail "explicit generation cancellation queried plaintext ALPN"
@@ -4262,7 +4355,7 @@ private def testFirstBudgetSelectionAndAdmissionAreAtomic : IO Unit := do
         (current, current + 1)
       if attempt == 0 then
         firstSelected.resolve (some ())
-        awaitSignal allowFirstAdmission
+        awaitAsyncSignal allowFirstAdmission
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   let result : Except CallError Unit ←
@@ -4333,7 +4426,7 @@ private def testGenerationAdmissionQueueConsumesDeadline : IO Unit := do
         (current, current + 1)
       if attempt == 0 then
         firstSelected.resolve (some ())
-        awaitSignal allowFirstAdmission
+        awaitAsyncSignal allowFirstAdmission
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   let result : Except CallError Unit ←
@@ -4458,7 +4551,7 @@ private def testSetupIsDeductedFromCallBudget : IO Unit := do
     connector := {
       connect := fun _ register => do
         connectEntered.resolve (some ())
-        awaitSignal allowConnect
+        awaitAsyncSignal allowConnect
         registered register 996
       selectedAlpn := fun _ =>
         fail "remaining budget test queried plaintext ALPN"
@@ -4602,7 +4695,7 @@ private def testBoundedCloseRetainsBlockedInitialization : IO Unit := do
       connect := fun _ register => do
         connectCount.modify (· + 1)
         connectEntered.resolve (some ())
-        awaitSignal allowConnect
+        awaitAsyncSignal allowConnect
         registered register 1_301
       selectedAlpn := fun _ =>
         fail "bounded initializer close queried plaintext ALPN"
@@ -4698,9 +4791,9 @@ private def testBoundedCloseRetainsBlockedEstablishedGeneration : IO Unit := do
 
   -- Nat deadlines larger than UInt64 must remain pending instead of wrapping
   -- the native timer to zero.
-  let hugeDeadline := (← IO.monoMsNow) + (2 : Nat) ^ 64
-  let hugeObserver ← IO.asTask <|
-    ManagedChannel.awaitCloseUntil shared hugeDeadline
+  let hugeDeadline ← CloseDeadlineMs.after ((2 : Nat) ^ 64)
+  let hugeObserver ← Std.Async.Async.toIO <|
+    shared.awaitCloseUntilAsync hugeDeadline
   waitForCloseSettlementWaiters shared 1
   IO.sleep 10
   expect (!(← IO.hasFinished hugeObserver))
@@ -4821,7 +4914,7 @@ private def testBoundedClosePreservesLaterFailure : IO Unit := do
 
   -- An already-terminal completion outranks an already-expired observation
   -- boundary and returns the exact cached failure.
-  match ← ManagedChannel.awaitCloseUntil shared 0 with
+  match ← ManagedChannel.awaitCloseUntil shared ⟨0⟩ with
   | .settled (.error .transport) => pure ()
   | observation =>
       fail s!"terminal close lost the deadline boundary: {repr observation}"
@@ -4852,7 +4945,7 @@ private def testBoundedCloseDriverFailureRetainsCustody : IO Unit := do
         (count, count + 1)
       if attempt == 0 then
         allocationEntered.resolve (some ())
-        awaitSignal allowAllocation
+        awaitAsyncSignal allowAllocation
       throw (IO.userError "deterministic bounded driver allocation failure")
   }
   let shared ← ManagedChannel.createWith dependencies configuration
@@ -4918,11 +5011,11 @@ private def testJoiningCloseRetakesRacingBoundedFailure : IO Unit := do
       let attempt ← closeTaskAttempts.modifyGet fun count => (count, count + 1)
       if attempt == 0 then
         firstAllocationEntered.resolve (some ())
-        awaitSignal allowFirstFailure
+        awaitAsyncSignal allowFirstFailure
         throw (IO.userError "deterministic first close-driver failure")
       else if attempt == 1 then
         secondAllocationEntered.resolve (some ())
-        awaitSignal allowSecondAllocation
+        awaitAsyncSignal allowSecondAllocation
       else
         fail "racing bounded close allocated a third driver"
   }
@@ -4975,13 +5068,13 @@ private def testBoundedWaitObservesRacingDriverFailure : IO Unit := do
       let attempt ← closeTaskAttempts.modifyGet fun count => (count, count + 1)
       if attempt == 0 then
         allocationEntered.resolve (some ())
-        awaitSignal allowAllocationFailure
+        awaitAsyncSignal allowAllocationFailure
       throw (IO.userError "deterministic bounded waiter driver failure")
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   let allocating ← IO.asTask (ManagedChannel.requestClose shared)
   awaitSignal allocationEntered
-  let deadline := (← IO.monoMsNow) + 500
+  let deadline ← CloseDeadlineMs.after 500
   let waiting ← IO.asTask (ManagedChannel.awaitCloseUntil shared deadline)
   waitForCloseSettlementWaiters shared 1
 
@@ -5026,11 +5119,11 @@ private def testCloseObservationResamplesRetakenCustody : IO Unit := do
         (count, count + 1)
       if attempt == 0 then
         firstAllocationEntered.resolve (some ())
-        awaitSignal allowFirstFailure
+        awaitAsyncSignal allowFirstFailure
         throw (IO.userError "deterministic first close allocation failure")
       else if attempt == 1 then
         secondAllocationEntered.resolve (some ())
-        awaitSignal allowSecondAllocation
+        awaitAsyncSignal allowSecondAllocation
       else
         fail "custody resample allocated a third close driver"
     beforeCloseObservationFinalCheck := do
@@ -5038,7 +5131,7 @@ private def testCloseObservationResamplesRetakenCustody : IO Unit := do
         (count, count + 1)
       if attempt == 0 then
         observationEntered.resolve (some ())
-        awaitSignal allowObservation
+        awaitAsyncSignal allowObservation
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   let firstAllocator ← IO.asTask (ManagedChannel.requestClose shared)
@@ -5099,11 +5192,11 @@ private def testCloseCompletionWinsObservationBoundary : IO Unit := do
     beforeCloseCompletionPublication := do
       publicationAttempts.modify (· + 1)
       publicationEntered.resolve (some ())
-      awaitSignal allowPublication
+      awaitAsyncSignal allowPublication
     beforeCloseObservationFinalCheck := do
       observationAttempts.modify (· + 1)
       observationEntered.resolve (some ())
-      awaitSignal allowObservation
+      awaitAsyncSignal allowObservation
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   let observer ← IO.asTask (ManagedChannel.requestClose shared)
@@ -5154,7 +5247,7 @@ private def testSharedExplicitCloseTaskFailureFallsBackInline : IO Unit := do
       throw (IO.userError "deterministic claimed-close task allocation failure")
     beforeCloseCompletionPublication := do
       completionPublicationEntered.resolve (some ())
-      awaitSignal allowCompletionPublication
+      awaitAsyncSignal allowCompletionPublication
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   let initialized : Except CallError Nat ←
@@ -5215,7 +5308,7 @@ private def testCloseTaskHandlePrecedesCleanup : IO Unit := do
     }
     beforeClaimedCloseTaskPublication := do
       publicationEntered.resolve (some ())
-      awaitSignal allowPublication
+      awaitAsyncSignal allowPublication
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   let initialized : Except CallError Unit ← ManagedChannel.unaryWith shared
@@ -5374,7 +5467,7 @@ private def testSharedCloseJoinsInitialization : IO Unit := do
       connect := fun _ register => do
         connectCount.modify (· + 1)
         connectEntered.resolve (some ())
-        awaitSignal allowConnect
+        awaitAsyncSignal allowConnect
         registered register 201
       selectedAlpn := fun _ => fail "shared close queried ALPN"
       close := fun _ => closeCount.modify (· + 1)
@@ -5511,12 +5604,12 @@ private def testCancellationSelectedTaskFailureOutranksCancellation :
     beforeInitializationTaskBody := do
       taskBodyCount.modify (· + 1)
       taskBodyEntered.resolve (some ())
-      awaitSignal allowTaskFailure
+      awaitAsyncSignal allowTaskFailure
       throw (IO.userError "deterministic cancelled task-envelope failure")
     beforeInitializationOpen := openCount.modify (· + 1)
     beforeCancelledInitializationSettlement := do
       cancellationSelected.resolve (some ())
-      awaitSignal allowCancellationSettlement
+      awaitAsyncSignal allowCancellationSettlement
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   let cancellation ← Grpc.Cancellation.create
@@ -5584,7 +5677,7 @@ private def testCloseOwnedInitializationTaskFailureIsSticky : IO Unit := do
     beforeInitializationTaskBody := do
       taskBodyCount.modify (· + 1)
       taskBodyEntered.resolve (some ())
-      awaitSignal allowTaskFailure
+      awaitAsyncSignal allowTaskFailure
       throw (IO.userError "deterministic close-owned task-envelope failure")
     beforeInitializationOpen := openCount.modify (· + 1)
   }
@@ -5666,11 +5759,11 @@ private def testCancellationSelectedRetryableFailureStaysOwnerCancelled :
         (count, count + 1)
       if attempt == 0 then
         initializationEntered.resolve (some ())
-        awaitSignal allowInitializationFailure
+        awaitAsyncSignal allowInitializationFailure
         throw (IO.userError "deterministic owner-free setup failure")
     beforeCancelledInitializationSettlement := do
       cancellationSelected.resolve (some ())
-      awaitSignal allowCancellationSettlement
+      awaitAsyncSignal allowCancellationSettlement
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   let cancellation ← Grpc.Cancellation.create
@@ -5749,7 +5842,7 @@ private def testCancellationSelectedInvariantOutranksOwnerCancellation :
           let some _accepted ← register 1_203
             | fail "invariant race rejected its second registration"
           connectorEntered.resolve (some ())
-          awaitSignal allowConnectorResult
+          awaitAsyncSignal allowConnectorResult
           let some stale ← staleReceipt.get
             | fail "invariant race lost its stale receipt"
           pure (.connected stale)
@@ -5759,7 +5852,7 @@ private def testCancellationSelectedInvariantOutranksOwnerCancellation :
     }
     beforeCancelledInitializationSettlement := do
       cancellationSelected.resolve (some ())
-      awaitSignal allowCancellationSettlement
+      awaitAsyncSignal allowCancellationSettlement
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   let cancellation ← Grpc.Cancellation.create
@@ -5849,7 +5942,7 @@ private def testAdmittedIdleClaimCannotRestartDuringDrain : IO Unit := do
     connector := forbiddenConnector "idle-drain admitted race"
     beforeCancelledInitializationClaim := do
       claimEntered.resolve (some ())
-      awaitSignal allowClaim
+      awaitAsyncSignal allowClaim
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   let cancellation ← Grpc.Cancellation.create
@@ -5889,10 +5982,10 @@ private def testAdmittedCancellationPreservesPublishedTerminalPolicy :
     beforeInitializationOpen := do
       initializationCount.modify (· + 1)
       failureEntered.resolve (some ())
-      awaitSignal allowFailure
+      awaitAsyncSignal allowFailure
     beforeCancelledInitializationClaim := do
       claimEntered.resolve (some ())
-      awaitSignal allowClaim
+      awaitAsyncSignal allowClaim
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   runAdmittedLateCancellation shared failureEntered allowFailure
@@ -5937,7 +6030,7 @@ private def testAdmittedCancellationPreservesPublishedInvariant : IO Unit := do
           let some _accepted ← register 1_208
             | fail "published invariant rejected second registration"
           failureEntered.resolve (some ())
-          awaitSignal allowFailure
+          awaitAsyncSignal allowFailure
           let some stale ← oldReceipt.get
             | fail "published invariant lost stale receipt"
           pure (.connected stale)
@@ -5947,7 +6040,7 @@ private def testAdmittedCancellationPreservesPublishedInvariant : IO Unit := do
     }
     beforeCancelledInitializationClaim := do
       claimEntered.resolve (some ())
-      awaitSignal allowClaim
+      awaitAsyncSignal allowClaim
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   runAdmittedLateCancellation shared failureEntered allowFailure
@@ -5983,7 +6076,7 @@ private def testAdmittedCancellationPreservesPublishedCleanupUncertainty :
         connectCount.modify (· + 1)
         discard <| register 1_209
         failureEntered.resolve (some ())
-        awaitSignal allowFailure
+        awaitAsyncSignal allowFailure
         pure .failed
       selectedAlpn := fun _ =>
         fail "published cleanup queried plaintext ALPN"
@@ -5995,7 +6088,7 @@ private def testAdmittedCancellationPreservesPublishedCleanupUncertainty :
     }
     beforeCancelledInitializationClaim := do
       claimEntered.resolve (some ())
-      awaitSignal allowClaim
+      awaitAsyncSignal allowClaim
   }
   let shared ← ManagedChannel.createWith dependencies configuration
   runAdmittedLateCancellation shared failureEntered allowFailure
@@ -6030,7 +6123,7 @@ private def testCloseOwnsCancelledCleanupFailureSettlement : IO Unit := do
         connectCount.modify (· + 1)
         discard <| register 1_204
         connectorEntered.resolve (some ())
-        awaitSignal allowConnectorFailure
+        awaitAsyncSignal allowConnectorFailure
         pure .failed
       selectedAlpn := fun _ =>
         fail "close-owned cleanup failure queried plaintext ALPN"
@@ -6113,7 +6206,7 @@ private def testCloseOwnsCancelledInvariantSettlement : IO Unit := do
           let some _accepted ← register 1_206
             | fail "close-owned invariant rejected second registration"
           connectorEntered.resolve (some ())
-          awaitSignal allowInvariant
+          awaitAsyncSignal allowInvariant
           let some stale ← staleReceipt.get
             | fail "close-owned invariant lost its stale receipt"
           pure (.connected stale)
@@ -6192,7 +6285,7 @@ private def testSharedInitializationCancellationSettlesOnLaterCall :
       connect := fun _ register => do
         connectCount.modify (· + 1)
         connectEntered.resolve (some ())
-        awaitSignal allowConnect
+        awaitAsyncSignal allowConnect
         registered register 701
       selectedAlpn := fun _ =>
         fail "cancelled initialization queried plaintext ALPN"
@@ -6262,7 +6355,7 @@ private def testSharedInitializationCancellationPrunesWaiters : IO Unit := do
       connect := fun _ register => do
         connectCount.modify (· + 1)
         connectEntered.resolve (some ())
-        awaitSignal allowConnect
+        awaitAsyncSignal allowConnect
         registered register 703
       selectedAlpn := fun _ =>
         fail "waiter-pruning initialization queried plaintext ALPN"
@@ -6323,7 +6416,7 @@ private def testSharedInitializationCancellationSettlesOnClose : IO Unit := do
       connect := fun _ register => do
         connectCount.modify (· + 1)
         connectEntered.resolve (some ())
-        awaitSignal allowConnect
+        awaitAsyncSignal allowConnect
         registered register 702
       selectedAlpn := fun _ =>
         fail "close-settled cancellation queried plaintext ALPN"
@@ -6409,6 +6502,8 @@ def run : IO Unit := do
   testInitializationDebtPoisonsAdmissionAtomically
   testCleanOpeningFailurePreservesUnavailableAndRetry
   testTerminalPolicyFailureClosesSharedOwner
+  testCloseJoinsUnpublishedInitialization
+  testSharedTrustWaiterCancellation
   testTrustPreparationIsTerminalAndPinned
   testConnectorInvariantPoisonsSharedClose
   testConnectorInvariantCleanupPreservesBothCauses
