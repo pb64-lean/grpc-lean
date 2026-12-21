@@ -231,36 +231,36 @@ private def closeConnectionSocket (client : TCP.Socket.Client) : Std.Async.Async
   catch _ =>
     pure ()
 
-private partial def socketWriterLoop (client : TCP.Socket.Client)
+private def socketWriterLoop (client : TCP.Socket.Client)
     (outbound : Std.CloseableChannel ByteArray) (budget : _root_.Http2.WriterBudget)
     (onError : IO.Error → IO Unit) :
     Std.Async.Async Unit := do
-  let next ← match ← outbound.tryRecv with
-    | some bytes => pure (some bytes)
-    | none => await (← outbound.recv)
-  match next with
-  | none => pure ()
-  | some bytes =>
-      -- Send up to 16 already-queued buffers in FIFO order. Each keeps
-      -- its byte and item reservation until the vectored write settles.
-      let mut batch := #[bytes]
-      for _ in [1:16] do
+  -- Async's repeat loop releases each completed iteration. Recursive binds
+  -- retain a task per suspension until a long-lived connection closes.
+  repeat
+    let next ← match ← outbound.tryRecv with
+      | some bytes => pure (some bytes)
+      | none => await (← outbound.recv)
+    let some bytes := next | return
+    -- Send up to 16 already-queued buffers in FIFO order. Each keeps
+    -- its byte and item reservation until the vectored write settles.
+    let mut batch := #[bytes]
+    for _ in [1:16] do
+      let some queued ← outbound.tryRecv | break
+      batch := batch.push queued
+    let outcome ← try client.sendAll batch; pure (Except.ok ())
+      catch error => pure (Except.error error)
+    -- Stop admission before returning any space from a failed write.
+    if let .error _ := outcome then
+      budget.close
+      discard <| outbound.close.toBaseIO
+    for item in batch do budget.release item.size
+    if let .error err := outcome then
+      for _ in [:budget.limits.maxItems] do
         let some queued ← outbound.tryRecv | break
-        batch := batch.push queued
-      let outcome ← try client.sendAll batch; pure (Except.ok ())
-        catch error => pure (Except.error error)
-      -- Stop admission before returning any space from a failed write.
-      if let .error _ := outcome then
-        budget.close
-        discard <| outbound.close.toBaseIO
-      for item in batch do budget.release item.size
-      match outcome with
-      | .ok () => socketWriterLoop client outbound budget onError
-      | .error err =>
-        for _ in [:budget.limits.maxItems] do
-          let some queued ← outbound.tryRecv | break
-          budget.release queued.size
-        onError err
+        budget.release queued.size
+      onError err
+      return
 
 private def startSocketWriter (client : TCP.Socket.Client)
     (limits : _root_.Http2.WriterLimits) (stopToken : Std.CancellationToken)
@@ -557,24 +557,20 @@ private def nextConnectionEvent (config : Config) (client : TCP.Socket.Client)
       pure ConnectionEvent.stop
   ]
 
-private partial def serveClientLoop (registry : Registry) (config : Config)
+private def serveClientLoop (registry : Registry) (config : Config)
     (client : TCP.Socket.Client) (writer : SocketWriter)
     (stateMutex : Std.Mutex Connection.State) (stopToken : Std.CancellationToken) :
     Std.Async.Async Connection.State := do
-  match ← nextConnectionEvent config client stopToken with
-  | .stop => Connection.cancelActiveSharedOwned stateMutex .shutdown
-  | .received none => Connection.cancelActiveSharedOwned stateMutex
-  | .received (some chunk) =>
-      if chunk.isEmpty then
-        serveClientLoop registry config client writer stateMutex stopToken
-      else
-        match (← Connection.processBytesEncodedSharedWithOwned
-            registry stateMutex chunk (sendBytes writer)) with
-        | .ok () =>
-            serveClientLoop registry config client writer stateMutex stopToken
-        | .error status =>
-            sendGoAway writer stateMutex status
-            Connection.cancelActiveSharedOwned stateMutex
+  repeat
+    match ← nextConnectionEvent config client stopToken with
+    | .stop => return ← Connection.cancelActiveSharedOwned stateMutex .shutdown
+    | .received none => return ← Connection.cancelActiveSharedOwned stateMutex
+    | .received (some chunk) =>
+      if chunk.isEmpty then continue
+      if let .error status ← Connection.processBytesEncodedSharedWithOwned
+          registry stateMutex chunk (sendBytes writer) then
+        sendGoAway writer stateMutex status
+        return ← Connection.cancelActiveSharedOwned stateMutex
 
 private def keepalivePingPayload : ByteArray :=
   ByteArray.mk #[0x67, 0x72, 0x70, 0x63, 0x6c, 0x65, 0x61, 0x6e]
@@ -689,40 +685,31 @@ private def serveClientWithStateMutex (registry : Registry) (config : Config)
 stop token) the loop suspends cooperatively instead of parking a worker thread, so
 idle connections cost no threads. _root_.Http2.Frame processing only enqueues outbound bytes;
 the connection's sole `Async` writer owns all potentially backpressured sends. -/
-private partial def serveManagedClientLoop (registry : Registry) (config : Config)
+private def serveManagedClientLoop (registry : Registry) (config : Config)
     (client : TCP.Socket.Client) (writer : SocketWriter)
     (stateMutex : Std.Mutex Connection.State)
     (stopToken : Std.CancellationToken) (closeCause : IO.Ref (Option CloseCause)) :
     Std.Async.Async Connection.State := do
-  match ← nextConnectionEvent config client stopToken with
-  | ConnectionEvent.stop =>
+  repeat
+    match ← nextConnectionEvent config client stopToken with
+    | .stop =>
       -- Whoever cancelled the token recorded why; a bare shutdown did not.
       reportCloseCause closeCause CloseCause.serverShutdown
-      Connection.cancelActiveSharedOwned stateMutex .shutdown
-  | ConnectionEvent.received none =>
+      return ← Connection.cancelActiveSharedOwned stateMutex .shutdown
+    | .received none =>
       reportCloseCause closeCause CloseCause.peerClosed
-      Connection.cancelActiveSharedOwned stateMutex
-  | ConnectionEvent.received (some chunk) =>
-      if chunk.isEmpty then
-        if Connection.isDrainedAfterOutboundGoAway (← getConnectionState stateMutex) then
-          reportCloseCause closeCause CloseCause.serverShutdown
-          getConnectionState stateMutex
-        else
-          serveManagedClientLoop registry config client writer stateMutex stopToken closeCause
-      else
-        match (← Connection.processBytesEncodedSharedWithOwned
-            registry stateMutex chunk (sendBytes writer)) with
-        | .ok () =>
-            if Connection.isDrainedAfterOutboundGoAway (← getConnectionState stateMutex) then
-              reportCloseCause closeCause CloseCause.serverShutdown
-              getConnectionState stateMutex
-            else
-              serveManagedClientLoop registry config client writer stateMutex stopToken closeCause
-        | .error status =>
-            -- The GOAWAY naming this status, and the socket close behind it, are
-            -- emitted once by `finishManagedClient` for every teardown path.
-            reportCloseCause closeCause (CloseCause.protocolError status)
-            Connection.cancelActiveSharedOwned stateMutex
+      return ← Connection.cancelActiveSharedOwned stateMutex
+    | .received (some chunk) =>
+      unless chunk.isEmpty do
+        if let .error status ← Connection.processBytesEncodedSharedWithOwned
+            registry stateMutex chunk (sendBytes writer) then
+          -- The GOAWAY naming this status, and the socket close behind it, are
+          -- emitted once by finishManagedClient for every teardown path.
+          reportCloseCause closeCause (CloseCause.protocolError status)
+          return ← Connection.cancelActiveSharedOwned stateMutex
+      if Connection.isDrainedAfterOutboundGoAway (← getConnectionState stateMutex) then
+        reportCloseCause closeCause CloseCause.serverShutdown
+        return ← getConnectionState stateMutex
 
 private def serveFreshClient (registry : Registry) (config : Config)
     (client : TCP.Socket.Client) : Std.Async.Async Connection.State := do

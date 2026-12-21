@@ -140,7 +140,57 @@ private def testServerBatch : IO Unit := do
   finally
     try peer.shutdown.block catch _ => pure ()
 
-public def main : IO Unit := do
+/-- On one worker, a pending bind for each previous write forces a long
+queue of forwarding tasks when the writer closes. Compare against a short
+chain on the same FIFO so the check does not depend on clock speed or RSS. -/
+private def testWriterRetirement : IO Unit := do
+  let listener ← TCP.Socket.Server.mk
+  listener.bind (Grpc.Server.loopback 0)
+  listener.listen 1
+  let accepted ← Async.toIO listener.accept
+  let peer ← TCP.Socket.Client.mk
+  (peer.connect (← listener.getSockName)).block
+  let client ← accepted.block
+  client.noDelay
+  let outbound ← Std.CloseableChannel.new
+  let budget ← Http2.WriterBudget.create {}
+  let writer ← (Grpc.Http2.Server.socketWriterLoop client outbound budget (fun e => throw e)).toIO
+  try
+    -- Wait for each byte before submitting another so no two sends batch.
+    for i in [:128] do
+      let bytes := ByteArray.mk #[i.toUInt8]
+      check (← budget.reserve 1) "writer reservation failed"
+      check (← outbound.trySend bytes) "writer closed early"
+      check ((← (peer.recv? 1).block) == some bytes) "writer lost or reordered a byte"
+    for _ in [:2000] do
+      if (← budget.snapshot).items == 0 then break
+      IO.sleep 1
+    check ((← budget.snapshot).items == 0) "writer never settled its last send"
+    let start ← IO.Promise.new (α := Unit)
+    let mut fence ← BaseIO.mapTask (fun _ => pure ()) start.result?
+    for _ in [:32] do
+      fence ← BaseIO.mapTask (fun _ => pure ()) fence
+    let retired ← BaseIO.mapTask (fun _ => IO.hasFinished writer) fence
+    -- Publish both from the sole worker before either can make progress.
+    let close ← BaseIO.asTask do
+      discard <| outbound.close.toBaseIO
+      start.resolve ()
+    discard <| IO.wait close
+    check (← IO.wait retired) "writer retained a task chain across completed writes"
+    writer.block
+  finally
+    discard <| outbound.close.toBaseIO
+    try client.shutdown.block catch _ => pure ()
+    try peer.shutdown.block catch _ => pure ()
+
+public def main (args : List String) : IO Unit := do
+  if args == ["--retirement"] then return ← testWriterRetirement
+  let result ← IO.Process.output {
+    cmd := (← IO.appPath).toString
+    args := #["--retirement"]
+    env := #[("LEAN_NUM_THREADS", some "1")] }
+  unless result.exitCode == 0 do
+    throw (IO.userError s!"writer retirement child failed ({result.exitCode}) {result.stderr}{result.stdout}")
   testServerBatch
   testOpeningRollback
   testClosedAdmission
