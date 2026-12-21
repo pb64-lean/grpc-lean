@@ -198,7 +198,10 @@ lean_test(
 
 lean_library(
     name = "grpc_async",
-    srcs = ["Grpc/Internal/Async.lean"],
+    srcs = [
+        "Grpc/Clock.lean",
+        "Grpc/Internal/Async.lean",
+    ],
 )
 
 lean_library(
@@ -212,7 +215,6 @@ lean_library(
         "Grpc/ChannelLease.lean",
         "Grpc/ChannelOwner.lean",
         "Grpc/Client.lean",
-        "Grpc/Clock.lean",
         "Grpc/Endpoint.lean",
         "Grpc/Execution.lean",
         "Grpc/Framing.lean",
@@ -497,7 +499,6 @@ lean_assurance_test(
         "Grpc.Client.startLoop",
         "Grpc.Client.failQueuedOutboundWrites",
         "Grpc.Http2.Server.keepaliveLoop",
-        "Grpc.Http2.Server.waitActiveConnectionsDrained",
         "Grpc.Http2.Server.serveForever",
         "Grpc.Http2.Server.acceptTlsLoop",
         "Grpc.Http2.Server.serveClientLoop",
@@ -565,6 +566,7 @@ lean_assurance_test(
         "Quot.sound",
     ],
     module_prefixes = [
+        "Grpc.Clock",
         "Grpc.Internal.Async",
         "Grpc.Tls",
     ],
@@ -578,7 +580,6 @@ lean_assurance_test(
     expected_partial_definitions = [
         "Grpc.Tls.Rest.acceptLoop",
         "Grpc.Tls.Rest.serveOneRequest",
-        "Grpc.Tls.Rest.waitOwnedTasks",
     ],
     expected_opaque_constants = [],
     expected_implemented_by = {},

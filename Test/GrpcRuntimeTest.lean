@@ -1408,7 +1408,11 @@ def testHttp2H2CServer : IO Unit := do
 
 def testHttp2ServeManagedLifecycle : IO Unit := do
   let method : MethodName := { service := "lean.example.proto.NoteService", method := "Echo" }
+  let calls ← IO.mkRef 0
+  let release ← IO.Promise.new
   let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun request => do
+    calls.modify (· + 1)
+    request.awaitPromise release
     pure {
       metadata := _root_.Http2.Headers.empty.insert "handled-by" "managed-h2c-server",
       data := request.data,
@@ -1453,29 +1457,14 @@ def testHttp2ServeManagedLifecycle : IO Unit := do
     |>.append requestHeadersWire
     |>.append requestDataWire)).block
 
-  let hasResponseTrailers (frames : Array _root_.Http2.Frame) : Bool :=
-    frames.any fun frame =>
-      frame.header.frameType == _root_.Http2.FrameType.headers
-        && frame.header.streamId == 1
-        && _root_.Http2.FrameFlag.has frame.header.flags _root_.Http2.FrameFlag.endStream
-  let stateAfterResponse ← readHttp2FramesUntilWithTimeout client {} hasResponseTrailers observeTimeoutMs
-    "managed h2c server did not complete unary response"
-  expectEq stateAfterResponse.frames[0]!.header.frameType _root_.Http2.FrameType.settings
-    "managed h2c server preface should be SETTINGS"
-  expect (!_root_.Http2.Settings.isAck stateAfterResponse.frames[0]!)
-    "managed h2c server preface should not be SETTINGS ACK"
-  expect (stateAfterResponse.frames.any fun frame =>
-      frame.header.frameType == _root_.Http2.FrameType.settings && _root_.Http2.Settings.isAck frame)
-    "managed h2c server should ACK client SETTINGS"
-  let responseMessages ← expectStatusOk (Message.decodeAll (dataPayloads stateAfterResponse.frames))
-  expect (responseMessages.any fun message => message.data == requestData)
-    "managed h2c server should echo the request payload"
-
+  -- A fully drained connection can send FIN immediately after GOAWAY.
+  -- Keep stream 1 live so refusal of the later stream is observable.
+  waitUntil "managed h2c handler did not start" observeTimeoutMs do return (← calls.get) == 1
   Grpc.Server.shutdown server
   expect (← Grpc.Server.isShutdown server) "managed h2c server should report shutdown"
   let hasGoAway (frames : Array _root_.Http2.Frame) : Bool :=
     frames.any fun frame => frame.header.frameType == _root_.Http2.FrameType.goAway
-  let stateAfterGoAway ← readHttp2FramesUntilWithTimeout client stateAfterResponse hasGoAway observeTimeoutMs
+  let stateAfterGoAway ← readHttp2FramesUntilWithTimeout client {} hasGoAway observeTimeoutMs
     "managed h2c server shutdown did not emit GOAWAY"
   let goAway ← match stateAfterGoAway.frames.find? (fun frame =>
       frame.header.frameType == _root_.Http2.FrameType.goAway) with
@@ -1498,27 +1487,47 @@ def testHttp2ServeManagedLifecycle : IO Unit := do
     },
     payload := postGoAwayHeaders.1
   }
-  let postGoAwayHeadersWire ← expectStatusOk (_root_.Http2.Frame.encode postGoAwayHeadersFrame)
-  (client.send postGoAwayHeadersWire).block
-  let hasRefusedStream (frames : Array _root_.Http2.Frame) : Bool :=
-    frames.any fun frame =>
-      frame.header.frameType == _root_.Http2.FrameType.rstStream && frame.header.streamId == 3
-  let stateAfterRefused ← readHttp2FramesUntilWithTimeout client stateAfterGoAway hasRefusedStream observeTimeoutMs
-    "managed h2c server did not refuse post-GOAWAY stream"
+  -- The pinned HTTP/2 implementation decodes and discards fields beyond
+  -- GOAWAY without resetting the stream. A PING after those HEADERS proves
+  -- that the reader consumed them before we allow the accepted RPC to finish.
+  let ping ← expectStatusOk (_root_.Http2.Ping.frame (bytes [1, 2, 3, 4, 5, 6, 7, 8]))
+  let wire ← expectStatusOk (_root_.Http2.Frame.encodeBatch #[postGoAwayHeadersFrame, ping])
+  (client.send wire).block
+  let hasAck (frames : Array _root_.Http2.Frame) : Bool := frames.any _root_.Http2.Ping.isAck
+  let stateAfterRefused ← try
+      readHttp2FramesUntilWithTimeout client stateAfterGoAway hasAck observeTimeoutMs
+        "server stopped reading while draining an accepted RPC"
+    finally release.resolve ()
+  expect (hasAck stateAfterRefused.frames) "missing PING acknowledgement during graceful drain"
   match stateAfterRefused.frames.find? (fun frame =>
       frame.header.frameType == _root_.Http2.FrameType.rstStream && frame.header.streamId == 3) with
   | some refused =>
       expectEq (← expectStatusOk (_root_.Http2.RstStream.decode refused))
         _root_.Http2.ErrorCode.refusedStream
         "managed h2c server should refuse a post-GOAWAY stream while it remains connected"
-  | none =>
-      -- With the sole accepted stream already complete, the shared HTTP/2
-      -- state is drained as soon as GOAWAY is sent and may retire the
-      -- connection before these forbidden post-GOAWAY bytes arrive.
-      pure ()
-  expect (!stateAfterRefused.frames.any fun frame =>
+  | none => pure ()
+
+  let hasResponseTrailers (frames : Array _root_.Http2.Frame) : Bool :=
+    frames.any fun frame =>
+      frame.header.frameType == _root_.Http2.FrameType.headers
+        && frame.header.streamId == 1
+        && _root_.Http2.FrameFlag.has frame.header.flags _root_.Http2.FrameFlag.endStream
+  let stateAfterResponse ← readHttp2FramesUntilWithTimeout client stateAfterRefused hasResponseTrailers observeTimeoutMs
+    "managed h2c server did not complete unary response"
+  expect (hasResponseTrailers stateAfterResponse.frames) "accepted unary response lost its trailers"
+  expect (!stateAfterResponse.frames.any fun frame =>
       frame.header.streamId == 3 && frame.header.frameType != _root_.Http2.FrameType.rstStream)
-    "managed h2c server should not process post-GOAWAY stream as an RPC"
+    "server emitted a late response on a discarded post-GOAWAY stream"
+  expectEq stateAfterResponse.frames[0]!.header.frameType _root_.Http2.FrameType.settings
+    "managed h2c server preface should be SETTINGS"
+  expect (!_root_.Http2.Settings.isAck stateAfterResponse.frames[0]!)
+    "managed h2c server preface should not be SETTINGS ACK"
+  expect (stateAfterResponse.frames.any fun frame =>
+      frame.header.frameType == _root_.Http2.FrameType.settings && _root_.Http2.Settings.isAck frame)
+    "managed h2c server should ACK client SETTINGS"
+  let responseMessages ← expectStatusOk (Message.decodeAll (dataPayloads stateAfterResponse.frames))
+  expect (responseMessages.any fun message => message.data == requestData)
+    "managed h2c server should echo the request payload"
 
   let stopped ← IO.mkRef false
   let waitTask ← IO.asTask do
@@ -1527,6 +1536,7 @@ def testHttp2ServeManagedLifecycle : IO Unit := do
   waitUntil "managed h2c server wait did not finish after active RPCs drained" observeTimeoutMs stopped.get
   awaitIoTask waitTask
   expectWriteSideClosed client "managed h2c server did not close its write side after wait"
+  expectEq (← calls.get) 1 "post-GOAWAY request reached a handler"
   (client.shutdown).block
 
 /-- A managed connection owns the deadline from END_HEADERS onward.  A unary

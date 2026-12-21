@@ -62,13 +62,22 @@ def serveTls (registry : Registry) (tlsConfig : TlsConfig) (config : Config := {
     IO Instance :=
   Http2.Server.serveTls registry tlsConfig config
 
+/-- Begin graceful shutdown from an Async task. -/
+def shutdownAsync (server : Instance) : Std.Async.Async Unit :=
+  Http2.Server.shutdownAsync server
+
 def shutdown (server : Instance) : IO Unit :=
   Http2.Server.shutdown server
 
-/-- Wait for graceful drain. After `shutdown`, a finite timeout is followed by
-bounded exact-owner cleanup; pass `none` only when an intentionally unbounded
-post-shutdown drain is desired. Before `shutdown`, this is intentionally the
-serving process's unbounded blocking join. -/
+/-- Suspend until shutdown or an accept failure, then join the server.
+The grace budget covers the last accept and active connections together.
+Pass `none` for unbounded graceful drain. A finite grace period is followed
+by bounded cleanup of the retained connection owners. -/
+def waitAsync (server : Instance) (drainTimeoutMs : Option Nat := some 30000) :
+    Std.Async.Async Unit :=
+  Http2.Server.waitAsync server drainTimeoutMs
+
+/-- Synchronous boundary for serving processes. -/
 def wait (server : Instance) (drainTimeoutMs : Option Nat := some 30000) : IO Unit :=
   Http2.Server.wait server drainTimeoutMs
 

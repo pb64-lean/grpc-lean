@@ -521,14 +521,30 @@ private def testConcurrentWait (config : Rest.Config) : IO Unit := do
   try
     session.send "GET /owned HTTP/1.1\r\nHost: localhost\r\n\r\n".toUTF8
     waitUntil "handler did not start" observeTimeoutMs started.get
-    let forced ← IO.asTask (Rest.wait server (some 0))
+    -- A graceful waiter may begin first. It initiates shutdown but must
+    -- leave the retirement claim available to callers with a shorter budget.
+    let second ← (Rest.waitAsync server none).toIO
+    unless ← server.shutdownToken.isCancelled do
+      throw (IO.userError "REST async wait did not initiate shutdown")
+    let forced ← (Rest.waitAsync server (some 0)).toIO
+    let concurrent ← (Rest.waitAsync server (some 0)).toIO
+    -- Starting an Async task does not imply that its selector registration
+    -- has already run. Observe the subscription before checking the result.
+    waitUntil "competing waiter did not subscribe outside the retirement lock" observeTimeoutMs do
+      let some claim ← server.retirement.atomically get | return false
+      return (← claim.registeredWaiters) > 0
+    let some claim ← server.retirement.atomically get
+      | throw (IO.userError "missing concurrent retirement claim")
     expectPeerClosed session.socket "first waiter did not force the socket closed"
-    let second ← IO.asTask (Rest.wait server none)
     unless (← Rest.activeConnectionCount server) == 1 do
       throw (IO.userError "forced retirement hid an active handler")
     waitUntil "forced waiter did not finish" observeTimeoutMs (IO.hasFinished forced)
     let .error err := forced.get | throw (IO.userError "forced wait reported false success")
     unless (toString err).contains "could not join" do throw err
+    waitUntil "competing force waiter did not finish" observeTimeoutMs (IO.hasFinished concurrent)
+    let .error other := concurrent.get | throw (IO.userError "competing wait reported false success")
+    unless toString err == toString other && (← claim.registeredWaiters) == 0 do
+      throw (IO.userError "competing wait lost retirement result or left a waiter")
     if ← IO.hasFinished second then
       throw (IO.userError "second waiter returned while handler was still alive")
     release.resolve ()
@@ -540,6 +556,45 @@ private def testConcurrentWait (config : Rest.Config) : IO Unit := do
     release.resolve ()
     try Async.block session.close catch _ => pure ()
     awaitServerWait server "could not drain concurrent wait test"
+
+/-- Model the accept loop pausing between its last token check and publishing
+a connection. Missing that fence must report failure even with an empty
+snapshot. A later wait still has to join the newly published exact task. -/
+private def testLatePublication (config : Rest.Config) : IO Unit := do
+  let original ← Rest.serve handler config loopbackEphemeral
+  Rest.shutdown original
+  (Async.ofAsyncTask original.acceptTask.task).block
+  let publish ← IO.Promise.new
+  let release ← IO.Promise.new
+  let accepted ← Std.Async.TCP.Socket.Client.mk
+  let late ← Async.toIO do
+    discard <| Async.ofTask publish.result?
+    let task ← Async.toIO do discard <| Async.ofTask release.result?
+    let owner := Rest.ConnectionTask.mk (← Grpc.Internal.RetainedTask.new task)
+      17 accepted (← IO.mkRef false)
+    original.connectionTasks.atomically (m := IO) do modify fun owners => owners.push owner
+  let server := { original with acceptTask := ← Grpc.Internal.RetainedTask.new late }
+  try
+    let early ← (Rest.waitAsync server (some 0)).toIO
+    waitUntil "accept fence wait was unbounded" observeTimeoutMs (IO.hasFinished early)
+    let .error err := early.get | throw (IO.userError "missed accept fence reported success")
+    unless (toString err).contains "could not join" do throw err
+    unless (← server.acceptTask.registeredWaiters) == 0 do
+      throw (IO.userError "accept timeout retained a waiter")
+    let retry ← (Rest.waitAsync server none).toIO
+    publish.resolve ()
+    waitUntil "late connection not published" observeTimeoutMs do
+      return (← Rest.activeConnectionCount server) == 1
+    if ← IO.hasFinished retry then
+      throw (IO.userError "wait ignored late publication")
+    release.resolve ()
+    unless (← awaitTaskWithin retry observeTimeoutMs).isSome &&
+        (← Rest.activeConnectionCount server) == 0 do
+      throw (IO.userError "could not join late connection")
+  finally
+    publish.resolve ()
+    release.resolve ()
+    awaitServerWait server "late publication fixture did not drain"
 
 /-- Forced shutdown joins exact owners and releases all accepted clients. -/
 def testForcedWaitClearsOwnership (config : Rest.Config) : IO Unit := do
@@ -601,5 +656,6 @@ public def main : IO Unit := do
   testLateWriterFailureObservable config
   testStalledResponseObservable config
   testConcurrentWait config
+  testLatePublication config
   testForcedWaitClearsOwnership config
   IO.println "all REST/TLS assertions passed"

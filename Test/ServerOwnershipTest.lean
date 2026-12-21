@@ -44,11 +44,58 @@ private def testOwnerConfig : IO Unit := do
     catch err => pure ((toString err).contains "maxCallOwners")
   expect rejected "zero call owner bound was not rejected"
 
+/-- A failed observation must leave no selector on a live task, including
+when another waiter is deliberately kept registered across every timeout. -/
+private def testRetainedWaits : IO Unit := do
+  let release ← IO.Promise.new
+  let owner ← Grpc.Internal.RetainedTask.new release.result?
+  let long ← (owner.waitUntil none).toIO
+  try
+    waitUntil "long-lived observation never registered" 2000 do
+      return (← owner.registeredWaiters) == 1
+    for _ in [:24] do
+      let deadline ← Grpc.Internal.deadlineAfterMs (some 2)
+      expect (!(← (owner.waitUntil deadline).block)) "unfinished owner reported completion"
+      expect ((← owner.registeredWaiters) == 1) "bounded observations accumulated waiters"
+    release.resolve ()
+    expect (← long.block) "timed observations consumed the competing completion"
+    expect ((← owner.registeredWaiters) == 0) "completed owner retained observers"
+    expect (← (owner.waitUntil (some (← MonoInstantNs.now))).block)
+      "completed owner needs a positive wait budget"
+  finally release.resolve ()
+
+/-- Force a notification between the subscription and the first negative
+predicate result. Then reuse the same signal for several simultaneous waits. -/
+private def testDrainChange : IO Unit := do
+  let change ← Grpc.Internal.StateChange.new
+  let ready ← IO.mkRef false
+  let raced : IO Bool := do
+    if ← ready.swap true then return true
+    change.notify
+    return false
+  let observed ← (change.waitUntil raced none).toIO
+  expect (← (Grpc.Internal.waitTaskWithin observed 2000).block)
+    "drain lost a wake between subscribing and checking state"
+  expect (← observed.block) "drain predicate never became ready"
+  ready.set false
+  let waiters ← (Array.range 16).mapM fun _ => (change.waitUntil ready.get none).toIO
+  ready.set true
+  change.notify
+  for waiter in waiters do
+    expect (← (Grpc.Internal.waitTaskWithin waiter 2000).block) "broadcast lost a drain waiter"
+    expect (← waiter.block) "broadcast missed ready state"
+  let noisy : IO Bool := do change.notify; return false
+  let deadline ← Grpc.Internal.deadlineAfterMs (some 2)
+  expect (!(← (change.waitUntil noisy deadline).block)) "changes extended the grace budget"
+
 def main : IO Unit := do
+  testRetainedWaits
+  testDrainChange
   testOwnerConfig
   let connectionCount := 64
   let server ← Grpc.Server.serve Registry.empty
     { address := Grpc.Server.loopback 0, maxConcurrentStreams := some 3 }
+  let serving ← (Grpc.Server.waitAsync server (some 2000)).toIO
   let mut clients := #[]
   for _ in [0:connectionCount] do
     let client ← Std.Async.TCP.Socket.Client.mk
@@ -79,14 +126,22 @@ def main : IO Unit := do
       IO.cancel receiveTask
       throw (IO.userError "retained connections did not emit their HTTP/2 prefaces")
 
+  expect (!(← IO.hasFinished serving) && !(← Grpc.Server.isShutdown server))
+    "a pre-shutdown wait ended or stopped the gRPC accept loop"
   let mut shutdownTasks := #[]
-  for _ in [0:32] do
-    shutdownTasks := shutdownTasks.push (← IO.asTask (Grpc.Server.shutdown server))
+  for i in [0:32] do
+    let task ← if i % 2 == 0 then (Grpc.Server.shutdownAsync server).toIO
+      else IO.asTask (Grpc.Server.shutdown server)
+    shutdownTasks := shutdownTasks.push task
   for task in shutdownTasks do
     match task.get with
     | .ok () => pure ()
     | .error err => throw err
+  let waiters ← (Array.range 8).mapM fun _ => (Grpc.Server.waitAsync server (some 2000)).toIO
   Http2.Server.wait server (drainTimeoutMs := some 2000)
+  for waiter in waiters.push serving do waiter.block
+  if let some accept := server.acceptTask then
+    expect ((← accept.registeredWaiters) == 0) "accept retained completed server waits"
   expect ((← ownedConnectionCount server) == 0)
     "server wait returned with retained connection task owners"
   expect ((← activeConnectionCount server) == 0)

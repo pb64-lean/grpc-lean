@@ -1,6 +1,8 @@
 module
 
+public import Std.Async.Timer
 public import Std.Sync.CancellationToken
+public import Grpc.Clock
 
 public section
 
@@ -83,6 +85,116 @@ def registeredWaiters (event : OneShot α) : BaseIO Nat :=
     | .resolved _ => return 0
 
 end OneShot
+
+/-- Compute one monotonic budget for a whole operation, including any
+number of observations made along the way. -/
+def deadlineAfterMs (timeoutMs : Option Nat) : BaseIO (Option MonoInstantNs) := do
+  let some ms := timeoutMs | return none
+  return some ((← MonoInstantNs.now).add (.ofMilliseconds ms))
+
+/-- Observe a reusable selector against an absolute deadline. Native timers
+are relative, can wake early and have a finite range. Recheck the clock
+after every timer wake. At the bound, accept an already available result. -/
+def selectUntil (ready : Selector α) (deadline? : Option MonoInstantNs) : Async (Option α) := do
+  let some deadline := deadline?
+    | return some (← Selectable.one #[.case ready pure])
+  repeat
+    let delay := deadline.remainingAt (← MonoInstantNs.now)
+    if delay.nanos == 0 then return ← ready.tryFn
+    let timer ← Selector.sleep (Std.Time.Millisecond.Offset.ofNat delay.timerChunkMs)
+    if let some result ← Selectable.one #[
+        .case ready fun value => pure (some value),
+        .case timer fun _ => pure none ] then
+      return some result
+
+/-- One completion registration for the lifetime of an exact task. A
+timeout removes only its own OneShot waiter. It never cancels the shared
+task or leaves a new chained continuation attached to it. -/
+structure RetainedTask (α : Type) where
+  private mk ::
+  task : Task α
+  private completed : OneShot Unit
+
+namespace RetainedTask
+
+def new (task : Task α) : BaseIO (RetainedTask α) := do
+  let completed ← OneShot.new
+  BaseIO.chainTask task (sync := true) fun _ => discard <| completed.resolve ()
+  return .mk task completed
+
+def selector (owner : RetainedTask α) : Selector Unit :=
+  owner.completed.selector
+
+def waitUntil (owner : RetainedTask α) (deadline : Option MonoInstantNs) : Async Bool := do
+  if ← IO.hasFinished owner.task then return true
+  if (← selectUntil owner.selector deadline).isSome then return true
+  return ← IO.hasFinished owner.task
+
+def registeredWaiters (owner : RetainedTask α) : BaseIO Nat :=
+  owner.completed.registeredWaiters
+
+end RetainedTask
+
+/-- Single bounded observation of a fresh transport operation. Store a
+RetainedTask on the owner when observation can be repeated. -/
+def waitTaskWithin (task : Task α) (timeoutMs : Nat) : Async Bool := do
+  if ← IO.hasFinished task then return true
+  let deadline ← deadlineAfterMs (some timeoutMs)
+  (← RetainedTask.new task).waitUntil deadline
+
+/-- Best-effort retirement for a transport operation with one cleanup
+owner. Observe any error as completion. On timeout request cooperative
+cancellation. A native write may still hold the socket until it settles.
+Never use this to abandon a task that owns application cleanup. -/
+def retireTaskWithin (task : AsyncTask α) (timeoutMs : Nat) : Async Unit := do
+  if ← waitTaskWithin task timeoutMs then
+    discard <| Async.ofTask task
+  else
+    IO.cancel task
+
+/-- A reusable broadcast for a predicate protected by another lock. Obtain
+the next event before checking the predicate. Notify after changing state
+and releasing its lock. A racing change is either visible to the check or
+recorded on the subscribed event. -/
+structure StateChange where
+  private mk ::
+  private pending : IO.Ref (Option (OneShot Unit))
+
+namespace StateChange
+
+def new : BaseIO StateChange := do
+  return .mk (← IO.mkRef none)
+
+private def subscribe (change : StateChange) : BaseIO (OneShot Unit) := do
+  if let some event ← change.pending.get then return event
+  let fresh ← OneShot.new
+  change.pending.modifyGet fun current =>
+    let event := current.getD fresh
+    (event, some event)
+
+def notify (change : StateChange) : BaseIO Unit := do
+  if let some event ← change.pending.swap none then discard <| event.resolve ()
+
+def waitUntil (change : StateChange) (ready : IO Bool) (deadline : Option MonoInstantNs) :
+    Async Bool := do
+  repeat
+    let event ← change.subscribe
+    if ← ready then return true
+    -- A continuous stream of changes cannot extend a finite budget.
+    if let some limit := deadline then
+      if limit.expiredAt (← MonoInstantNs.now) then return ← ready
+    if (← selectUntil event.selector deadline).isNone then return ← ready
+
+end StateChange
+
+/-- Construct the exact handle before publishing ownership. No throwing
+spawn occurs in the handoff. Run the operation only once the gate has
+been released outside the publishing mutex. A dropped gate passes none. -/
+def gatedTask [Nonempty α] (run : Option α → Async β) :
+    BaseIO (IO.Promise α × AsyncTask β) := do
+  let gate ← IO.Promise.new
+  let task ← BaseIO.bindTask gate.result? fun value => (run value).toBaseIO
+  return (gate, task)
 
 /-- Single-use selector for observing a shared task. The task runtime
 cannot remove a chained callback, so it retains only an empty cell after

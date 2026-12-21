@@ -4,7 +4,7 @@ public import Std.Async.TCP
 public import Std.Async.Timer
 public import Std.Sync.CancellationToken
 public import Http2.Tls.Session
-import Grpc.Internal.Async
+public import Grpc.Internal.Async
 import Grpc.Tls.ServerConfig
 
 public section
@@ -28,6 +28,7 @@ open _root_.Tls
 open Std
 open Std.Net
 open Std.Async
+open Grpc.Internal (OneShot RetainedTask deadlineAfterMs gatedTask)
 
 /-- A parsed HTTP request. -/
 structure Request where
@@ -245,10 +246,13 @@ structure Config where
   /-- Total time allowed for one TLS handshake, including the wait for ClientHello. -/
   handshakeTimeoutMs : Nat := 10000
 
-private structure ConnectionTask where
+private structure ConnectionTask extends RetainedTask (Except IO.Error Unit) where
   id : Nat
   client : TCP.Socket.Client
-  task : AsyncTask Unit
+  /-- A retry joins the original task without sending a second shutdown. -/
+  forced : IO.Ref Bool
+
+private abbrev Retirement := OneShot (Except IO.Error Unit)
 
 /-- A running REST-over-TLS server.  The private task handles are exact owners:
 `wait` can observe the accept loop and every accepted connection rather than
@@ -257,9 +261,10 @@ structure Server where
   socket : TCP.Socket.Server
   localAddress : SocketAddress
   shutdownToken : Std.CancellationToken
-  private acceptTask : AsyncTask Unit
+  private acceptTask : RetainedTask (Except IO.Error Unit)
+  private acceptForced : IO.Ref Bool
   private connectionTasks : Std.Mutex (Array ConnectionTask)
-  private retirement : Std.Mutex Unit
+  private retirement : Std.Mutex (Option Retirement)
   private failureLog : Std.Mutex (Array ConnectionFailure)
 
 /-- Keep observability bounded for a long-lived endpoint under hostile traffic. -/
@@ -291,9 +296,7 @@ private def closeFlushTimeoutMs : Nat := 200
 
 private def shutdownSocket (client : TCP.Socket.Client) : Async Unit := do
   try
-    Async.race
-      client.shutdown
-      (Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat closeFlushTimeoutMs))
+    Grpc.Internal.retireTaskWithin (← Async.toIO client.shutdown) closeFlushTimeoutMs
   catch _ =>
     pure ()
 
@@ -359,40 +362,40 @@ private inductive AcceptEvent where
   | accepted (client : TCP.Socket.Client)
   | shutdown
 
-private def retainConnectionTask (tasks : Std.Mutex (Array ConnectionTask))
-    (owner : ConnectionTask) : IO Unit :=
-  tasks.atomically do modify fun owners => owners.push owner
-
-/-- Reap completed owners during normal serving so a long-lived REST server's
-ownership registry is proportional to live connections, not historical traffic. -/
+/-- Detach only completed owners. A late accept may be pruning at the same
+time as a forced retirement. Only the caller taking the owner records its
+result. All joins, error reporting and cancellation happen after unlock. -/
 private def pruneFinishedConnectionTasks (tasks : Std.Mutex (Array ConnectionTask))
     (failures : Std.Mutex (Array ConnectionFailure)) : IO Unit := do
-  let owners ← tasks.atomically get
-  let mut finishedIds : Array Nat := #[]
-  for owner in owners do
-    if ← IO.hasFinished owner.task then
-      match owner.task.get with
-      | .ok () => pure ()
-      | .error err =>
-          recordConnectionFailure failures {
-            connectionId := owner.id
-            stage := .connectionTask
-            message := toString err
-          }
-      finishedIds := finishedIds.push owner.id
-  unless finishedIds.isEmpty do
-    tasks.atomically do
-      modify fun owners => owners.filter fun owner => !(finishedIds.contains owner.id)
+  let finished ← tasks.atomically do
+    let mut live := #[]
+    let mut finished := #[]
+    for owner in ← get do
+      if ← IO.hasFinished owner.task then
+        finished := finished.push owner
+      else
+        live := live.push owner
+    unless finished.isEmpty do set live
+    return finished
+  for owner in finished do
+    if let .error err := owner.task.get then
+      unless ← owner.forced.get do
+        recordConnectionFailure failures {
+          connectionId := owner.id
+          stage := .connectionTask
+          message := toString err
+        }
 
 private def spawnRestConnection (handler : Handler) (config : Config)
     (shutdownToken : Std.CancellationToken) (tasks : Std.Mutex (Array ConnectionTask))
     (failures : Std.Mutex (Array ConnectionFailure))
     (nextConnectionId : IO.Ref Nat) (client : TCP.Socket.Client) : IO Unit := do
-  let id ← nextConnectionId.get
-  nextConnectionId.set (id + 1)
-  let task ← Async.toIO
-    (serveRestConnection id handler config shutdownToken failures client)
-  retainConnectionTask tasks { id := id, client := client, task := task }
+  let id ← nextConnectionId.modifyGet fun id => (id, id + 1)
+  let (gate, task) ← gatedTask (α := Unit) fun _ =>
+    serveRestConnection id handler config shutdownToken failures client
+  let owner := ConnectionTask.mk (← RetainedTask.new task) id client (← IO.mkRef false)
+  tasks.atomically do modify fun owners => owners.push owner
+  gate.resolve ()
   pruneFinishedConnectionTasks tasks failures
 
 private partial def acceptLoop (socket : TCP.Socket.Server) (handler : Handler)
@@ -400,6 +403,7 @@ private partial def acceptLoop (socket : TCP.Socket.Server) (handler : Handler)
     (tasks : Std.Mutex (Array ConnectionTask))
     (failures : Std.Mutex (Array ConnectionFailure))
     (nextConnectionId : IO.Ref Nat) : Async Unit := do
+  if ← token.isCancelled then return
   let event ← Selectable.one #[
     Selectable.case socket.acceptSelector fun client => pure (AcceptEvent.accepted client),
     Selectable.case (Grpc.Internal.safeTokenSelector token) fun _ => pure AcceptEvent.shutdown
@@ -428,7 +432,7 @@ def serve (handler : Handler) (config : Config)
   let localAddress ← socket.getSockName
   let token ← Std.CancellationToken.new
   let connectionTasks ← Std.Mutex.new (#[] : Array ConnectionTask)
-  let retirement ← Std.Mutex.new ()
+  let retirement ← Std.Mutex.new (none : Option Retirement)
   let failureLog ← Std.Mutex.new (#[] : Array ConnectionFailure)
   let nextConnectionId ← IO.mkRef 0
   let acceptTask ← Async.toIO
@@ -437,7 +441,8 @@ def serve (handler : Handler) (config : Config)
     socket := socket,
     localAddress := localAddress,
     shutdownToken := token,
-    acceptTask := acceptTask,
+    acceptTask := ← RetainedTask.new acceptTask,
+    acceptForced := ← IO.mkRef false,
     connectionTasks := connectionTasks,
     retirement := retirement,
     failureLog := failureLog
@@ -446,150 +451,82 @@ def serve (handler : Handler) (config : Config)
 def shutdown (server : Server) : IO Unit := do
   discard <| _root_.Http2.CancellationToken.cancel server.shutdownToken .shutdown
 
-private def ownedTasksFinished (server : Server) : IO Bool := do
-  if !(← IO.hasFinished server.acceptTask) then
-    return false
+/-- Joining acceptance closes publication. Only then is a snapshot of
+the registry sufficient to establish graceful drain. Every observation
+shares the same monotonic deadline and leaves the owner in the registry. -/
+private def waitOwnedUntil (server : Server) (deadline : Option MonoInstantNs) :
+    Async Bool := do
+  unless ← server.acceptTask.waitUntil deadline do return false
+  for owner in ← server.connectionTasks.atomically get do
+    unless ← owner.waitUntil deadline do return false
+  return true
+
+/-- A forced waiter gives a racing accept a bounded chance to finish
+publication. If it misses the bound, retain all late owners for a retry.
+Start every socket shutdown before suspending on any connection owner. -/
+private def retireOwners (server : Server) : Async Unit := do
+  unless ← IO.hasFinished server.acceptTask.task do
+    if !(← server.acceptForced.swap true) then IO.cancel server.acceptTask.task
+  let fenced ← server.acceptTask.waitUntil (← deadlineAfterMs (some closeFlushTimeoutMs))
   let owners ← server.connectionTasks.atomically get
+  let mut shutdowns := #[]
   for owner in owners do
-    if !(← IO.hasFinished owner.task) then
-      return false
-  pure true
-
-private partial def waitOwnedTasks (server : Server) (remainingMs : Option Nat) : IO Bool := do
-  if ← ownedTasksFinished server then
-    pure true
-  else
-    match remainingMs with
-    | some 0 => pure false
-    | _ =>
-        IO.sleep 1
-        waitOwnedTasks server (remainingMs.map (· - 1))
-
-private def takeConnectionTasks (server : Server) : IO (Array ConnectionTask) := do
-  server.connectionTasks.atomically do
-    let owners ← get
-    set (#[] : Array ConnectionTask)
-    pure owners
-
-private def joinConnectionOwner (server : Server) (owner : ConnectionTask)
-    (recordTaskError : Bool := true) : IO Bool := do
-  if !(← IO.hasFinished owner.task) then
-    return false
-  match owner.task.get with
-  | .ok () => pure ()
-  | .error err =>
-      if recordTaskError then
-        recordConnectionFailure server.failureLog {
-          connectionId := owner.id
-          stage := .connectionTask
-          message := toString err
-        }
-  pure true
-
-private def joinFinishedOwners (server : Server) : IO (Option IO.Error) := do
-  -- `ownedTasksFinished` established these gets are non-blocking. Taking the
-  -- registry transfers ownership locally and clears every retained client/task
-  -- before this function returns.
-  let acceptError? := match server.acceptTask.get with
-    | .ok () => none
-    | .error err => some err
-  let owners ← takeConnectionTasks server
+    unless ← IO.hasFinished owner.task do
+      unless ← owner.forced.swap true do
+        IO.cancel owner.task
+        shutdowns := shutdowns.push (← Async.toIO (shutdownSocket owner.client))
+  let deadline ← deadlineAfterMs (some closeFlushTimeoutMs)
   for owner in owners do
-    discard <| joinConnectionOwner server owner
-  pure acceptError?
+    unless ← owner.waitUntil deadline do break
+  -- Each helper has its own bounded native operation. Join the helpers
+  -- cooperatively even when the application owner exceeds its budget.
+  for task in shutdowns do
+    try Async.ofAsyncTask task catch _ => pure ()
+  pruneFinishedConnectionTasks server.connectionTasks server.failureLog
+  unless fenced && (← activeConnectionCount server) == 0 do
+    throw (IO.userError
+      "REST shutdown could not join every cancelled task within the retirement bound")
+  unless ← server.acceptForced.get do
+    if let .error err ← Async.ofTask server.acceptTask.task then throw err
 
-private def taskSetFinished (acceptTask : AsyncTask Unit)
-    (owners : Array ConnectionTask) : IO Bool := do
-  if !(← IO.hasFinished acceptTask) then
-    return false
-  for owner in owners do
-    if !(← IO.hasFinished owner.task) then
-      return false
-  pure true
+/-- Claim only the cleanup attempt. A graceful waiter must never hold this
+mutex while a finite waiter needs to force shutdown. A successful result is
+sticky. After a timeout the exact owners stay available for a later attempt. -/
+private def claimRetirement (server : Server) : BaseIO (Retirement × Bool) :=
+  server.retirement.atomically do
+    if let some running ← get then return (running, false)
+    let done ← OneShot.new
+    set (some done)
+    return (done, true)
 
-private def waitCancelledOwners (acceptTask : AsyncTask Unit)
-    (owners : Array ConnectionTask) : IO Bool := do
-  for _ in [0:closeFlushTimeoutMs + 1] do
-    if ← taskSetFinished acceptTask owners then
-      return true
-    IO.sleep 1
-  pure false
-
-private def forceRetireOwners (server : Server) : IO (Option IO.Error) := do
-  let acceptWasFinished ← IO.hasFinished server.acceptTask
-  let preexistingAcceptError? := if acceptWasFinished then
-      match server.acceptTask.get with
-      | .ok () => none
-      | .error err => some err
-    else
-      none
-  IO.cancel server.acceptTask
-  -- The sticky shutdown token prevents the accept loop from publishing after
-  -- shutdown wins. Give an accept that was already between selection and its
-  -- token re-check a bounded opportunity to close that publication fence.
-  for _ in [0:closeFlushTimeoutMs + 1] do
-    if ← IO.hasFinished server.acceptTask then break
-    IO.sleep 1
-  -- Only a joined accept owner closes publication. If it misses this bound we
-  -- still retire the owners currently visible, but return an ownership error;
-  -- any exceptionally late publication remains in the registry rather than
-  -- being silently orphaned.
-  let acceptFenceClosed ← IO.hasFinished server.acceptTask
-  -- Leave all owners visible to concurrent observers until after joining.
-  let owners ← server.connectionTasks.atomically get
-  let mut joined : Std.HashSet Nat := {}
-  let mut cancelledOwners : Array ConnectionTask := #[]
-  let mut retireTasks : Array (AsyncTask Unit) := #[]
-  for owner in owners do
-    if ← IO.hasFinished owner.task then
-      discard <| joinConnectionOwner server owner
-      joined := joined.insert owner.id
-    else
-      IO.cancel owner.task
-      cancelledOwners := cancelledOwners.push owner
-      retireTasks := retireTasks.push (← Async.toIO (shutdownSocket owner.client))
-  -- All bounded shutdowns start before the bounded exact-owner join. They are
-  -- retained and joined below, so forced retirement creates no detached cleanup.
-  discard <| waitCancelledOwners server.acceptTask cancelledOwners
-  for task in retireTasks do
-    discard <| IO.wait task
-  for owner in cancelledOwners do
-    -- An error caused by the deliberate force-path cancellation is not a
-    -- connection failure. Genuine errors from owners already complete before
-    -- cancellation were recorded in the loop above.
-    if ← joinConnectionOwner server owner (recordTaskError := false) then
-      joined := joined.insert owner.id
-  -- Preserve both unfinished owners and any late accept-loop publication.
-  server.connectionTasks.atomically do
-    modify fun retained => retained.filter fun owner => !joined.contains owner.id
-  if !acceptFenceClosed || joined.size != owners.size then
-    pure (some (IO.userError
-      "REST shutdown could not join every cancelled task within the retirement bound"))
-  else
-    -- Like cancelled connection owners, an error produced only after our
-    -- deliberate accept-task cancellation is expected force-path control flow.
-    pure preexistingAcceptError?
-
-/-- Initiate shutdown (idempotently), then join the accept loop and every
-accepted connection.  The default deadline bounds the whole cooperative drain;
-at expiry, remaining task owners are cancelled and all retained sockets begin a
-bounded write-side shutdown concurrently.  Passing `none` deliberately requests
-an unbounded graceful wait. `IO.cancel` is cooperative: if user code ignores
-cancellation past the forced-join bound, `wait` throws and retains that exact
-owner so a later `wait` can still observe it rather than orphaning the task. -/
-def wait (server : Server) (drainTimeoutMs : Option Nat := some 30000) : IO Unit := do
+/-- REST wait initiates shutdown, including when called before shutdown.
+Passing none allows an unbounded grace period. Concurrent finite waiters
+share one bounded retirement and observe its result outside the mutex. -/
+def waitAsync (server : Server) (drainTimeoutMs : Option Nat := some 30000) :
+    Async Unit := do
+  let grace ← deadlineAfterMs drainTimeoutMs
   shutdown server
-  -- A graceful waiter never prevents a second caller from forcing shutdown.
-  -- Serialize only retirement, then recheck after any concurrent retiree.
-  discard <| waitOwnedTasks server drainTimeoutMs
-  let error? ← server.retirement.atomically do
-    if ← ownedTasksFinished server then
-      joinFinishedOwners server
-    else
-      forceRetireOwners server
-  match error? with
-  | none => pure ()
-  | some err => throw err
+  let drained ← waitOwnedUntil server grace
+  repeat
+    let (done, elected) ← claimRetirement server
+    if elected then
+      let result ← try
+          retireOwners server
+          pure (Except.ok ())
+        catch err => pure (Except.error err)
+      if let .error _ := result then
+        server.retirement.atomically (m := IO) do set (none : Option Retirement)
+      discard <| done.resolve result
+    match ← done.wait with
+    | .ok () => return
+    | .error err =>
+      -- A previous force attempt can time out just before our graceful
+      -- join finishes. Reclaim cleanup for those now-finished owners.
+      if elected || !drained then throw err
+
+/-- Initiate shutdown and synchronously join the REST server. -/
+def wait (server : Server) (drainTimeoutMs : Option Nat := some 30000) : IO Unit :=
+  (waitAsync server drainTimeoutMs).block
 
 end Rest
 end Tls

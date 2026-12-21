@@ -9,7 +9,7 @@ public import Http2.CancellationToken
 public import Grpc.Http2.Connection
 public import Http2.Tls.Session
 public import Http2.WriterBudget
-import Grpc.Internal.Async
+public import Grpc.Internal.Async
 import Grpc.Tls.ServerConfig
 
 public section
@@ -26,6 +26,7 @@ private def ofHttp2 {α} (result : Except _root_.Http2.Error α) : Except Status
 open Std
 open Std.Net
 open Std.Async
+open Grpc.Internal (RetainedTask StateChange deadlineAfterMs gatedTask)
 
 structure Config where
   address : SocketAddress := .v4 {
@@ -127,19 +128,18 @@ structure ActiveConnection where
   nothing to seal and nothing the peer could read. -/
   tlsSession : IO.Ref (Option _root_.Http2.Tls.ServerSession)
 
-/-- Exact owner of one accepted connection computation.  Retaining the outer
-`Async.toIO` handle gives shutdown a joinable ownership boundary for every
-accepted socket and the selector continuations serving it. -/
-structure ConnectionTask where
+/-- The exact accepted computation and one reusable completion event.
+The handle owns the socket and every continuation serving it. -/
+structure ConnectionTask extends RetainedTask (Except IO.Error Unit) where
   id : Nat
-  task : Task (Except IO.Error Unit)
 
 structure Server where
   socket : TCP.Socket.Server
   localAddress : SocketAddress
   config : Config
   shutdownToken : Option Std.CancellationToken := none
-  acceptTask : Option (Task (Except IO.Error Unit)) := none
+  acceptTask : Option (RetainedTask (Except IO.Error Unit)) := none
+  private activeChanged : StateChange
   activeConnections : Option (Std.Mutex (Array ActiveConnection)) := none
   connectionTasks : Option (Std.Mutex (Array ConnectionTask)) := none
   nextConnectionId : Option (IO.Ref Nat) := none
@@ -193,7 +193,7 @@ def bind (config : Config := {}) : IO Server := do
   if config.noDelay then
     socket.noDelay
   let localAddress ← socket.getSockName
-  pure { socket := socket, localAddress := localAddress, config := config }
+  pure { socket, localAddress, config, activeChanged := ← StateChange.new }
 
 def processErrorDebugData (error : Connection.ProcessError) : ByteArray :=
   error.message.toUTF8
@@ -224,20 +224,10 @@ private def ofStatusExcept (result : Except Status α) : IO α :=
 abandons the attempt and lets the handle go. -/
 private def closeFlushTimeoutMs : Nat := 200
 
-/-- A failed write also ends the wait. Selecting on completion disarms the
-timeout before the connection owner exits, even when teardown finishes early. -/
-private def waitForFlush (task : AsyncTask Unit) : Async Bool := do
-  let finished ← Grpc.Internal.taskSelector task
-  let timer ← Selector.sleep (Std.Time.Millisecond.Offset.ofNat closeFlushTimeoutMs)
-  Selectable.one #[
-    Selectable.case finished fun _ => pure true,
-    Selectable.case timer fun _ => pure false
-  ]
-
 /-- A timed-out native shutdown can still hold the socket until libuv settles. -/
 private def closeConnectionSocket (client : TCP.Socket.Client) : Std.Async.Async Unit := do
   try
-    discard <| waitForFlush (← Async.toIO client.shutdown)
+    Grpc.Internal.retireTaskWithin (← Async.toIO client.shutdown) closeFlushTimeoutMs
   catch _ =>
     pure ()
 
@@ -286,9 +276,7 @@ private def sendBytes (writer : SocketWriter) (bytes : ByteArray) : IO Unit := d
       let error := IO.userError "gRPC server writer queue capacity exceeded"
       writer.onError error
       throw error
-    match ← (Std.CloseableChannel.Sync.send writer.outbound bytes).toBaseIO with
-    | .ok () => pure ()
-    | .error _ =>
+    unless ← writer.outbound.trySend bytes do
       writer.budget.release bytes.size
       let error := IO.userError "gRPC server writer closed"
       writer.onError error
@@ -297,12 +285,7 @@ private def sendBytes (writer : SocketWriter) (bytes : ByteArray) : IO Unit := d
 private def drainSocketWriter (writer : SocketWriter) : Std.Async.Async Unit := do
   writer.budget.close
   discard <| writer.outbound.close.toBaseIO
-  unless ← waitForFlush writer.task do
-    -- `Std.Async.TCP` exposes no full close/cancel-send operation. Cancelling
-    -- the writer owner prevents its Lean continuation from outliving teardown;
-    -- the bounded socket shutdown below then makes the best available attempt
-    -- to retire the libuv write side.
-    IO.cancel writer.task
+  Grpc.Internal.retireTaskWithin writer.task closeFlushTimeoutMs
   for _ in [:writer.budget.limits.maxItems] do
     let some queued ← writer.outbound.tryRecv | break
     writer.budget.release queued.size
@@ -347,16 +330,21 @@ private def sendGoAway (writer : SocketWriter) (stateMutex : Std.Mutex Connectio
     if !state.protocol.prefaceReceived then return .ok #[]
     pure <| (errorGoAwayFrame state error).map (#[·])
 
-private def sendGracefulGoAway (connection : ActiveConnection) : IO Unit := do
+/-- The state retains only the stop token, never a reference to its own
+connection mutex. Cancellation detaches selectors before delivering wakes. -/
+private def wakeDrainedReader (token : Std.CancellationToken) : BaseIO Unit := do
+  discard <| _root_.Http2.CancellationToken.cancel token .shutdown
+
+private def sendGracefulGoAway (connection : ActiveConnection) : Async Unit := do
   let send (bytes : ByteArray) : IO Unit := do
     sendConnectionBytes connection.plainWriter (← connection.tlsSession.get) bytes
-  let result ← Connection.commitFrames connection.stateMutex (Connection.emitEncoded send) do
+  let result ← Connection.commitFramesAsync connection.stateMutex (Connection.emitEncoded send) do
     let state ← get
     if state.protocol.localGoAwayLastStream?.isSome then return .ok #[]
     match ofHttp2 <| _root_.Http2.Connection.beginGoAway state.protocol with
     | .error status => pure (.error status)
     | .ok (protocol, frame) =>
-        set { state with protocol }
+        set { state with protocol, onDrain := some (wakeDrainedReader connection.stopToken) }
         pure (.ok (if protocol.prefaceReceived then #[frame] else #[]))
   ofStatusExcept result
 
@@ -469,6 +457,7 @@ private def registerActiveConnection (server : Server) (id : Nat)
       connectionsMutex.atomically do
         let connections ← get
         set (connections.push connection)
+      server.activeChanged.notify
       pure (some connection)
 
 private def unregisterActiveConnection (server : Server)
@@ -478,6 +467,7 @@ private def unregisterActiveConnection (server : Server)
       connectionsMutex.atomically do
         let connections ← get
         set (connections.filter fun active => active.id != connection.id)
+      server.activeChanged.notify
   | _, _ => pure ()
 
 private def activeConnectionSnapshot (server : Server) : IO (Array ActiveConnection) := do
@@ -485,7 +475,7 @@ private def activeConnectionSnapshot (server : Server) : IO (Array ActiveConnect
   | none => pure #[]
   | some connectionsMutex => connectionsMutex.atomically get
 
-private def retainConnectionTask (server : Server) (owner : ConnectionTask) : IO Unit := do
+private def retainConnectionTask (server : Server) (owner : ConnectionTask) : BaseIO Unit := do
   match server.connectionTasks with
   | none => pure ()
   | some tasksMutex =>
@@ -501,13 +491,13 @@ private def connectionTaskSnapshot (server : Server) : IO (Array ConnectionTask)
 registry mutex. Connection-level transport failures remain connection-local. -/
 private def pruneFinishedConnectionTasks (server : Server) : IO Unit := do
   let owners ← connectionTaskSnapshot server
-  let mut finishedIds := #[]
+  let mut finishedIds : Std.HashSet Nat := {}
   for owner in owners do
     if ← IO.hasFinished owner.task then
       match owner.task.get with
       | .ok () => pure ()
       | .error _ => pure ()
-      finishedIds := finishedIds.push owner.id
+      finishedIds := finishedIds.insert owner.id
   unless finishedIds.isEmpty do
     match server.connectionTasks with
     | none => pure ()
@@ -515,15 +505,15 @@ private def pruneFinishedConnectionTasks (server : Server) : IO Unit := do
         tasksMutex.atomically do
           modify fun tasks => tasks.filter fun owner => !(finishedIds.contains owner.id)
 
-private def waitConnectionTasks (server : Server) : IO Unit := do
-  let owners ← connectionTaskSnapshot server
-  for owner in owners do
-    match owner.task.get with
-    | .ok () => pure ()
-    | .error _ => pure ()
-  match server.connectionTasks with
-  | none => pure ()
-  | some tasksMutex => tasksMutex.atomically do set (#[] : Array ConnectionTask)
+/-- After the accept owner retires this snapshot is a publication fence.
+Observe every retained owner against the same deadline. Keep unfinished
+handles visible for diagnostics and subsequent waits. -/
+private def waitConnectionTasksUntil (server : Server) (deadline : Option MonoInstantNs) :
+    Async Bool := do
+  for owner in ← connectionTaskSnapshot server do
+    unless ← owner.waitUntil deadline do break
+  pruneFinishedConnectionTasks server
+  return (← connectionTaskSnapshot server).isEmpty
 
 /-- Extra bound after the graceful drain deadline for the exact connection
 owners to run their one cleanup path.  TLS teardown can consume two separate
@@ -531,46 +521,19 @@ owners to run their one cleanup path.  TLS teardown can consume two separate
 down the socket), so leave enough scheduling margin for loaded CI workers. -/
 private def ownerCleanupTimeoutMs : Nat := 3000
 
-private def waitTaskFinishedWithin (task : Task α) (timeoutMs : Nat) : IO Bool := do
-  for _ in [0:timeoutMs] do
-    if ← IO.hasFinished task then
-      return true
-    IO.sleep 1
-  IO.hasFinished task
+/-- Registration can race the shutdown snapshot. Apply the same graceful
+transition and writer-failure handling on either side of that race. -/
+private def signalConnectionShutdown (connection : ActiveConnection) : Async Unit := do
+  try
+    sendGracefulGoAway connection
+  catch err =>
+    reportCloseCause connection.closeCause (.transportError (toString err))
+    Connection.signalCancelActiveShared connection.stateMutex
+    discard <| _root_.Http2.CancellationToken.cancel connection.stopToken .shutdown
 
-/-- Reap only completed owners while polling; never call `Task.get` on a live
-owner.  Thus a finite server wait remains finite even if a transport primitive
-does not settle. -/
-private def waitConnectionTasksWithin (server : Server) (timeoutMs : Nat) : IO Bool := do
-  for _ in [0:timeoutMs] do
-    pruneFinishedConnectionTasks server
-    if (← connectionTaskSnapshot server).isEmpty then
-      return true
-    IO.sleep 1
-  pruneFinishedConnectionTasks server
-  pure (← connectionTaskSnapshot server).isEmpty
-
-private def signalActiveConnectionsShutdown (server : Server) : IO Unit := do
-  let connections ← activeConnectionSnapshot server
-  for connection in connections do
-    try
-      sendGracefulGoAway connection
-    catch err =>
-      -- One broken writer must not prevent shutdown from reaching the rest.
-      reportCloseCause connection.closeCause (CloseCause.transportError (toString err))
-      Connection.signalCancelActiveShared connection.stateMutex
-      discard <| _root_.Http2.CancellationToken.cancel connection.stopToken
-        (reason := Std.CancellationReason.shutdown)
-
-private def stopDrainedConnection (connection : ActiveConnection) : IO Bool := do
-  let state ← getConnectionState connection.stateMutex
-  if Connection.isDrainedAfterOutboundGoAway state then
-    reportCloseCause connection.closeCause CloseCause.serverShutdown
-    discard <| _root_.Http2.CancellationToken.cancel connection.stopToken
-      (reason := Std.CancellationReason.shutdown)
-    pure true
-  else
-    pure false
+private def signalActiveConnectionsShutdown (server : Server) : Async Unit := do
+  for connection in ← activeConnectionSnapshot server do
+    signalConnectionShutdown connection
 
 private inductive ConnectionEvent where
   | received (chunk? : Option ByteArray)
@@ -628,13 +591,9 @@ private inductive KeepaliveEvent where
 first. Suspends cooperatively (no parked worker) and reacts to shutdown at once. -/
 private def keepaliveWait (stopToken : Std.CancellationToken) (ms : Nat) :
     Std.Async.Async KeepaliveEvent := do
-  let sleeper ← Std.Async.Selector.sleep (Std.Time.Millisecond.Offset.ofNat ms)
-  Std.Async.Selectable.one #[
-    Std.Async.Selectable.case sleeper fun _ =>
-      pure KeepaliveEvent.tick,
-    Std.Async.Selectable.case (Grpc.Internal.safeTokenSelector stopToken) fun _ =>
-      pure KeepaliveEvent.stop
-  ]
+  let deadline ← deadlineAfterMs (some ms)
+  let stop ← Grpc.Internal.selectUntil (Grpc.Internal.safeTokenSelector stopToken) deadline
+  return if stop.isSome then .stop else .tick
 
 /-- Periodically PING the peer; if an ack does not arrive within the timeout, cancel all
 active work and stop the connection. Detects peers that vanished behind NAT/LB idle
@@ -693,34 +652,30 @@ private def serveClientWithStateMutex (registry : Registry) (config : Config)
     Connection.signalCancelActiveShared stateMutex
     discard <| _root_.Http2.CancellationToken.cancel stopToken
       (reason := Std.CancellationReason.shutdown)
-  try
-    installDeadlineScheduler stateMutex
-    if config.noDelay then
-      client.noDelay
-    sendInitialSettings stateMutex (sendBytes writer)
-    keepaliveTask.set (← spawnKeepalive config (sendBytes writer)
-      stateMutex stopToken closeCause)
-    let state ← serveClientLoop registry config client writer stateMutex stopToken
-    discard <| _root_.Http2.CancellationToken.cancel stopToken
-      (reason := Std.CancellationReason.shutdown)
-    if let some task ← keepaliveTask.get then
-      try Std.Async.Async.ofAsyncTask task catch _ => pure ()
-    if let some cause ← closeCause.get then
-      sendCauseGoAway (some writer) none stateMutex cause
-    drainSocketWriter writer
-    match ← writerFailure.get with
-    | none => pure state
-    | some err => throw err
-  catch err =>
-    discard <| _root_.Http2.CancellationToken.cancel stopToken
-      (reason := Std.CancellationReason.shutdown)
-    if let some task ← keepaliveTask.get then
-      try Std.Async.Async.ofAsyncTask task catch _ => pure ()
-    -- Setup can fail before the read loop reaches its normal owned-cancel
-    -- path; retire the independently spawned deadline scheduler here too.
-    discard <| Connection.cancelActiveSharedOwned stateMutex
-    drainSocketWriter writer
-    throw err
+  let outcome ← try
+      installDeadlineScheduler stateMutex
+      if config.noDelay then client.noDelay
+      sendInitialSettings stateMutex (sendBytes writer)
+      keepaliveTask.set (← spawnKeepalive config (sendBytes writer)
+        stateMutex stopToken closeCause)
+      Except.ok <$> serveClientLoop registry config client writer stateMutex stopToken
+    catch err => pure (Except.error err)
+  discard <| _root_.Http2.CancellationToken.cancel stopToken .shutdown
+  if let some task ← keepaliveTask.get then
+    try Async.ofAsyncTask task catch _ => pure ()
+  -- Drain the writer exactly once, even on setup or late write failure.
+  let state ← try
+      match outcome with
+      | .ok state =>
+        if let some cause ← closeCause.get then sendCauseGoAway (some writer) none stateMutex cause
+        pure state
+      | .error err =>
+        -- Setup can fail before the read loop reaches its owned-cancel path.
+        discard <| Connection.cancelActiveSharedOwned stateMutex
+        throw err
+    finally drainSocketWriter writer
+  if let some err ← writerFailure.get then throw err
+  return state
 
 /-- Per-connection event loop. Runs in `Async`: while idle (waiting for bytes or the
 stop token) the loop suspends cooperatively instead of parking a worker thread, so
@@ -742,7 +697,7 @@ private partial def serveManagedClientLoop (registry : Registry) (config : Confi
   | ConnectionEvent.received (some chunk) =>
       if chunk.isEmpty then
         if Connection.isDrainedAfterOutboundGoAway (← getConnectionState stateMutex) then
-          reportCloseCause closeCause CloseCause.peerClosed
+          reportCloseCause closeCause CloseCause.serverShutdown
           getConnectionState stateMutex
         else
           serveManagedClientLoop registry config client writer stateMutex stopToken closeCause
@@ -751,7 +706,7 @@ private partial def serveManagedClientLoop (registry : Registry) (config : Confi
             registry stateMutex chunk (sendBytes writer)) with
         | .ok () =>
             if Connection.isDrainedAfterOutboundGoAway (← getConnectionState stateMutex) then
-              reportCloseCause closeCause CloseCause.peerClosed
+              reportCloseCause closeCause CloseCause.serverShutdown
               getConnectionState stateMutex
             else
               serveManagedClientLoop registry config client writer stateMutex stopToken closeCause
@@ -778,12 +733,6 @@ def acceptOne (server : Server) (registry : Registry) : Std.Async.Async Unit := 
   let client ← server.socket.accept
   serveClient registry server.config client
 
-private def waitUntilConnectionTaskRetained (retained : IO.Promise Unit) :
-    Std.Async.Async Unit := do
-  match ← Std.Async.Async.ofTask retained.result? with
-  | some () => pure ()
-  | none => throw (IO.userError "connection task owner gate was dropped")
-
 /-- Single teardown point for a managed connection: stop the helpers, tell the peer
 why the connection is ending, record that reason locally, then retire the socket.
 The GOAWAY precedes the close so the peer attributes the EOF instead of guessing. -/
@@ -806,25 +755,21 @@ private def finishManagedClient (server : Server) (id : Nat) (client : TCP.Socke
   recordClosedConnection server id cause
   sendCauseGoAway (some writer) none stateMutex cause
   unregisterActiveConnection server connection?
-  -- The GOAWAY above is queued behind every response byte already accepted for
-  -- this connection. Close and cooperatively join the sole writer before the
-  -- transport is retired, so no writer task can outlive its connection.
-  drainSocketWriter writer
-  -- A received EOF is only the peer's read-side half-close; it may still be
-  -- waiting for our FIN. Retire the local write side for every cause.
-  closeConnectionSocket client
+  -- Queue GOAWAY behind every admitted response. Drain before sending FIN,
+  -- including when the peer has half-closed its own write side.
+  retireConnection (some writer) none client
 
 private def serveManagedClient (server : Server) (registry : Registry) (id : Nat)
     (client : TCP.Socket.Client) (writer : SocketWriter)
     (stateMutex : Std.Mutex Connection.State)
     (stopToken : Std.CancellationToken) (connection? : Option ActiveConnection)
     (closeCause : IO.Ref (Option CloseCause))
-    (retained : IO.Promise Unit) : Std.Async.Async Unit := do
+    (retained : Option Unit) : Async Unit := do
   let keepaliveTask ← IO.mkRef (none : Option (Task (Except IO.Error Unit)))
   let runError? ← try
       -- The publication gate is part of the owned computation.  Even if its
       -- publisher fails, the catch below still reaches the one cleanup owner.
-      waitUntilConnectionTaskRetained retained
+      let some () := retained | throw (IO.userError "connection task owner gate was dropped")
       installDeadlineScheduler stateMutex
       if server.config.noDelay then
         client.noDelay
@@ -845,7 +790,7 @@ private def serveManagedClient (server : Server) (registry : Registry) (id : Nat
   | some err => throw err
 
 private def spawnManagedClient (server : Server) (registry : Registry)
-    (client : TCP.Socket.Client) (shutdownToken : Std.CancellationToken) : IO Unit := do
+    (client : TCP.Socket.Client) (shutdownToken : Std.CancellationToken) : Async Unit := do
   let id ← nextActiveConnectionId server
   let stateMutex ← newConnectionStateMutex registry server.config
     (Connection.initialState server.config.maxConcurrentStreams server.config.maxHeaderListSize)
@@ -859,35 +804,15 @@ private def spawnManagedClient (server : Server) (registry : Registry)
       (reason := Std.CancellationReason.shutdown)
   let connection? ← registerActiveConnection server id client stateMutex stopToken closeCause
     (some writer) tlsSession
-  let retained ← IO.Promise.new
-  let task ← try
-      Std.Async.Async.toIO <|
-        serveManagedClient server registry id client writer stateMutex stopToken connection?
-          closeCause retained
-    catch err =>
-      -- No owner was created, so this is the only synchronous cleanup case.
-      retained.resolve ()
-      let cause := CloseCause.transportError (toString err)
-      reportCloseCause closeCause cause
-      recordClosedConnection server id cause
-      discard <| _root_.Http2.CancellationToken.cancel stopToken
-        (reason := Std.CancellationReason.shutdown)
-      unregisterActiveConnection server connection?
-      Std.Async.Async.block (retireConnection (some writer) none client)
-      throw err
-  retainConnectionTask server { id := id, task := task }
+  let (retained, task) ← gatedTask <|
+    serveManagedClient server registry id client writer stateMutex stopToken connection? closeCause
+  retainConnectionTask server (.mk (← RetainedTask.new task) id)
   retained.resolve ()
   -- Registration precedes this check.  Therefore either the shutdown caller's
   -- active snapshot sees this connection, or this side observes the sticky
   -- token transition; an accepted child cannot start behind the drain fence.
   if ← shutdownToken.isCancelled then
-    match connection? with
-    | none => pure ()
-    | some connection =>
-        try sendGracefulGoAway connection catch err => do
-          reportCloseCause closeCause (CloseCause.transportError (toString err))
-          discard <| _root_.Http2.CancellationToken.cancel stopToken
-            (reason := Std.CancellationReason.shutdown)
+    if let some connection := connection? then signalConnectionShutdown connection
   pruneFinishedConnectionTasks server
 
 private inductive AcceptLoopEvent where
@@ -895,7 +820,8 @@ private inductive AcceptLoopEvent where
   | shutdown
 
 private def nextAcceptLoopEvent (server : Server) (token : Std.CancellationToken) :
-    Std.Async.Async AcceptLoopEvent :=
+    Std.Async.Async AcceptLoopEvent := do
+  if ← token.isCancelled then return .shutdown
   Std.Async.Selectable.one #[
     Std.Async.Selectable.case server.socket.acceptSelector fun client =>
       pure (AcceptLoopEvent.accepted client),
@@ -918,7 +844,7 @@ private partial def acceptLoop (server : Server) (registry : Registry)
       spawnManagedClient server registry client token
       acceptLoop server registry token
 
-partial def serveUntilShutdown (server : Server) (registry : Registry)
+def serveUntilShutdown (server : Server) (registry : Registry)
     (token : Std.CancellationToken) : Std.Async.Async Unit := do
   let activeConnections ← Std.Mutex.new #[]
   let connectionTasks ← Std.Mutex.new #[]
@@ -938,7 +864,7 @@ partial def serveUntilShutdown (server : Server) (registry : Registry)
   for connection in connections do
     discard <| _root_.Http2.CancellationToken.cancel connection.stopToken
       (reason := Std.CancellationReason.shutdown)
-  waitConnectionTasks server
+  discard <| waitConnectionTasksUntil server none
 
 def serve (registry : Registry) (config : Config := {}) : IO Server := do
   validateRegistryLimits registry
@@ -957,7 +883,7 @@ def serve (registry : Registry) (config : Config := {}) : IO Server := do
     closedConnections := some closedConnections
   }
   let task ← Std.Async.Async.toIO (acceptLoop server registry token)
-  pure { server with acceptTask := some task }
+  pure { server with acceptTask := some (← RetainedTask.new task) }
 
 /-! ## TLS
 
@@ -1058,7 +984,7 @@ private def serveTlsInboundPlaintext (registry : Registry)
       registry stateMutex plaintext (tlsServerSend session stateMutex) with
   | .ok () =>
       if Connection.isDrainedAfterOutboundGoAway (← getConnectionState stateMutex) then
-        reportTlsCloseCause session closeCause .peerClosed
+        reportTlsCloseCause session closeCause .serverShutdown
         pure false
       else
         pure true
@@ -1129,12 +1055,12 @@ private def serveManagedTlsClient (server : Server) (registry : Registry) (confi
     (stateMutex : Std.Mutex Connection.State) (stopToken : Std.CancellationToken)
     (connection? : Option ActiveConnection) (closeCause : IO.Ref (Option CloseCause))
     (tlsSession : IO.Ref (Option _root_.Http2.Tls.ServerSession))
-    (retained : IO.Promise Unit) : Std.Async.Async Unit := do
+    (retained : Option Unit) : Async Unit := do
   let finalizing ← Std.CancellationToken.new
   let writerWatchTask ← IO.mkRef (none : Option (AsyncTask Bool))
   let keepaliveTask ← IO.mkRef (none : Option (Task (Except IO.Error Unit)))
   let runError? ← try
-      waitUntilConnectionTaskRetained retained
+      let some () := retained | throw (IO.userError "connection task owner gate was dropped")
       installDeadlineScheduler stateMutex
       if config.noDelay then
         client.noDelay
@@ -1178,7 +1104,7 @@ private def serveManagedTlsClient (server : Server) (registry : Registry) (confi
 
 private def spawnManagedTlsClient (server : Server) (registry : Registry)
     (tlsConfig : TlsConfig) (client : TCP.Socket.Client)
-    (shutdownToken : Std.CancellationToken) : IO Unit := do
+    (shutdownToken : Std.CancellationToken) : Async Unit := do
   let id ← nextActiveConnectionId server
   let stateMutex ← newConnectionStateMutex registry server.config
     (Connection.initialState server.config.maxConcurrentStreams server.config.maxHeaderListSize)
@@ -1186,36 +1112,17 @@ private def spawnManagedTlsClient (server : Server) (registry : Registry)
   let closeCause ← IO.mkRef (none : Option CloseCause)
   let tlsSession ← IO.mkRef (none : Option _root_.Http2.Tls.ServerSession)
   -- Registered before the handshake runs, so `shutdown`/`wait` can see and drain a
-  -- connection that is still negotiating TLS.  `sendGracefulGoAway` is a no-op
-  -- until the HTTP/2 preface has been read, so registering this early cannot put a
-  -- frame on a socket that is not carrying HTTP/2 yet.
+  -- connection that is still negotiating TLS. Before the HTTP/2 preface,
+  -- drain wakes the owner without writing any protocol frames.
   let connection? ← registerActiveConnection server id client stateMutex stopToken closeCause
     none tlsSession
-  let retained ← IO.Promise.new
-  let task ← try
-      Std.Async.Async.toIO <|
-        serveManagedTlsClient server registry server.config tlsConfig id client stateMutex
-          stopToken connection? closeCause tlsSession retained
-    catch err =>
-      retained.resolve ()
-      let cause := CloseCause.transportError (toString err)
-      reportCloseCause closeCause cause
-      recordClosedConnection server id cause
-      discard <| _root_.Http2.CancellationToken.cancel stopToken
-        (reason := Std.CancellationReason.shutdown)
-      unregisterActiveConnection server connection?
-      Std.Async.Async.block (retireConnection none (← tlsSession.get) client)
-      throw err
-  retainConnectionTask server { id := id, task := task }
+  let (retained, task) ← gatedTask <|
+    serveManagedTlsClient server registry server.config tlsConfig id client stateMutex
+      stopToken connection? closeCause tlsSession
+  retainConnectionTask server (.mk (← RetainedTask.new task) id)
   retained.resolve ()
   if ← shutdownToken.isCancelled then
-    match connection? with
-    | none => pure ()
-    | some connection =>
-        try sendGracefulGoAway connection catch err => do
-          reportCloseCause closeCause (CloseCause.transportError (toString err))
-          discard <| _root_.Http2.CancellationToken.cancel stopToken
-            (reason := Std.CancellationReason.shutdown)
+    if let some connection := connection? then signalConnectionShutdown connection
   pruneFinishedConnectionTasks server
 
 private partial def acceptTlsLoop (server : Server) (registry : Registry)
@@ -1242,7 +1149,7 @@ private def startTlsListener (server : Server) (registry : Registry) (tlsConfig 
     closedConnections := some closedConnections
   }
   let task ← Std.Async.Async.toIO (acceptTlsLoop server registry tlsConfig token)
-  pure { server with acceptTask := some task }
+  pure { server with acceptTask := some (← RetainedTask.new task) }
 
 /-- Bind, then accept connections and serve gRPC over TLS 1.3 on each. -/
 def serveTls (registry : Registry) (tlsConfig : TlsConfig) (config : Config := {}) : IO Server := do
@@ -1253,7 +1160,8 @@ def serveTls (registry : Registry) (tlsConfig : TlsConfig) (config : Config := {
   validateRegistryLimits registry
   startTlsListener (← bind config) registry tlsConfig
 
-def shutdown (server : Server) : IO Unit := do
+/-- Stop accepting and begin graceful drain without blocking a worker. -/
+def shutdownAsync (server : Server) : Async Unit := do
   match server.shutdownToken with
   | none => signalActiveConnectionsShutdown server
   | some token => do
@@ -1264,6 +1172,9 @@ def shutdown (server : Server) : IO Unit := do
       else
         pure ()
 
+def shutdown (server : Server) : IO Unit :=
+  (shutdownAsync server).block
+
 private def forceStopActiveConnections (server : Server) : IO Unit := do
   let connections ← activeConnectionSnapshot server
   for connection in connections do
@@ -1272,82 +1183,51 @@ private def forceStopActiveConnections (server : Server) : IO Unit := do
     discard <| _root_.Http2.CancellationToken.cancel connection.stopToken
       (reason := Std.CancellationReason.shutdown)
 
-private partial def waitActiveConnectionsDrained (server : Server)
-    (remainingMs : Option Nat) : IO Bool := do
-  let connections ← activeConnectionSnapshot server
-  if connections.isEmpty then
-    pure true
-  else
-    match remainingMs with
-    | some 0 => pure false
-    | _ =>
-        for connection in connections do
-          discard <| stopDrainedConnection connection
-        IO.sleep 1
-        waitActiveConnectionsDrained server (remainingMs.map (· - 1))
+private def waitAcceptUntil (server : Server) (deadline : Option MonoInstantNs) :
+    Async Bool :=
+  match server.acceptTask with
+  | none => pure true
+  | some owner => owner.waitUntil deadline
 
-/-- Wait for the accept loop and active connections to finish.
-
-After shutdown, `drainTimeoutMs` bounds graceful HTTP/2 drain. At its deadline
-the stop tokens wake the exact retained connection owners, which get a further
-bounded window to run their single dispatch-cancellation, record/unregister,
-and transport-retirement path. `wait` never performs a duplicate detached
-retirement, never calls `Task.get` on a live owner, and never cancels the owner
-that retains nested handler handles. If a handler, user stream-cancel callback,
-or transport primitive still cannot settle, `wait` throws while leaving its
-owner visibly retained in `connectionTasks`; pass `none` only for an
-intentionally unbounded drain. Before shutdown, `wait` remains intentionally
-unbounded because it is the serving process's blocking join. -/
-def wait (server : Server) (drainTimeoutMs : Option Nat := some 30000) : IO Unit := do
-  let shutdownAtEntry ← match server.shutdownToken with
-    | none => pure false
-    | some token => token.isCancelled
-  -- Calling `wait` on a live serving process intentionally remains the main
-  -- blocking entry point. Once shutdown is already requested, however, even
-  -- closing publication is observed with a finite bound.
-  let acceptFinished ← match server.acceptTask with
-    | none => pure true
-    | some task =>
-        if shutdownAtEntry then
-          waitTaskFinishedWithin task ownerCleanupTimeoutMs
-        else
-          match task.get with
-          | _ => pure true
-  let acceptError? ← match server.acceptTask with
-    | some task =>
-        if acceptFinished then
-          match task.get with
-          | .ok () => pure none
-          | .error err => pure (some err)
-        else
-          IO.cancel task
-          pure none
-    | none => pure none
-  -- An accept may have won its selector concurrently with shutdown.  Joining
-  -- the accept owner closes publication, and this second signal covers every
-  -- connection registered by that final accepted event before drain begins.
-  let shutdown ← match server.shutdownToken with
-    | none => pure false
-    | some token => token.isCancelled
-  if shutdown && acceptFinished then
-    signalActiveConnectionsShutdown server
-  let drained ← if acceptFinished then
-      waitActiveConnectionsDrained server drainTimeoutMs
-    else
-      pure false
-  unless drained do
-    forceStopActiveConnections server
-  let ownersFinished ← waitConnectionTasksWithin server ownerCleanupTimeoutMs
-  let activeFinished := (← activeConnectionSnapshot server).isEmpty
+/-- A live serving process can wait indefinitely for shutdown or accept
+failure. After shutdown, one absolute grace budget covers both publication
+and drain. A separate finite bound covers forced cleanup of all exact
+owners. Never cancel the task retaining nested application handles. -/
+def waitAsync (server : Server) (drainTimeoutMs : Option Nat := some 30000) :
+    Async Unit := do
+  if let some owner := server.acceptTask then
+    match server.shutdownToken with
+    | none => discard <| owner.waitUntil none
+    | some token =>
+      unless ← token.isCancelled do
+        Selectable.one #[
+          .case owner.selector pure,
+          .case (Grpc.Internal.safeTokenSelector token) pure ]
+  let grace ← deadlineAfterMs drainTimeoutMs
+  let published ← waitAcceptUntil server grace
+  let drained ← if published then do
+      -- An accept may have raced shutdown. Joining the accept loop closes
+      -- publication before the final snapshot and drain observation.
+      signalActiveConnectionsShutdown server
+      server.activeChanged.waitUntil
+        (do return (← activeConnectionSnapshot server).isEmpty) grace
+    else pure false
+  let cleanup ← deadlineAfterMs (some ownerCleanupTimeoutMs)
+  unless drained do forceStopActiveConnections server
+  let acceptFinished ← if published then pure true else waitAcceptUntil server cleanup
+  -- Force any final connection published while we were joining acceptance.
+  unless published do forceStopActiveConnections server
+  let ownersFinished ← waitConnectionTasksUntil server cleanup
   unless acceptFinished do
     throw (IO.userError "server accept owner did not stop within its shutdown bound")
-  unless ownersFinished && activeFinished do
-    -- The unfinished handles stay in the server registries: the failure is
-    -- bounded and observable, never converted into detached cleanup.
+  unless ownersFinished && (← activeConnectionSnapshot server).isEmpty do
     throw (IO.userError "server connection owner did not retire within its shutdown bound")
-  match acceptError? with
-  | none => pure ()
-  | some err => throw err
+  if let some owner := server.acceptTask then
+    if let .error err ← Async.ofTask owner.task then throw err
+
+/-- Synchronous serving boundary. Pass none for an unbounded grace period. -/
+def wait (server : Server) (drainTimeoutMs : Option Nat := some 30000) : IO Unit :=
+  (waitAsync server drainTimeoutMs).block
 
 def isShutdown (server : Server) : IO Bool := do
   match server.shutdownToken with
@@ -1361,9 +1241,9 @@ serving process can poll this and fail instead. -/
 def acceptFailure? (server : Server) : IO (Option IO.Error) := do
   match server.acceptTask with
   | none => pure none
-  | some task =>
-      if ← IO.hasFinished task then
-        match task.get with
+  | some owner =>
+      if ← IO.hasFinished owner.task then
+        match owner.task.get with
         | .ok () => pure none
         | .error err => pure (some err)
       else

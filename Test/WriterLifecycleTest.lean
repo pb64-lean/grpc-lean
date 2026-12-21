@@ -60,7 +60,51 @@ private def actualClient (overflow : Bool) : IO Unit := do
   finishFixture connection peer
   try peer.shutdown.block catch _ => pure ()
 
+/-- Failure before either background task is released must roll back
+through the cooperative close path and deliver EOF to the accepted peer. -/
+private def testOpeningRollback : IO Unit := do
+  let listener ← TCP.Socket.Server.mk
+  listener.bind (Grpc.Server.loopback 0)
+  listener.listen 1
+  let accepted ← Async.toIO listener.accept
+  let opening ← Async.toIO <| Grpc.Client.connectAsync {
+    address := ← listener.getSockName, writerLimits := { maxBytes := 1 } }
+  let peer ← accepted.block
+  check (← (Grpc.Internal.waitTaskWithin opening 2000).block) "preface rollback stalled"
+  let .error err := opening.get | throw (IO.userError "preface exceeded writer capacity")
+  check ((toString err).contains "capacity exceeded") "rollback lost admission error"
+  let eof ← (peer.recv? 64).toIO
+  check (← (Grpc.Internal.waitTaskWithin eof 2000).block) "rollback left peer waiting for EOF"
+  check (← eof.block).isNone "rollback emitted a partial preface"
+  try peer.shutdown.block catch _ => pure ()
+
+/-- Exercise a channel closing after admission is still possible in the
+budget. The just-registered acknowledgement and charge both need rollback. -/
+private def testClosedAdmission : IO Unit := do
+  let listener ← TCP.Socket.Server.mk
+  listener.bind (Grpc.Server.loopback 0)
+  listener.listen 1
+  let accepted ← Async.toIO listener.accept
+  let connection ← (Grpc.Client.connectAsync { address := ← listener.getSockName }).block
+  let peer ← accepted.block
+  try
+    let some _ ← (peer.recv? 4096).block | throw (IO.userError "preface missing")
+    discard <| connection.outbound.close.toBaseIO
+    let .error err ← Grpc.Client.TestSupport.enqueueAcknowledged connection ⟨#[1]⟩
+      | throw (IO.userError "admission to closed writer succeeded")
+    check (err.messageD.contains "writer is closed") "unexpected channel close error"
+    check ((← Grpc.Client.TestSupport.pendingAcknowledgements connection) == 0)
+      "closed channel retained an acknowledgement"
+    (Grpc.Client.close connection).block
+    let stats ← connection.writerBudget.snapshot
+    check (stats.items == 0 && stats.bytes == 0) "closed admission leaked writer budget"
+  finally
+    (Grpc.Client.close connection).block
+    try peer.shutdown.block catch _ => pure ()
+
 def main : IO Unit := do
+  testOpeningRollback
+  testClosedAdmission
   for limits in #[({ maxBytes := 0 } : _root_.Http2.WriterLimits), { maxItems := 0 }] do
     let rejected ← try discard <| Grpc.Client.connect { writerLimits := limits }; pure false
       catch error => pure ((toString error).contains "writer bounds must be positive")

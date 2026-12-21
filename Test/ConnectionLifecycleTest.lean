@@ -288,6 +288,120 @@ def testPlaintextClientWriterFailureWakesReader : IO Unit := do
   Std.Async.Async.block (Client.close connection)
   try (peer.shutdown).block catch _ => pure ()
 
+/-- Deliberately supply a rendezvous channel without a reader. A budget
+reservation cannot turn a failed channel admission into a blocking send. -/
+private def testUnavailableWriter : IO Unit := do
+  let failures ← IO.mkRef 0
+  let writer : Grpc.Http2.Server.SocketWriter := {
+    outbound := ← Std.CloseableChannel.new (some 0)
+    task := Task.pure (.ok ())
+    budget := ← _root_.Http2.WriterBudget.create {}
+    stopToken := ← Std.CancellationToken.new
+    onError := fun _ => failures.modify (· + 1) }
+  let send ← IO.asTask <| Grpc.Http2.Server.sendBytes writer ⟨#[1, 2, 3]⟩
+  try
+    expect (← (Grpc.Internal.waitTaskWithin send observeTimeoutMs).block)
+      "server writer waited for channel capacity"
+    expect (!send.get.isOk && (← failures.get) == 1)
+      "failed admission did not report one transport failure"
+    let stats ← writer.budget.snapshot
+    expect (stats.items == 0 && stats.bytes == 0 && stats.peakItems == 1)
+      "failed channel admission leaked a writer reservation"
+  finally discard <| writer.outbound.close.toBaseIO
+
+/-- Leave a writer position unresolved across the GOAWAY transition.
+The drain callback can re-enter the connection and must run exactly once,
+after emission and after releasing the last reservation. -/
+private def testWriterDrainWake : IO Unit := do
+  let previous : IO.Promise (Except Status Unit) ← IO.Promise.new
+  let initial := Grpc.Http2.Connection.initialState
+  let state ← Std.Mutex.new { initial with writerTail := previous.result? }
+  let (protocol, frame) ← expectStatusOk (_root_.Http2.Connection.beginGoAway initial.protocol)
+  let order ← IO.mkRef (#[] : Array String)
+  let wake : BaseIO Unit := do
+    let snapshot ← state.atomically get
+    if snapshot.onDrain.isNone && Grpc.Http2.Connection.isDrainedAfterOutboundGoAway snapshot then
+      order.modify (·.push "drained")
+  let emitted (_ : Array _root_.Http2.Frame) : IO Unit := order.modify (·.push "emitted")
+  let start ← IO.asTask <| Std.Async.Async.toIO <|
+    Grpc.Http2.Connection.commitFramesAsync state emitted do
+      modify fun s => { s with protocol, onDrain := some wake }
+      return .ok #[frame]
+  try
+    let some pending ← awaitTaskWithin start observeTimeoutMs
+      | throw (IO.userError "writer admission blocked its caller")
+    expect (!(← IO.hasFinished pending)) "writer ignored the previous FIFO position"
+    expectEq (← state.atomically get).pendingWrites 1 "GOAWAY failed to reserve admission"
+    expect (← order.get).isEmpty "reader stopped before the last writer reached the FIFO"
+    previous.resolve (.ok ())
+    let some result ← awaitTaskWithin pending observeTimeoutMs
+      | throw (IO.userError "writer drain wake re-entered a locked connection")
+    discard <| expectStatusOk result
+    discard <| expectStatusOk (← (Grpc.Http2.Connection.commitFramesAsync state emitted
+      (pure (.ok #[]))).block)
+    expectEq (← order.get) #["emitted", "drained"] "writer drain notification order"
+  finally previous.resolve (.ok ())
+
+/-- A silent peer sends nothing after GOAWAY. Only release of the final
+application or retirement owner can wake the reader. No server wait, peer
+close or extra WINDOW_UPDATE is allowed to drive the shutdown. -/
+private def testSilentPeerDrain (reset : Bool) : IO Unit := do
+  let method : MethodName := { service := "grpc.test.Drain", method := "Echo" }
+  let started ← IO.mkRef false
+  let release ← IO.Promise.new
+  let registry ← IO.ofExcept <| Registry.empty.registerUnary method fun _ => do
+    started.set true
+    GrpcM.awaitPromise release
+    return { data := "done".toUTF8 }
+  let server ← Grpc.Server.serve registry { address := Grpc.Server.loopback 0 }
+  let peer ← connectRaw server
+  try
+    let metadata := _root_.Http2.Headers.empty
+      |>.insert ":method" "POST" |>.insert ":scheme" "http"
+      |>.insert ":authority" "localhost" |>.insert ":path" method.path
+      |>.insert "content-type" "application/grpc" |>.insert "te" "trailers"
+    let (headers, _) ← expectStatusOk <| _root_.Http2.Hpack.encodeHeaderBlock {} metadata
+    let data ← expectStatusOk <| Message.encode { data := .empty }
+    let frame := fun (frameType : _root_.Http2.FrameType) (flags : UInt8) (payload : ByteArray) =>
+      ({ header := { length := payload.size, streamId := 1, frameType, flags }, payload } :
+        _root_.Http2.Frame)
+    let wire ← expectStatusOk <| _root_.Http2.Frame.encodeBatch #[
+      frame .headers _root_.Http2.FrameFlag.endHeaders headers,
+      frame .data _root_.Http2.FrameFlag.endStream data]
+    (peer.send (_root_.Http2.connectionPreface ++ (← clientSettingsWire false) ++ wire)).block
+    waitUntil "silent peer handler did not start" observeTimeoutMs started.get
+    let [active] := (← Grpc.Http2.Server.activeConnectionSnapshot server).toList
+      | throw (IO.userError "missing drain connection")
+    if reset then
+      let rst ← expectStatusOk <| _root_.Http2.RstStream.frame 1 .cancel
+      (peer.send (← expectStatusOk (_root_.Http2.Frame.encode rst))).block
+      waitUntil "reset did not transfer ownership" observeTimeoutMs do
+        return (← active.stateMutex.atomically get).retiringCalls.size == 1
+    (Grpc.Server.shutdownAsync server).block
+    let first ← readFramesUntil peer {} hasGoAway "no graceful GOAWAY"
+    let [owner] := (← Grpc.Http2.Server.connectionTaskSnapshot server).toList
+      | throw (IO.userError "missing drain owner")
+    expect (!(← active.stopToken.isCancelled)) "GOAWAY skipped outstanding owner"
+    release.resolve ()
+    let deadline ← Grpc.Internal.deadlineAfterMs (some observeTimeoutMs)
+    expect (← (owner.waitUntil deadline).block) "silent peer kept drained reader asleep"
+    unless reset do
+      let response ← readFramesUntil peer first (fun frames => frames.any fun f =>
+        f.header.streamId == 1 && f.header.frameType == .headers &&
+          _root_.Http2.FrameFlag.has f.header.flags _root_.Http2.FrameFlag.endStream)
+        "reader stopped before admitting the final trailers"
+      let expected ← expectStatusOk <| Message.encode { data := "done".toUTF8 }
+      expect (response.frames.any fun f => f.header.frameType == .data && f.payload == expected)
+        "final response was lost while draining"
+    expectPeerClosed peer "reader did not retire the silent peer"
+    expect ((← closeCauses server).any fun cause => match cause with
+      | .serverShutdown => true | _ => false) "incorrect graceful close cause"
+  finally
+    release.resolve ()
+    try peer.shutdown.block catch _ => pure ()
+    (Grpc.Server.shutdownAsync server).block
+    (Grpc.Server.waitAsync server (some 0)).block
+
 def cooperativeResponseWait (ctx : RequestContext) (started : IO.Ref Bool) : GrpcM (Option ByteArray) := do
   started.set true
   throw (← ctx.waitCancelled).toStatus
@@ -436,6 +550,28 @@ def tlsIdentity : IO Grpc.Http2.Server.TlsConfig := do
   let certificateDer ← IO.FS.readBinFile "Test/Fixtures/Tls/server_cert.der"
   let signingKey ← IO.FS.readBinFile "Test/Fixtures/Tls/server_key.raw"
   pure { certificateChain := #[certificateDer], signingKey := signingKey }
+
+/-- A TLS handshake can succeed before the outer writer rejects the
+HTTP/2 preface. Initialization must cooperatively retire the adopted
+session, preserve the admission error and wake the server's TLS reader. -/
+private def testTlsOpeningRollback : IO Unit := do
+  let server ← Grpc.Server.serveTls Registry.empty (← tlsIdentity)
+    { address := Grpc.Server.loopback 0 }
+  try
+    let opening ← Std.Async.Async.toIO <| Client.connectTlsAsync {
+      address := server.localAddress, writerLimits := { maxBytes := 1 } } {
+      serverName := some "localhost"
+      trustAnchorsPEM := some (← IO.FS.readFile "Test/Fixtures/Tls/server_cert.pem") }
+    expect (← (Grpc.Internal.waitTaskWithin opening observeTimeoutMs).block)
+      "TLS opening rollback did not finish"
+    let .error err := opening.get | throw (IO.userError "TLS preface exceeded outer budget")
+    expect ((toString err).contains "gRPC writer queue capacity exceeded")
+      s!"TLS opening lost the initial writer failure: {err}"
+    waitUntil "TLS opening rollback left the peer waiting" observeTimeoutMs do
+      return !(← closeCauses server).isEmpty && (← activeConnectionCount server) == 0
+  finally
+    (Grpc.Server.shutdownAsync server).block
+    (Grpc.Server.waitAsync server (some 0)).block
 
 /-- Legacy credentials must fail validation before the listener is published. -/
 private def testTlsInvalidLegacyIdentity : IO Unit := do
@@ -1268,10 +1404,16 @@ public def main : IO Unit := do
   testAcceptLoopIsObservable
   IO.println "  plaintext writer failure"
   testPlaintextClientWriterFailureWakesReader
+  IO.println "  graceful drain wakes blocked readers and respects writer reservations"
+  testUnavailableWriter
+  testWriterDrainWake
+  for reset in [false, true] do testSilentPeerDrain reset
   IO.println "  cooperative nested cancellation ownership"
   testShutdownOwnsCooperativeStreamCancellation
   IO.println "  TLS legacy credential validation"
   testTlsInvalidLegacyIdentity
+  IO.println "  TLS initialization rollback"
+  testTlsOpeningRollback
   IO.println "  TLS client rejects close_notify with server Finished"
   testTlsRejectsClosedHandshake
   IO.println "  TLS protocol error"

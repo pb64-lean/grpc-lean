@@ -33,10 +33,9 @@ The call API (`start` / `Call.send` / `Call.recv?` / `Call.closeSend` /
 wrappers) is in the `Async` monad: when a call must wait (for send-window credit,
 an inbound message, or terminal state) it awaits a `Std.Notify` signal that the
 reader fires on every state change, suspending cooperatively and returning its
-worker to the pool rather than parking a thread. This lets thousands of calls be
-in flight concurrently (e.g. via `Async.concurrentlyAll`) on a small pool; drive
-one to completion synchronously with `Async.block`. Connection setup (`connect` /
-`connectTls`) stays in `IO`; `close` is cooperative `Async` like the call API.
+worker to the pool. Connection setup, rollback and retirement are cooperative
+in `connectAsync`, `connectTlsAsync` and `close`. The synchronous `connect` and
+`connectTls` wrappers are available at an `IO` boundary.
 
 Flow control is handled in both directions: sends wait for server window credit,
 and received data is credited back at the stream level only as the application
@@ -305,9 +304,7 @@ private def enqueueBytes (connection : Connection) (bytes : ByteArray) : IO Unit
     match ← reserveWriterBytes connection bytes.size with
     | .error error => discard <| poisonWriter connection error
     | .ok () =>
-      match ← (Std.CloseableChannel.Sync.send connection.outbound { bytes }).toBaseIO with
-      | .ok () => pure ()
-      | .error _ =>
+      unless ← connection.outbound.trySend { bytes } do
         connection.writerBudget.release bytes.size
         discard <| poisonWriter connection (IO.userError "gRPC connection writer is closed")
 
@@ -319,8 +316,8 @@ private def enqueueFrames (connection : Connection)
     | .error _ => pure ()
 
 /-- Enqueue bytes in FIFO order and return the exact writer completion ticket.
-The synchronous channel operation performs bounded queue admission; the
-ticket is resolved after the plaintext socket write or inner TLS record write. -/
+The budget is charged before nonblocking admission. The ticket resolves
+after the plaintext socket write or inner TLS record write. -/
 private def enqueueBytesAcknowledged (connection : Connection) (bytes : ByteArray) :
     IO (Except Status OutboundTicket) := do
   let completion : IO.Promise (Except IO.Error Unit) ← IO.Promise.new
@@ -336,16 +333,11 @@ private def enqueueBytesAcknowledged (connection : Connection) (bytes : ByteArra
       | .error error =>
         connection.writerBudget.release bytes.size
         return .error (Status.ofIOError error)
-    let admitted ← (Std.CloseableChannel.Sync.send connection.outbound {
-      bytes := bytes,
-      completion := some id
-    }).toBaseIO
-    match admitted with
-    | .ok () => pure (.ok { completion, id := some id })
-    | .error _ =>
-        connection.writerBudget.release bytes.size
-        let error ← poisonWriter connection (IO.userError "connection writer is closed")
-        pure (.error (Status.ofIOError error))
+    if ← connection.outbound.trySend { bytes, completion := some id } then
+      return .ok { completion, id := some id }
+    connection.writerBudget.release bytes.size
+    let error ← poisonWriter connection (IO.userError "connection writer is closed")
+    return .error (Status.ofIOError error)
 
 private def awaitOutboundTicket (ticket : OutboundTicket) : Async (Except Status Unit) := do
   match ← Async.ofTask ticket.completion.result? with
@@ -630,25 +622,9 @@ private def handleProtocolEvent (maxReceiveMessageSize : Nat) (state : ConnState
 
 private def closeFlushTimeoutMs : Nat := 200
 
-private def waitTaskWithin (task : AsyncTask α) (timeoutMs : Nat) : Async Bool := do
-  let mut finished ← IO.hasFinished task
-  for _ in [0:timeoutMs] do
-    if finished then break
-    Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 1)
-    finished ← IO.hasFinished task
-  pure finished
-
-private def retireFinishedTask (task : AsyncTask α) : Async Unit := do
-  if ← IO.hasFinished task then
-    try discard <| Async.ofAsyncTask task catch _ => pure ()
-
-private def retireTaskWithin (task : AsyncTask α) (timeoutMs : Nat) : Async Unit := do
-  unless ← waitTaskWithin task timeoutMs do IO.cancel task
-  retireFinishedTask task
-
 private def shutdownSocket (socket : TCP.Socket.Client) : Async Unit := do
   try
-    retireTaskWithin (← Async.toIO socket.shutdown) closeFlushTimeoutMs
+    Grpc.Internal.retireTaskWithin (← Async.toIO socket.shutdown) closeFlushTimeoutMs
   catch _ =>
     pure ()
 
@@ -831,7 +807,7 @@ private partial def writerLoop (connection : Connection) : Async Unit := do
         failQueuedOutboundWrites connection first
 
 private def awaitBackgroundTask (task : AsyncTask Unit) : Async Unit := do
-  retireTaskWithin task closeFlushTimeoutMs
+  Grpc.Internal.retireTaskWithin task closeFlushTimeoutMs
 
 private def joinBackgroundTasks (connection : Connection) : Async Unit := do
   let background ← connection.background.get
@@ -933,13 +909,18 @@ private partial def readerLoop (connection : Connection)
       else
         requestTransportRetirement connection
 
+/-- Publish both exact handles before a reader can see EOF, process TLS
+leftovers, or request retirement. The opening preface is already queued. -/
 private def startBackgroundTasks (connection : Connection)
-    (initialInbound : ByteArray := ByteArray.empty) : IO Unit := do
+    (initialInbound : ByteArray := ByteArray.empty) : BaseIO Unit := do
   let pending? := if initialInbound.isEmpty then none else some initialInbound
-  let reader ← Async.toIO (readerLoop connection pending?)
-  connection.background.set { reader := some reader }
-  let writer ← Async.toIO (writerLoop connection)
+  let (readGate, reader) ← Grpc.Internal.gatedTask (α := Unit) fun _ =>
+    readerLoop connection pending?
+  let (writeGate, writer) ← Grpc.Internal.gatedTask (α := Unit) fun _ =>
+    writerLoop connection
   connection.background.set { writer := some writer, reader := some reader }
+  writeGate.resolve ()
+  readGate.resolve ()
 
 private def clientOpening (config : Config) : IO
     (_root_.Http2.Connection.State × ByteArray) := do
@@ -960,7 +941,7 @@ private def initializeConnection
     (protocol : _root_.Http2.Connection.State) (prefaceWire : ByteArray)
     (tls : Option _root_.Http2.Tls.ClientSession := none)
     (initialInbound : ByteArray := ByteArray.empty) :
-    IO Connection := do
+    Async Connection := do
   let connection : Connection := {
     socket := socket,
     config := config,
@@ -998,7 +979,7 @@ private def initializeConnection
     startBackgroundTasks connection initialInbound
     pure connection
   catch error =>
-    Async.block (closeConnection connection)
+    closeConnection connection
     throw error
 
 private def openingCancelled (cancellation? : Option Std.CancellationToken) : BaseIO Bool :=
@@ -1025,20 +1006,18 @@ def connectAsync (config : Config := {})
   try
     socket.connect config.address
     if ← openingCancelled cancellation? then
-      shutdownSocket socket
       throw (openingCancelledError "HTTP/2 connection opening")
     socket.noDelay
-    let connection ← initializeConnection socket config protocol prefaceWire
-    if ← openingCancelled cancellation? then
-      closeConnection connection
-      throw (openingCancelledError "HTTP/2 connection opening")
-    pure connection
   catch error =>
-    -- Once `connect` has returned or thrown, there is no pending receive owned
-    -- by this adapter. Shut down every socket that was not transferred into a
-    -- successfully returned `Connection`; finalization then releases its handle.
     shutdownSocket socket
     throw error
+  -- After adoption, rollback belongs to the same close owner as reader
+  -- failure. Never issue a second native shutdown from the opening path.
+  let connection ← initializeConnection socket config protocol prefaceWire
+  if ← openingCancelled cancellation? then
+    closeConnection connection
+    throw (openingCancelledError "HTTP/2 connection opening")
+  pure connection
 
 /-- Synchronous compatibility wrapper for `connectAsync`. -/
 def connect (config : Config := {}) : IO Connection :=

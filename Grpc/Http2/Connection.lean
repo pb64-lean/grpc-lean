@@ -4,7 +4,6 @@ public import Std.Sync.Mutex
 public import Http2.Connection
 public import Grpc.Http2.Grpc
 public import Grpc.CallLifecycle
-import Std.Async.Timer
 import Std.Data.HashMap
 
 public section
@@ -14,7 +13,7 @@ namespace Http2
 namespace Connection
 
 open Std.Async
-open Grpc.Internal (OneShot)
+open Grpc.Internal (OneShot gatedTask)
 
 private def ofHttp2 {α} (result : Except _root_.Http2.Error α) : Except Status α :=
   match result with
@@ -91,15 +90,8 @@ private def loop (scheduler : DeadlineScheduler) : Async Unit := do
       let state ← get
       pure (state.failed, state.scheduled, state.wake)
     if failed then return
-    match deadline? with
-    | none => wake.wait
-    | some deadline =>
-        let delay := deadline.remainingAt (← MonoInstantNs.now)
-        if delay.nanos == 0 then
-          expireDue scheduler
-        else
-          let timer ← Selector.sleep (Std.Time.Millisecond.Offset.ofNat delay.timerChunkMs)
-          Selectable.one #[.case wake.selector pure, .case timer pure]
+    if (← Grpc.Internal.selectUntil wake.selector deadline?).isNone then
+      expireDue scheduler
 
 def new : BaseIO DeadlineScheduler := do
   let state ← Std.Mutex.new ({ wake := ← OneShot.new } : DeadlineSchedulerState)
@@ -454,6 +446,9 @@ structure State where
   protocol transition that generated it is committed. -/
   writerTail : Task (Option (Except Status Unit)) := Task.pure (some (.ok ()))
   pendingWrites : Nat := 0
+  /-- Installed with graceful GOAWAY. The final draining transition takes
+  this callback under the mutex and wakes the socket reader after unlock. -/
+  onDrain : Option (BaseIO Unit) := none
   /-- Connection-wide retained DATA budget, normally one configured maximum
   response message plus its gRPC prefix. -/
   maxPendingResponseBytes : Nat := maxPendingOutboundBytes
@@ -505,6 +500,22 @@ def isDrainedAfterOutboundGoAway (state : State) : Bool :=
         && state.callOwnerCount == 0
         && state.pendingResponses.isEmpty
         && state.pendingWrites == 0
+
+/-- Check for drain at the same point that releases or transfers ownership.
+A batch always reserves its writer position before this check, so GOAWAY
+and the final response enter the FIFO before the reader can stop. -/
+@[inline] private def withDrainCheck [Monad m] [MonadLiftT BaseIO m]
+    [MonadLiftT (ST IO.RealWorld) m] [MonadFinally m]
+    (mutex : Std.Mutex State) (transition : Std.AtomicT State m α) : m α := do
+  let (result, wake?) ← mutex.atomically do
+    let result ← transition
+    let state ← get
+    if state.onDrain.isSome && isDrainedAfterOutboundGoAway state then
+      set { state with onDrain := none }
+      return (result, state.onDrain)
+    return (result, none)
+  if let some wake := wake? then wake
+  return result
 
 private def findStream? (streams : Array StreamState) (streamId : Nat) : Option StreamState :=
   streams.find? (fun stream => stream.streamId == streamId)
@@ -669,7 +680,7 @@ private def commitWithFrames {ε α : Type} (stateMutex : Std.Mutex State)
     (emit : Array _root_.Http2.Frame → IO Unit) (frames : α → Array _root_.Http2.Frame)
     (commit : Std.AtomicT State IO (Except ε α)) (afterCommit : α → IO Unit := fun _ => pure ()) :
     Async (Except ε (α × Except Status Unit)) := do
-  let prepared ← stateMutex.atomically (m := IO) do
+  let prepared ← withDrainCheck (m := IO) stateMutex do
     match ← commit with
     | .error error => pure (Except.error error)
     | .ok value =>
@@ -694,7 +705,7 @@ private def commitWithFrames {ε α : Type} (stateMutex : Std.Mutex State)
               pure (.ok ())
             catch err =>
               pure (.error (Status.ofIOError err))
-      stateMutex.atomically do
+      withDrainCheck (m := IO) stateMutex do
         modify fun state =>
           let state := { state with pendingWrites := state.pendingWrites - 1 }
           match outcome with
@@ -859,17 +870,6 @@ private def replaceRetiring (state : State) (dispatch : ActiveDispatch) : State 
 private def retiring? (state : State) (ticket : CallLifecycle.Ticket) : Option RetiringCall :=
   state.retiringCalls.find? (·.dispatch.call.ticket == ticket)
 
-/-- Construct the exact handle before publishing either kind of owner.
-The dormant continuation and its gate are allocated in BaseIO. There is no
-throwing spawn between removing the previous owner and publishing the new
-one. The runtime cannot enter the Async operation until the gate is released
-outside the mutex. A dropped gate also runs the continuation with none. -/
-private def gatedTask [Nonempty α] (run : Option α → Async Unit) :
-    BaseIO (IO.Promise α × AsyncTask Unit) := do
-  let gate ← IO.Promise.new
-  let task ← BaseIO.bindTask gate.result? fun value => (run value).toBaseIO
-  return (gate, task)
-
 private def emitExpiry (mutex : Std.Mutex State) (emit : Emit) (dispatch : ActiveDispatch) :
     Async Unit := do
   let call := dispatch.call
@@ -894,7 +894,7 @@ private def retireCall (mutex : Std.Mutex State) (emit : Emit) (dispatch : Activ
   joinTask dispatch.task
   -- Authorization and handlers can install a stream after the initial take.
   call.cancelStreams
-  mutex.atomically (m := IO) do
+  withDrainCheck (m := IO) mutex do
     let state ← get
     let some current := retiring? state call.ticket | return
     -- If emission itself failed before settlement, revoke its remaining
@@ -965,7 +965,7 @@ def cancelActiveSharedOwned (mutex : Std.Mutex State)
     joinTask retiring.task
     -- Retain the exact application handle independently of helper success.
     joinTask retiring.dispatch.task
-  mutex.atomically do
+  withDrainCheck (m := IO) mutex do
     modify fun s => { s with
       deadlineScheduler := none, streams := #[],
       activeRequestStreams := #[], pendingResponses := #[] }
@@ -1527,8 +1527,7 @@ private def executeCall (mutex : Std.Mutex State) (emit : Emit) (call : Call)
     if let .error _ ← (runInvocation mutex emit call invocation).runCatching then
       discard <| abortCall mutex emit call.ticket
 
-/-- The sole logical call task. No handler supervisor, task cancellation,
-per-receive timer or IO.wait is needed. Admission and cleanup belong to the
+/-- The sole logical call task. Admission and cleanup belong to the
 same task unless an external fence has already taken ownership. -/
 private def runCall (mutex : Std.Mutex State) (emit : Emit) (call : Call)
     (ctx : Authorization.Context) (preflight : Headers.RequestPreflight)
@@ -1547,7 +1546,7 @@ private def runCall (mutex : Std.Mutex State) (emit : Emit) (call : Call)
       let owns ← mutex.atomically (m := IO) do
         return (active? (← get) call.ticket).any (·.lifecycle.phase.sealed)
       if owns then call.cancelStreams
-    mutex.atomically (m := IO) do
+    withDrainCheck (m := IO) mutex do
       let state ← get
       if let some dispatch := active? state call.ticket then
         let (_, action) := advance dispatch (← MonoInstantNs.now) .returned
@@ -1603,7 +1602,7 @@ private def startCall (mutex : Std.Mutex State) (emit : Emit)
   | .refused => return ← sendControl mutex emit #[.reset id .refusedStream]
   | .reserved => pure ()
   let decision := (registry.authorizePure? entry request).map selectHandler
-  let publish : BaseIO StartResult := mutex.atomically do
+  let publish : BaseIO StartResult := withDrainCheck mutex do
     modify fun state => { state with startingCalls := state.startingCalls - 1 }
     let state ← get
     if state.closing || protocolStreamClosed state id then return .closed
