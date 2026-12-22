@@ -1,3 +1,4 @@
+import CommonUtils.Bytes.Endian
 import ConformanceProto.conformance
 import ConformanceProto.test_messages_proto3
 
@@ -48,16 +49,10 @@ private partial def readExact (input : IO.FS.Stream) (count : Nat)
     return none
   readExact input count (acc ++ chunk)
 
-private def decodeLength (bytes : ByteArray) : Nat :=
-  bytes[0]!.toNat + bytes[1]!.toNat * 256 + bytes[2]!.toNat * 65536 + bytes[3]!.toNat * 16777216
-
-private def encodeLength (length : Nat) : ByteArray :=
-  ByteArray.mk #[UInt8.ofNat length, UInt8.ofNat (length / 256), UInt8.ofNat (length / 65536),
-    UInt8.ofNat (length / 16777216)]
-
 partial def serve (input output : IO.FS.Stream) : IO Unit := do
   let some header ← readExact input 4 | return
-  let some body ← readExact input (decodeLength header)
+  let some length := CommonUtils.Bytes.getUInt32LE? header | return
+  let some body ← readExact input length.toNat
     | throw (IO.userError "conformance request ended early")
   let response :=
     match ConformanceRequest.decode body with
@@ -66,7 +61,7 @@ partial def serve (input output : IO.FS.Stream) : IO Unit := do
   let encoded ← match response.encode with
     | .ok bytes => pure bytes
     | .error err => throw (IO.userError s!"unencodable response: {err}")
-  output.write (encodeLength encoded.size)
+  output.write (CommonUtils.Bytes.putUInt32LE encoded.size.toUInt32)
   output.write encoded
   output.flush
   serve input output

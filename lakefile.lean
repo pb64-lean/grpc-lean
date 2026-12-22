@@ -17,6 +17,8 @@ Use Bazel for validation:
 package «rules-lean-grpc» where
   leanOptions := #[⟨`experimental.module, true⟩]
 
+require «lean-common-utils» from git
+  "https://github.com/pb64-lean/lean-common-utils.git" @ "1127e3438dcabe2920224714008a75466d5ea123"
 require «tls13-lean» from git
   "https://github.com/pb64-lean/tls13-lean.git" @
   "025ec49c68e3a6ef5f1745d3e3e52258b44a54c7"

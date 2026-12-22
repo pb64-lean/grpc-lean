@@ -289,6 +289,18 @@ def testMetadata : IO Unit := do
     (Grpc.Metadata.getBinaryAll duplicateMetadata "trace-bin")
   expectEq duplicateBinary #[bytes [1, 2], bytes [3, 4]]
     "binary metadata should preserve duplicate header values"
+  expectEq (Base64.encodeBytes (bytes [251, 255])) "+/8=" "standard padded base64 alphabet"
+  for value in ["Zg", "Zg=", "Zg==", "Zh", "Zh=="] do
+    expectEq (← expectExceptOk (Base64.decodeBytes value)) "f".toUTF8
+      s!"base64 padding and unused bits in {value}"
+  for (value, expected) in [
+      ("!AAAA", "base64 length is invalid"),
+      ("Z g=", "invalid base64 character"),
+      ("Zg=A", "invalid base64 padding"),
+      ("Zg==AA", "base64 padding before end"),
+      ("!g==AA", "invalid base64 character")] do
+    let .error err := Base64.decodeBytes value | throw (IO.userError s!"accepted base64 {value}")
+    expectEq err expected s!"base64 error for {value}"
 
 def testFraming : IO Unit := do
   let first : Message := { data := bytes [1, 2, 3] }
@@ -310,6 +322,12 @@ def testFraming : IO Unit := do
   expectEq state2.messages.size 1 "second fragmented chunk should emit second message"
   expectEq state2.messages[0]!.data second.data "fragmented second payload should match"
   expectEq state2.buffered.size 0 "final fragmented state should have empty buffer"
+  let partialHeader ← expectStatusOk (Message.decodeChunk {} (bytes [2, 0, 0, 0]))
+  let badFlag ← expectStatusError (Message.decodeChunk partialHeader (bytes [0]))
+  expectEq badFlag (Status.internal "invalid gRPC compression flag 2")
+    "flag validation should wait for a complete length prefix"
+  let tooLarge ← expectStatusError (Message.decodeChunkWithLimit (some 255) {} (bytes [0, 0, 0, 1, 0]))
+  expectEq tooLarge.code Code.resourceExhausted "check the big-endian length before reading the payload"
 
 def requestHeadersForPath (path : String) : _root_.Http2.Headers :=
   _root_.Http2.Headers.empty
@@ -473,6 +491,14 @@ def testProtocol : IO Unit := do
   let parsedEscapedTrailers ← expectStatusOk (Headers.statusFromTrailers escapedTrailers)
   expectEq parsedEscapedTrailers (Status.error .internal "line 1\n100% failed")
     "grpc-message parser should percent-decode trailer values"
+  expectEq (Percent.encode "a +é") "a %2B%C3%A9" "grpc-message should escape UTF-8 and keep spaces"
+  expectEq (← expectExceptOk (Percent.decode "%c3%a9+")) "é+" "lowercase escapes and literal plus"
+  for (value, expected) in [
+      ("%z0", "invalid percent escape"),
+      ("%z", "truncated percent escape"),
+      ("%FF", "percent-decoded grpc-message is not valid UTF-8")] do
+    let .error err := Percent.decode value | throw (IO.userError s!"accepted grpc-message {value}")
+    expectEq err expected s!"grpc-message error for {value}"
   let missingGrpcStatus ← expectStatusError (Headers.statusFromTrailers _root_.Http2.Headers.empty)
   expectEq missingGrpcStatus.code Code.unknown "missing grpc-status trailer should reject"
   let invalidGrpcStatus ← expectStatusError

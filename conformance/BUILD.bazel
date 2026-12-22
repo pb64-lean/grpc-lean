@@ -79,6 +79,7 @@ lean_binary(
     deps = [
         ":conformance_lean_proto",
         ":test_messages_proto3_lean_proto",
+        "@lean_common_utils//lean/CommonUtils/Bytes:endian",
     ],
 )
 

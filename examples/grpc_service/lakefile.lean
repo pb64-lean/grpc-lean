@@ -16,7 +16,7 @@ Populate generated sources first:
 package «grpc-service» where
   leanOptions := #[⟨`experimental.module, true⟩]
 
--- Inherit the runtime, its protobuf libraries and the exact HTTP/2 and TLS pins.
+-- Inherit the runtime, protobuf libraries and pinned dependencies.
 require «rules-lean-grpc» from "../.."
 
 @[default_target]

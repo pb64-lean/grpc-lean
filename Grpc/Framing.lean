@@ -1,7 +1,7 @@
 module
 
 public import Grpc.Status
-import Http2.Bytes
+import CommonUtils.Bytes.Endian
 import Zlib.Gzip
 
 public section
@@ -41,22 +41,10 @@ def maxWireLength : Nat := 4294967295
 /-- Length of the per-message wire prefix: 1 compressed-flag byte + 4 length bytes. -/
 @[expose] def prefixLength : Nat := 5
 
-private def uint32BE (n : Nat) : ByteArray :=
-  ByteArray.mk #[
-    UInt8.ofNat ((n / 16777216) % 256),
-    UInt8.ofNat ((n / 65536) % 256),
-    UInt8.ofNat ((n / 256) % 256),
-    UInt8.ofNat (n % 256)]
-
-private def readUInt32BE (bytes : ByteArray) (offset : Nat) : Nat :=
-  bytes[offset]!.toNat * 16777216
-    + bytes[offset + 1]!.toNat * 65536
-    + bytes[offset + 2]!.toNat * 256
-    + bytes[offset + 3]!.toNat
+open CommonUtils.Bytes
 
 private theorem append_eq (a b : ByteArray) : a.append b = a ++ b := rfl
 
-/- The former compositional encoder remains the logical definition. -/
 private def encodeReference (message : Message) : Except Status ByteArray :=
   let len := message.data.size
   if len > maxWireLength then
@@ -64,19 +52,9 @@ private def encodeReference (message : Message) : Except Status ByteArray :=
   else
     .ok <| ByteArray.empty
       |>.push message.compressed.toUInt8
-      |>.append (uint32BE len)
+      |>.append (putUInt32BE len.toUInt32)
       |>.append message.data
 
-/- Append a 32-bit big-endian length directly to an owned destination. -/
-private def appendUInt32BE (out : ByteArray) (n : Nat) : ByteArray :=
-  out
-    |>.push (UInt8.ofNat ((n / 16777216) % 256))
-    |>.push (UInt8.ofNat ((n / 65536) % 256))
-    |>.push (UInt8.ofNat ((n / 256) % 256))
-    |>.push (UInt8.ofNat (n % 256))
-
-/- The production encoder allocates the exact final wire buffer, writes the
-five-byte prefix into it, and copies the payload once. -/
 private def encodeCandidate (message : Message) : Except Status ByteArray :=
   let len := message.data.size
   if len > maxWireLength then
@@ -84,19 +62,7 @@ private def encodeCandidate (message : Message) : Except Status ByteArray :=
   else
     let out := ByteArray.emptyWithCapacity (prefixLength + len)
     let out := out.push message.compressed.toUInt8
-    .ok ((appendUInt32BE out len).append message.data)
-
-private theorem appendUInt32BE_append_left (pre out : ByteArray) (n : Nat) :
-    appendUInt32BE (pre ++ out) n = pre ++ appendUInt32BE out n := by
-  simp only [appendUInt32BE]
-  rw [_root_.Http2.Bytes.append_push, _root_.Http2.Bytes.append_push,
-    _root_.Http2.Bytes.append_push, _root_.Http2.Bytes.append_push]
-
-private theorem appendUInt32BE_eq_append (out : ByteArray) (n : Nat) :
-    appendUInt32BE out n = out ++ uint32BE n := by
-  have h := appendUInt32BE_append_left out ByteArray.empty n
-  rw [ByteArray.append_empty] at h
-  simpa only [show appendUInt32BE ByteArray.empty n = uint32BE n from rfl] using h
+    .ok ((appendUInt32BE out len.toUInt32).append message.data)
 
 private theorem emptyWithCapacity_eq_empty (capacity : Nat) :
     ByteArray.emptyWithCapacity capacity = ByteArray.empty := by
@@ -108,12 +74,11 @@ private theorem encodeCandidate_eq_reference (message : Message) :
   split
   next => rfl
   next =>
-    rw [emptyWithCapacity_eq_empty, appendUInt32BE_eq_append]
+    rw [emptyWithCapacity_eq_empty, appendUInt32BE_eq]
     simp only [append_eq]
 
-/-- Encode one length-prefixed gRPC message. The proof-facing definition keeps
-the former compositional encoder; generated code writes the exact wire bytes
-into one final buffer. -/
+/-- Encode one length-prefixed message. Generated code writes the prefix
+and payload into a single preallocated buffer. -/
 @[implemented_by encodeCandidate]
 def encode (message : Message) : Except Status ByteArray :=
   encodeReference message
@@ -146,22 +111,22 @@ private def checkDataSize (maxDataSize? : Option Nat) (len : Nat) : Except Statu
 when more bytes are needed, otherwise the message and the residual bytes. -/
 private def parseFrame? (maxDataSize? : Option Nat) (buffered : ByteArray) :
     Except Status (Option (Message × ByteArray)) :=
-  if buffered.size < 5 then
-    .ok none
-  else
+  match getUInt32BE? buffered 1 with
+  | none => .ok none
+  | some len =>
     match CompressionFlag.ofUInt8? buffered[0]! with
     | none => .error (Status.internal s!"invalid gRPC compression flag {buffered[0]!.toNat}")
     | some flag =>
-        match checkDataSize maxDataSize? (readUInt32BE buffered 1) with
+        match checkDataSize maxDataSize? len.toNat with
         | .error status => .error status
         | .ok () =>
-            if buffered.size < 5 + readUInt32BE buffered 1 then
+            if buffered.size < 5 + len.toNat then
               .ok none
             else
               .ok (some ({
                 compressed := flag,
-                data := buffered.extract 5 (5 + readUInt32BE buffered 1)
-              }, buffered.extract (5 + readUInt32BE buffered 1) buffered.size))
+                data := buffered.extract 5 (5 + len.toNat)
+              }, buffered.extract (5 + len.toNat) buffered.size))
 
 private theorem parseFrame?_rest_size {maxDataSize? : Option Nat} {buffered : ByteArray}
     {message : Message} {rest : ByteArray}
@@ -170,7 +135,7 @@ private theorem parseFrame?_rest_size {maxDataSize? : Option Nat} {buffered : By
   unfold parseFrame? at h
   split at h
   next => cases h
-  next h5 =>
+  next =>
     split at h
     next => cases h
     next =>
@@ -237,7 +202,8 @@ private theorem map_ok {α β : Type} (f : α -> β) (v : α) :
 
 private theorem encode_ok {x : Message} {bs : ByteArray} (h : encode x = .ok bs) :
     x.data.size ≤ maxWireLength
-      ∧ bs = ByteArray.empty.push x.compressed.toUInt8 ++ uint32BE x.data.size ++ x.data := by
+      ∧ bs = ByteArray.empty.push x.compressed.toUInt8
+        ++ putUInt32BE x.data.size.toUInt32 ++ x.data := by
   simp only [encode, encodeReference] at h
   split at h
   next => cases h
@@ -256,49 +222,6 @@ private theorem get!_encodeFlag (f : UInt8) (u data rest : ByteArray) :
     ByteArray.getElem_append_left h2, ByteArray.getElem_append_left h1,
     ByteArray.getElem_append_left (by omega)]
   rfl
-
-private theorem get!_encodePrefix (f : UInt8) (u data rest : ByteArray) {i j : Nat}
-    (hij : i = 1 + j) (hj : j < u.size) :
-    (ByteArray.empty.push f ++ u ++ data ++ rest)[i]! = u[j] := by
-  subst hij
-  have hp : (ByteArray.empty.push f).size = 1 := rfl
-  have h1 : 1 + j < (ByteArray.empty.push f ++ u).size := by
-    simp only [ByteArray.size_append, hp]; omega
-  have h2 : 1 + j < (ByteArray.empty.push f ++ u ++ data).size := by
-    simp only [ByteArray.size_append, hp]; omega
-  have h3 : 1 + j < (ByteArray.empty.push f ++ u ++ data ++ rest).size := by
-    simp only [ByteArray.size_append, hp]; omega
-  rw [getElem!_pos (ByteArray.empty.push f ++ u ++ data ++ rest) (1 + j) h3,
-    ByteArray.getElem_append_left h2, ByteArray.getElem_append_left h1,
-    ByteArray.getElem_append_right (by omega)]
-  simp only [hp, Nat.add_sub_cancel_left]
-
-private theorem uint32BE_getElem_zero (n : Nat) {h : 0 < (uint32BE n).size} :
-    (uint32BE n)[0] = UInt8.ofNat ((n / 16777216) % 256) := rfl
-
-private theorem uint32BE_getElem_one (n : Nat) {h : 1 < (uint32BE n).size} :
-    (uint32BE n)[1] = UInt8.ofNat ((n / 65536) % 256) := rfl
-
-private theorem uint32BE_getElem_two (n : Nat) {h : 2 < (uint32BE n).size} :
-    (uint32BE n)[2] = UInt8.ofNat ((n / 256) % 256) := rfl
-
-private theorem uint32BE_getElem_three (n : Nat) {h : 3 < (uint32BE n).size} :
-    (uint32BE n)[3] = UInt8.ofNat (n % 256) := rfl
-
-private theorem readUInt32BE_encode (f : UInt8) (len : Nat) (hlen : len ≤ maxWireLength)
-    (data rest : ByteArray) :
-    readUInt32BE (ByteArray.empty.push f ++ uint32BE len ++ data ++ rest) 1 = len := by
-  have hu : (uint32BE len).size = 4 := rfl
-  unfold readUInt32BE
-  rw [get!_encodePrefix f (uint32BE len) data rest (i := 1) (j := 0) rfl (by omega),
-    get!_encodePrefix f (uint32BE len) data rest (i := 1 + 1) (j := 1) rfl (by omega),
-    get!_encodePrefix f (uint32BE len) data rest (i := 1 + 2) (j := 2) rfl (by omega),
-    get!_encodePrefix f (uint32BE len) data rest (i := 1 + 3) (j := 3) rfl (by omega)]
-  rw [uint32BE_getElem_zero, uint32BE_getElem_one, uint32BE_getElem_two,
-    uint32BE_getElem_three]
-  simp only [UInt8.toNat_ofNat', Nat.reducePow]
-  simp only [maxWireLength] at hlen
-  omega
 
 private theorem checkDataSize_le {maxDataSize? : Option Nat} {len : Nat}
     (hlim : ∀ maxDataSize, maxDataSize? = some maxDataSize -> len ≤ maxDataSize) :
@@ -325,46 +248,41 @@ private theorem parseFrame?_encode {x : Message} {bs : ByteArray}
     (rest : ByteArray) :
     parseFrame? maxDataSize? (bs ++ rest) = .ok (some (x, rest)) := by
   obtain ⟨hlen, rfl⟩ := encode_ok henc
-  have hp : (ByteArray.empty.push x.compressed.toUInt8).size = 1 := rfl
-  have hu : (uint32BE x.data.size).size = 4 := rfl
-  have hsz : (ByteArray.empty.push x.compressed.toUInt8 ++ uint32BE x.data.size
-      ++ x.data ++ rest).size = 5 + x.data.size + rest.size := by
-    simp only [ByteArray.size_append, hp, hu]
-  have hA : (ByteArray.empty.push x.compressed.toUInt8 ++ uint32BE x.data.size
-      ++ x.data).size = 5 + x.data.size := by
-    simp only [ByteArray.size_append, hp, hu]
-  have hflag := get!_encodeFlag x.compressed.toUInt8 (uint32BE x.data.size) x.data rest
-  have hread := readUInt32BE_encode x.compressed.toUInt8 x.data.size hlen x.data rest
-  have hdata : (ByteArray.empty.push x.compressed.toUInt8 ++ uint32BE x.data.size
-      ++ x.data ++ rest).extract 5 (5 + x.data.size) = x.data := by
-    rw [ByteArray.extract_append, hA]
+  let flag := ByteArray.empty.push x.compressed.toUInt8
+  let header := flag ++ putUInt32BE x.data.size.toUInt32
+  have hp : header.size = 5 := by simp [header, flag]
+  have hsz : (header ++ x.data ++ rest).size = 5 + x.data.size + rest.size := by
+    simp only [ByteArray.size_append, hp]
+  have hflag := get!_encodeFlag x.compressed.toUInt8 (putUInt32BE x.data.size.toUInt32)
+    x.data rest
+  have hread : getUInt32BE? (header ++ x.data ++ rest) 1 = some x.data.size.toUInt32 := by
+    rw [ByteArray.append_assoc]
+    exact getUInt32BE?_append_putUInt32BE flag x.data.size.toUInt32 (x.data ++ rest)
+  have hlen' : x.data.size.toUInt32.toNat = x.data.size :=
+    UInt32.toNat_ofNat_of_lt' (Nat.lt_succ_of_le hlen)
+  have hdata : (header ++ x.data ++ rest).extract 5 (5 + x.data.size) = x.data := by
+    rw [ByteArray.extract_append, ByteArray.size_append, hp]
     rw [show (5 : Nat) - (5 + x.data.size) = 0 from by omega, Nat.sub_self]
     rw [show rest.extract 0 0 = ByteArray.empty from by simp, ByteArray.append_empty]
-    exact ByteArray.extract_append_eq_right
-      (by simp only [ByteArray.size_append, hp, hu])
-      (by simp only [ByteArray.size_append, hp, hu])
-  have hrest : (ByteArray.empty.push x.compressed.toUInt8 ++ uint32BE x.data.size
-      ++ x.data ++ rest).extract (5 + x.data.size)
-        (ByteArray.empty.push x.compressed.toUInt8 ++ uint32BE x.data.size
-          ++ x.data ++ rest).size = rest := by
-    rw [hsz]
-    exact ByteArray.extract_append_eq_right hA.symm (by rw [hA])
+    exact ByteArray.extract_append_eq_right hp.symm (by rw [hp])
+  have hrest : (header ++ x.data ++ rest).extract (5 + x.data.size)
+      (header ++ x.data ++ rest).size = rest := by
+    exact ByteArray.extract_append_eq_right (by rw [ByteArray.size_append, hp])
+      (by rw [ByteArray.size_append])
   unfold parseFrame?
-  rw [if_neg (by omega)]
-  rw [hflag, CompressionFlag.ofUInt8?_toUInt8]
-  simp only [hread, hchk]
-  rw [if_neg (by omega)]
+  rw [hread, hflag, CompressionFlag.ofUInt8?_toUInt8]
+  simp only [hlen', hchk]
+  rw [ite_eq_right (by rw [hsz]; omega)]
   rw [hdata, hrest]
 
-private theorem parseFrame?_checkDataSize {maxDataSize? : Option Nat} {buffered : ByteArray}
+private theorem parseFrame?_size_le {maxDataSize : Nat} {buffered : ByteArray}
     {message : Message} {rest : ByteArray}
-    (h : parseFrame? maxDataSize? buffered = .ok (some (message, rest))) :
-    checkDataSize maxDataSize? (readUInt32BE buffered 1) = .ok ()
-      ∧ message.data = buffered.extract 5 (5 + readUInt32BE buffered 1) := by
+    (h : parseFrame? (some maxDataSize) buffered = .ok (some (message, rest))) :
+    message.data.size ≤ maxDataSize := by
   unfold parseFrame? at h
   split at h
   next => cases h
-  next h5 =>
+  next =>
     split at h
     next => cases h
     next =>
@@ -375,17 +293,9 @@ private theorem parseFrame?_checkDataSize {maxDataSize? : Option Nat} {buffered 
         next => cases h
         next =>
           cases h
-          exact ⟨hchk, rfl⟩
-
-private theorem parseFrame?_size_le {maxDataSize : Nat} {buffered : ByteArray}
-    {message : Message} {rest : ByteArray}
-    (h : parseFrame? (some maxDataSize) buffered = .ok (some (message, rest))) :
-    message.data.size ≤ maxDataSize := by
-  obtain ⟨hchk, hdata⟩ := parseFrame?_checkDataSize h
-  have hle := checkDataSize_ok hchk
-  rw [hdata]
-  simp only [ByteArray.size_extract]
-  omega
+          have hle := checkDataSize_ok hchk
+          simp only [ByteArray.size_extract]
+          omega
 
 /-- Non-dependent one-step unfolding of `parseBuffered`. -/
 private theorem parseBuffered_step (maxDataSize? : Option Nat) (buffered : ByteArray)
@@ -553,7 +463,7 @@ private theorem parseFrame?_conserves {maxDataSize? : Option Nat} {buffered : By
   unfold parseFrame? at h
   split at h
   next => cases h
-  next h5 =>
+  next =>
     split at h
     next => cases h
     next =>

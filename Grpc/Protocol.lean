@@ -3,6 +3,8 @@ module
 import all Init.Data.String.Legacy
 import all Init.Data.String.Slice
 import all Init.Data.String.TakeDrop
+import CommonUtils.Codecs.Hex
+import CommonUtils.Codecs.Percent
 
 public import Std.Async.Timer
 public import Grpc.Internal.StreamPipe
@@ -687,34 +689,17 @@ structure ServerStreamingResponse where
 
 namespace Percent
 
-private def hexDigit (n : Nat) : Char :=
-  if n < 10 then
-    Char.ofNat ('0'.toNat + n)
-  else
-    Char.ofNat ('A'.toNat + (n - 10))
-
-private def fromHex? (c : Char) : Option Nat :=
-  if '0' <= c && c <= '9' then
-    some (c.toNat - '0'.toNat)
-  else if 'A' <= c && c <= 'F' then
-    some (10 + c.toNat - 'A'.toNat)
-  else if 'a' <= c && c <= 'f' then
-    some (10 + c.toNat - 'a'.toNat)
-  else
-    none
+open CommonUtils.Codecs
 
 private def unreserved (byte : UInt8) : Bool :=
-  let n := byte.toNat
-  (0x30 <= n && n <= 0x39)
-    || (0x41 <= n && n <= 0x5a)
-    || (0x61 <= n && n <= 0x7a)
-    || n == 0x2d || n == 0x2e || n == 0x5f || n == 0x7e || n == 0x20
+  -- grpc-message also leaves spaces literal.
+  byte == 0x20 || CommonUtils.Codecs.Percent.Internal.unescaped .rfc3986 byte
 
 private def encodeByte (byte : UInt8) : List Char :=
   if unreserved byte then
     [Char.ofNat byte.toNat]
   else
-    ['%', hexDigit (byte.toNat / 16), hexDigit (byte.toNat % 16)]
+    ['%', Hex.digitUpper (byte.toNat / 16), Hex.digitUpper (byte.toNat % 16)]
 
 private def encodeFrom (bytes : ByteArray) (i : Nat) : List Char :=
   if h : i < bytes.size then
@@ -731,8 +716,8 @@ private def decodeLoop (chars : List Char) (out : ByteArray) : Except String Byt
   match chars with
   | [] => .ok out
   | '%' :: a :: b :: rest =>
-      match fromHex? a, fromHex? b with
-      | some hi, some lo => decodeLoop rest (out.push (UInt8.ofNat (hi * 16 + lo)))
+      match Hex.nibbleVal? a, Hex.nibbleVal? b with
+      | some hi, some lo => decodeLoop rest (out.push (UInt8.ofNat (16 * hi + lo)))
       | _, _ => .error "invalid percent escape"
   | '%' :: _ => .error "truncated percent escape"
   | c :: rest => decodeLoop rest (out.push c.toUInt8)
@@ -767,9 +752,6 @@ private theorem char_ne_percent_unreserved {byte : UInt8} (h : unreserved byte =
   simp only [UInt8.ofNat_toNat] at this
   exact this h
 
-private theorem fromHex?_hexDigit {n : Nat} (h : n < 16) : fromHex? (hexDigit n) = some n :=
-  (by decide : ∀ i : Fin 16, fromHex? (hexDigit i.val) = some i.val) ⟨n, h⟩
-
 private theorem decodeLoop_cons_ne {c : Char} (hc : c ≠ '%') (l : List Char) (out : ByteArray) :
     decodeLoop (c :: l) out = decodeLoop l (out.push c.toUInt8) := by
   rw [decodeLoop.eq_def]
@@ -781,20 +763,14 @@ private theorem decodeLoop_encodeFrom (bytes : ByteArray) (i : Nat) :
   next i h ih =>
     intro out
     have hlt := UInt8.toNat_lt bytes[i]
+    rw [encodeByte]
     by_cases hu : unreserved bytes[i] = true
-    · rw [show encodeByte bytes[i] = [Char.ofNat bytes[i].toNat] from by
-        rw [encodeByte, if_pos hu]]
-      rw [List.singleton_append, decodeLoop_cons_ne (char_ne_percent_unreserved hu),
+    · rw [ite_eq_left hu, List.singleton_append, decodeLoop_cons_ne (char_ne_percent_unreserved hu),
         toUInt8_char_unreserved hu, ih, push_extract_step h]
-    · rw [show encodeByte bytes[i]
-          = '%' :: hexDigit (bytes[i].toNat / 16) :: hexDigit (bytes[i].toNat % 16) :: [] from by
-        rw [encodeByte, if_neg hu]]
-      simp only [List.cons_append, List.nil_append, decodeLoop,
-        fromHex?_hexDigit (show bytes[i].toNat / 16 < 16 by omega),
-        fromHex?_hexDigit (show bytes[i].toNat % 16 < 16 by omega)]
-      rw [show UInt8.ofNat (bytes[i].toNat / 16 * 16 + bytes[i].toNat % 16) = bytes[i] from by
-        rw [show bytes[i].toNat / 16 * 16 + bytes[i].toNat % 16 = bytes[i].toNat from by omega,
-          UInt8.ofNat_toNat]]
+    · simp only [ite_eq_right hu, List.cons_append, List.nil_append, decodeLoop,
+        Hex.nibbleVal?_digitUpper (show bytes[i].toNat / 16 < 16 by omega),
+        Hex.nibbleVal?_digitUpper (show bytes[i].toNat % 16 < 16 by omega),
+        Nat.div_add_mod, UInt8.ofNat_toNat]
       rw [ih, push_extract_step h]
   next i h =>
     intro out

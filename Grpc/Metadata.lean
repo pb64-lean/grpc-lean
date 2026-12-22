@@ -1,12 +1,11 @@
 module
 
+import CommonUtils.Codecs.Base64
 public import Http2.Bytes
 public import Grpc.Status
 public import Http2.Header
 
 public section
-
-open _root_.Http2.Bytes
 
 namespace Grpc
 
@@ -75,344 +74,82 @@ end Ascii
 
 namespace Base64
 
-private def alphabet : Array UInt8 :=
-  #[
-    65, 66, 67, 68, 69, 70, 71, 72,
-    73, 74, 75, 76, 77, 78, 79, 80,
-    81, 82, 83, 84, 85, 86, 87, 88,
-    89, 90, 97, 98, 99, 100, 101, 102,
-    103, 104, 105, 106, 107, 108, 109, 110,
-    111, 112, 113, 114, 115, 116, 117, 118,
-    119, 120, 121, 122, 48, 49, 50, 51,
-    52, 53, 54, 55, 56, 57, 43, 47
-  ]
-
-private def alphabetByte (i : Nat) : UInt8 :=
-  alphabet[i]!
-
-private def alphabetChar (i : Nat) : Char :=
-  Char.ofNat (alphabetByte i).toNat
-
-private def decodeChar? (c : Char) : Option Nat :=
-  if 'A' <= c && c <= 'Z' then
-    some (c.toNat - 'A'.toNat)
-  else if 'a' <= c && c <= 'z' then
-    some (26 + (c.toNat - 'a'.toNat))
-  else if '0' <= c && c <= '9' then
-    some (52 + (c.toNat - '0'.toNat))
-  else if c == '+' then
-    some 62
-  else if c == '/' then
-    some 63
-  else
-    none
-
-private def encodeLoop (bytes : ByteArray) (i : Nat) : List Char :=
-  if h : i < bytes.size then
-    if h1 : i + 1 < bytes.size then
-      if h2 : i + 2 < bytes.size then
-        alphabetChar (bytes[i].toNat / 4)
-          :: alphabetChar (((bytes[i].toNat % 4) * 16) + (bytes[i + 1].toNat / 16))
-          :: alphabetChar (((bytes[i + 1].toNat % 16) * 4) + (bytes[i + 2].toNat / 64))
-          :: alphabetChar (bytes[i + 2].toNat % 64)
-          :: encodeLoop bytes (i + 3)
-      else
-        [alphabetChar (bytes[i].toNat / 4),
-          alphabetChar (((bytes[i].toNat % 4) * 16) + (bytes[i + 1].toNat / 16)),
-          alphabetChar ((bytes[i + 1].toNat % 16) * 4), '=']
-    else
-      [alphabetChar (bytes[i].toNat / 4), alphabetChar ((bytes[i].toNat % 4) * 16), '=', '=']
-  else
-    []
-  termination_by bytes.size - i
-  decreasing_by omega
+open CommonUtils.Codecs.Base64
 
 def encodeBytes (bytes : ByteArray) : String :=
-  String.ofList (encodeLoop bytes 0)
-
-private def dropLeadingPadding : List Char -> List Char
-  | '=' :: rest => dropLeadingPadding rest
-  | chars => chars
+  encodeStd bytes
 
 def encodeBytesUnpadded (bytes : ByteArray) : String :=
-  String.ofList ((dropLeadingPadding (encodeBytes bytes).toList.reverse).reverse)
+  encodeStdUnpadded bytes
 
-private def decodeQuad (a b : Nat) (c d : Option Nat) : ByteArray :=
-  let byte0 := UInt8.ofNat ((a * 4) + (b / 16))
-  match c with
-  | none => ByteArray.empty.push byte0
-  | some c =>
-      let byte1 := UInt8.ofNat (((b % 16) * 16) + (c / 4))
-      match d with
-      | none => ByteArray.empty.push byte0 |>.push byte1
-      | some d =>
-          let byte2 := UInt8.ofNat (((c % 4) * 64) + d)
-          ByteArray.empty.push byte0 |>.push byte1 |>.push byte2
-
-private def decodeLoop (chars : List Char) (out : ByteArray) : Except String ByteArray :=
-  match chars with
-  | [] => .ok out
+-- Preserve the first gRPC diagnostic for inputs rejected by the shared decoder.
+private def decodeError : List Char → String
   | a :: b :: c :: d :: rest =>
-      match decodeChar? a, decodeChar? b with
-      | some va, some vb =>
-          let vc? := if c == '=' then none else decodeChar? c
-          let vd? := if d == '=' then none else decodeChar? d
-          if c == '=' && d != '=' then
-            .error "invalid base64 padding"
-          else if c != '=' && vc?.isNone then
-            .error "invalid base64 character"
-          else if d != '=' && vd?.isNone then
-            .error "invalid base64 character"
-          else if (c == '=' || d == '=') && !rest.isEmpty then
-            .error "base64 padding before end"
-          else
-            decodeLoop rest (out ++ decodeQuad va vb vc? vd?)
-      | _, _ => .error "invalid base64 character"
-  | _ => .error "base64 length is not a multiple of 4"
+    if Internal.value .std a ≥ 64 || Internal.value .std b ≥ 64 then
+      "invalid base64 character"
+    else if c == '=' && d != '=' then
+      "invalid base64 padding"
+    else if (c != '=' && Internal.value .std c ≥ 64) || (d != '=' && Internal.value .std d ≥ 64) then
+      "invalid base64 character"
+    else if d == '=' then
+      "base64 padding before end"
+    else
+      decodeError rest
+  | _ => "invalid base64 character"
 
-private def paddedInput (value : String) : Except String String :=
-  match value.toList.length % 4 with
-  | 0 => .ok value
-  | 2 => .ok (value ++ "==")
-  | 3 => .ok (value ++ "=")
-  | _ => .error "base64 length is invalid"
+def decodeBytes (value : String) : Except String ByteArray :=
+  if value.length % 4 = 1 then
+    .error "base64 length is invalid"
+  else
+    let decoded := decodeStdPermissive? value <|> do
+      -- A single missing pad in a two-pad suffix is also accepted.
+      guard (value.length % 4 == 3 && value.endsWith "=")
+      decodeStdPermissive? (value.push '=')
+    match decoded with
+    | some bytes => .ok bytes
+    | none => .error (decodeError value.toList)
 
-def decodeBytes (value : String) : Except String ByteArray := do
-  let value ← paddedInput value
-  decodeLoop value.toList ByteArray.empty
-
-/-!
-### Codec laws
-
-`decodeBytes_encodeBytes` and `decodeBytes_encodeBytesUnpadded`: base64
-decoding inverts both the padded and the unpadded encoder, so `-bin`
-metadata values survive a wire roundtrip.
--/
-
-set_option maxRecDepth 8192 in
-private theorem decodeChar?_alphabetChar {n : Nat} (h : n < 64) :
-    decodeChar? (alphabetChar n) = some n :=
-  (by decide : ∀ i : Fin 64, decodeChar? (alphabetChar i.val) = some i.val) ⟨n, h⟩
-
-set_option maxRecDepth 8192 in
-private theorem alphabetChar_beq_pad {n : Nat} (h : n < 64) :
-    (alphabetChar n == '=') = false :=
-  (by decide : ∀ i : Fin 64, (alphabetChar i.val == '=') = false) ⟨n, h⟩
-
-private theorem alphabetChar_ne_pad {n : Nat} (h : n < 64) : alphabetChar n ≠ '=' := by
-  have := alphabetChar_beq_pad h
-  simpa using this
-
-private theorem ofNat_toNat_of_eq {x : UInt8} {n : Nat} (h : n = x.toNat) :
-    UInt8.ofNat n = x := by
-  rw [h, UInt8.ofNat_toNat]
-
-/-- Three decoded bytes moved from the accumulator into the residual slice. -/
-private theorem push3_extract_step {bytes : ByteArray} {i : Nat} (h2 : i + 2 < bytes.size)
-    (out : ByteArray) :
-    ((out.push bytes[i]).push bytes[i + 1]).push bytes[i + 2]
-        ++ bytes.extract (i + 3) bytes.size
-      = out ++ bytes.extract i bytes.size := by
-  have h1 : i + 1 < bytes.size := by omega
-  have h : i < bytes.size := by omega
-  rw [show i + 3 = i + 2 + 1 from by omega, push_extract_step h2,
-    show i + 2 = i + 1 + 1 from by omega, push_extract_step h1, push_extract_step h]
-
-/-- Base64 decoding recovers every byte an encoding pass emitted, appended to
-whatever the accumulator already held. -/
-private theorem decodeLoop_encodeLoop (bytes : ByteArray) (i : Nat) :
-    ∀ out, decodeLoop (encodeLoop bytes i) out = .ok (out ++ bytes.extract i bytes.size) := by
-  fun_induction encodeLoop bytes i
-  next i h h1 h2 ih =>
-    intro out
-    have b0 : bytes[i].toNat < 256 := UInt8.toNat_lt bytes[i]
-    have b1 : bytes[i + 1].toNat < 256 := UInt8.toNat_lt bytes[i + 1]
-    have b2 : bytes[i + 2].toNat < 256 := UInt8.toNat_lt bytes[i + 2]
-    rw [decodeLoop]
-    simp only [decodeChar?_alphabetChar (show bytes[i].toNat / 4 < 64 by omega),
-      decodeChar?_alphabetChar
-        (show bytes[i].toNat % 4 * 16 + bytes[i + 1].toNat / 16 < 64 by omega),
-      decodeChar?_alphabetChar
-        (show bytes[i + 1].toNat % 16 * 4 + bytes[i + 2].toNat / 64 < 64 by omega),
-      decodeChar?_alphabetChar (show bytes[i + 2].toNat % 64 < 64 by omega),
-      alphabetChar_beq_pad
-        (show bytes[i + 1].toNat % 16 * 4 + bytes[i + 2].toNat / 64 < 64 by omega),
-      alphabetChar_beq_pad (show bytes[i + 2].toNat % 64 < 64 by omega),
-      Bool.false_eq_true, Bool.false_and, Bool.and_false, Bool.false_or, if_false,
-      Option.isNone_some, Bool.and_true, decodeQuad, append_push, ByteArray.append_empty]
-    rw [ih]
-    rw [ofNat_toNat_of_eq
-        (show bytes[i].toNat / 4 * 4 + (bytes[i].toNat % 4 * 16 + bytes[i + 1].toNat / 16) / 16
-          = bytes[i].toNat by omega),
-      ofNat_toNat_of_eq
-        (show (bytes[i].toNat % 4 * 16 + bytes[i + 1].toNat / 16) % 16 * 16
-            + (bytes[i + 1].toNat % 16 * 4 + bytes[i + 2].toNat / 64) / 4
-          = bytes[i + 1].toNat by omega),
-      ofNat_toNat_of_eq
-        (show (bytes[i + 1].toNat % 16 * 4 + bytes[i + 2].toNat / 64) % 4 * 64
-            + bytes[i + 2].toNat % 64
-          = bytes[i + 2].toNat by omega),
-      push3_extract_step h2]
-  next i h h1 h2 =>
-    intro out
-    have b0 : bytes[i].toNat < 256 := UInt8.toNat_lt bytes[i]
-    have b1 : bytes[i + 1].toNat < 256 := UInt8.toNat_lt bytes[i + 1]
-    rw [decodeLoop]
-    simp only [decodeChar?_alphabetChar (show bytes[i].toNat / 4 < 64 by omega),
-      decodeChar?_alphabetChar
-        (show bytes[i].toNat % 4 * 16 + bytes[i + 1].toNat / 16 < 64 by omega),
-      decodeChar?_alphabetChar (show bytes[i + 1].toNat % 16 * 4 < 64 by omega),
-      alphabetChar_beq_pad (show bytes[i + 1].toNat % 16 * 4 < 64 by omega),
-      Bool.false_eq_true, Bool.false_and, Bool.and_false, Bool.false_or, if_false,
-      Option.isNone_some, Bool.and_true, Bool.not_true, Bool.true_and, Bool.and_self,
-      List.isEmpty_nil, if_true, beq_self_eq_true, bne_self_eq_false, Option.isNone_none,
-      decodeLoop, decodeQuad, append_push, ByteArray.append_empty]
-    rw [ofNat_toNat_of_eq
-        (show bytes[i].toNat / 4 * 4 + (bytes[i].toNat % 4 * 16 + bytes[i + 1].toNat / 16) / 16
-          = bytes[i].toNat by omega),
-      ofNat_toNat_of_eq
-        (show (bytes[i].toNat % 4 * 16 + bytes[i + 1].toNat / 16) % 16 * 16
-            + bytes[i + 1].toNat % 16 * 4 / 4
-          = bytes[i + 1].toNat by omega)]
-    rw [← push_extract_step h out, ← push_extract_step h1 (out.push bytes[i]),
-      extract_eq_empty (show bytes.size ≤ i + 1 + 1 by omega), ByteArray.append_empty]
-  next i h h1 =>
-    intro out
-    have b0 : bytes[i].toNat < 256 := UInt8.toNat_lt bytes[i]
-    rw [decodeLoop]
-    simp only [decodeChar?_alphabetChar (show bytes[i].toNat / 4 < 64 by omega),
-      decodeChar?_alphabetChar (show bytes[i].toNat % 4 * 16 < 64 by omega),
-      Bool.false_eq_true, Bool.false_and, Bool.and_false, Bool.false_or, if_false,
-      Option.isNone_some, Bool.and_true, Bool.not_true, Bool.true_and, Bool.and_self,
-      List.isEmpty_nil, if_true, beq_self_eq_true, bne_self_eq_false, Option.isNone_none,
-      decodeLoop, decodeQuad, append_push, ByteArray.append_empty]
-    rw [← push_extract_step h out, extract_eq_empty (show bytes.size ≤ i + 1 by omega),
-      ByteArray.append_empty,
-      ofNat_toNat_of_eq
-        (show bytes[i].toNat / 4 * 4 + bytes[i].toNat % 4 * 16 / 16 = bytes[i].toNat by omega)]
-  next i h =>
-    intro out
-    rw [decodeLoop, extract_eq_empty (by omega), ByteArray.append_empty]
-
-private theorem encodeLoop_length_mod (bytes : ByteArray) (i : Nat) :
-    (encodeLoop bytes i).length % 4 = 0 := by
-  fun_induction encodeLoop bytes i <;> simp_all <;> omega
+-- Optional padding and ignored trailing bits preserve every strict decoding.
+private theorem permissive_of_strict {padding : Padding} {value : String} {bytes : ByteArray}
+    (h : decode? { padding } value = some bytes) :
+    decodeStdPermissive? value = some bytes := by
+  suffices ∀ budget out cs, Internal.decodeAux { padding } budget out cs = .ok bytes →
+      Internal.decodeAux .stdPermissive budget out cs = .ok bytes by
+    have hlen : ¬ value.length > 4 * ((value.length + 2) / 3) := by omega
+    simp only [decodeStdPermissive?, decode?, decodeBounded, Profile.stdPermissive,
+      Bool.false_eq_true, hlen, ↓reduceIte, Except.toOption] at h ⊢
+    split at h
+    · rename_i e
+      cases h
+      exact congrArg Except.toOption (this _ _ _ e)
+    · contradiction
+  intro budget out cs heq
+  fun_induction Internal.decodeAux { padding } budget out cs <;> try contradiction
+  case case1 => exact heq
+  case case12 hd _ _ _ _ hv hb _ _ _ ih =>
+    rw [Internal.decodeAux, ite_eq_right hd]
+    dsimp only
+    rw [ite_eq_right (by exact hv), ite_eq_right hb]
+    exact ih heq
+  all_goals
+    simp [Internal.decodeAux, Internal.readOne, Internal.readTwo, Profile.stdPermissive,
+      not_or, *] at *
+    repeat' first | contradiction | split at heq
+    simp_all <;> rw [ite_eq_right (by omega), ite_eq_right (by omega)]
 
 /-- Base64 decoding inverts the padded encoder. -/
 theorem decodeBytes_encodeBytes (bytes : ByteArray) :
     decodeBytes (encodeBytes bytes) = .ok bytes := by
-  have hpad : paddedInput (encodeBytes bytes) = .ok (encodeBytes bytes) := by
-    unfold paddedInput encodeBytes
-    rw [String.toList_ofList, encodeLoop_length_mod]
-    rfl
-  unfold decodeBytes
-  simp only [bind, Except.bind, hpad]
-  rw [encodeBytes, String.toList_ofList, decodeLoop_encodeLoop, ByteArray.extract_zero_size,
-    ByteArray.empty_append]
+  rw [encodeBytes, decodeBytes, ite_eq_right (by rw [encodeStd_length]; omega),
+    permissive_of_strict (padding := .required) (decodeStd?_encodeStd bytes)]
+  rfl
 
-private theorem dropLeadingPadding_cons_ne {c : Char} (hc : c ≠ '=') (l : List Char) :
-    dropLeadingPadding (c :: l) = c :: l := by
-  rw [dropLeadingPadding.eq_def]
-  split <;> simp_all
-
-private theorem dropLeadingPadding_replicate_append (k : Nat) (l : List Char)
-    (h : ∀ c ∈ l, c ≠ '=') : dropLeadingPadding (List.replicate k '=' ++ l) = l := by
-  induction k with
-  | zero =>
-      cases l with
-      | nil => rfl
-      | cons c rest => exact dropLeadingPadding_cons_ne (h c (by simp)) rest
-  | succ k ih =>
-      rw [List.replicate_succ, List.cons_append, dropLeadingPadding]
-      exact ih
-
-/-- An encoding pass emits a padding-free body followed by at most two `=`
-padding characters, and the two together are a multiple of four long. -/
-private theorem encodeLoop_split (bytes : ByteArray) (i : Nat) :
-    ∃ front k, encodeLoop bytes i = front ++ List.replicate k '=' ∧ k ≤ 2
-      ∧ (∀ c ∈ front, c ≠ '=') ∧ (front.length + k) % 4 = 0 := by
-  fun_induction encodeLoop bytes i
-  next i h h1 h2 ih =>
-    obtain ⟨front, k, heq, hk, hne, hlen⟩ := ih
-    have b0 : bytes[i].toNat < 256 := UInt8.toNat_lt bytes[i]
-    have b1 : bytes[i + 1].toNat < 256 := UInt8.toNat_lt bytes[i + 1]
-    have b2 : bytes[i + 2].toNat < 256 := UInt8.toNat_lt bytes[i + 2]
-    refine ⟨alphabetChar (bytes[i].toNat / 4)
-        :: alphabetChar (bytes[i].toNat % 4 * 16 + bytes[i + 1].toNat / 16)
-        :: alphabetChar (bytes[i + 1].toNat % 16 * 4 + bytes[i + 2].toNat / 64)
-        :: alphabetChar (bytes[i + 2].toNat % 64) :: front, k, by rw [heq]; rfl, hk, ?_, ?_⟩
-    · intro c hc
-      simp only [List.mem_cons] at hc
-      rcases hc with rfl | rfl | rfl | rfl | hc
-      · exact alphabetChar_ne_pad (by omega)
-      · exact alphabetChar_ne_pad (by omega)
-      · exact alphabetChar_ne_pad (by omega)
-      · exact alphabetChar_ne_pad (by omega)
-      · exact hne c hc
-    · simp only [List.length_cons]
-      omega
-  next i h h1 h2 =>
-    have b0 : bytes[i].toNat < 256 := UInt8.toNat_lt bytes[i]
-    have b1 : bytes[i + 1].toNat < 256 := UInt8.toNat_lt bytes[i + 1]
-    refine ⟨[alphabetChar (bytes[i].toNat / 4),
-        alphabetChar (bytes[i].toNat % 4 * 16 + bytes[i + 1].toNat / 16),
-        alphabetChar (bytes[i + 1].toNat % 16 * 4)], 1, rfl, by omega, ?_, by simp⟩
-    intro c hc
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
-    rcases hc with rfl | rfl | rfl
-    · exact alphabetChar_ne_pad (by omega)
-    · exact alphabetChar_ne_pad (by omega)
-    · exact alphabetChar_ne_pad (by omega)
-  next i h h1 =>
-    have b0 : bytes[i].toNat < 256 := UInt8.toNat_lt bytes[i]
-    refine ⟨[alphabetChar (bytes[i].toNat / 4), alphabetChar (bytes[i].toNat % 4 * 16)], 2,
-      rfl, by omega, ?_, by simp⟩
-    intro c hc
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
-    rcases hc with rfl | rfl
-    · exact alphabetChar_ne_pad (by omega)
-    · exact alphabetChar_ne_pad (by omega)
-  next i h =>
-    exact ⟨[], 0, rfl, by omega, by simp, by simp⟩
-
-/-- Base64 decoding inverts the unpadded encoder used for `-bin` metadata:
-the decoder restores the stripped `=` padding before decoding. -/
+/-- Base64 decoding inverts the unpadded encoder used for `-bin` metadata. -/
 theorem decodeBytes_encodeBytesUnpadded (bytes : ByteArray) :
     decodeBytes (encodeBytesUnpadded bytes) = .ok bytes := by
-  obtain ⟨front, k, heq, hk, hne, hlen⟩ := encodeLoop_split bytes 0
-  have hunpadded : encodeBytesUnpadded bytes = String.ofList front := by
-    unfold encodeBytesUnpadded encodeBytes
-    rw [String.toList_ofList, heq, List.reverse_append, List.reverse_replicate,
-      dropLeadingPadding_replicate_append k front.reverse
-        (fun c hc => hne c (List.mem_reverse.mp hc)),
-      List.reverse_reverse]
-  have hpad : ∃ s, paddedInput (encodeBytesUnpadded bytes) = .ok s
-      ∧ s.toList = encodeLoop bytes 0 := by
-    rw [hunpadded]
-    unfold paddedInput
-    rw [String.toList_ofList]
-    match k, hk, hlen with
-    | 0, _, hlen =>
-        refine ⟨String.ofList front, ?_, ?_⟩
-        · rw [show front.length % 4 = 0 from by omega]
-          rfl
-        · rw [String.toList_ofList, heq, List.replicate_zero, List.append_nil]
-    | 1, _, hlen =>
-        refine ⟨String.ofList front ++ "=", ?_, ?_⟩
-        · rw [show front.length % 4 = 3 from by omega]
-          rfl
-        · rw [String.toList_append, String.toList_ofList, heq]
-          rfl
-    | 2, _, hlen =>
-        refine ⟨String.ofList front ++ "==", ?_, ?_⟩
-        · rw [show front.length % 4 = 2 from by omega]
-          rfl
-        · rw [String.toList_append, String.toList_ofList, heq]
-          rfl
-  obtain ⟨s, hs, hlist⟩ := hpad
-  unfold decodeBytes
-  simp only [bind, Except.bind, hs]
-  rw [hlist, decodeLoop_encodeLoop, ByteArray.extract_zero_size, ByteArray.empty_append]
+  rw [encodeBytesUnpadded, decodeBytes, ite_eq_right (by rw [encodeStdUnpadded_length]; omega),
+    permissive_of_strict (padding := .omitted) (decodeStdUnpadded?_encodeStdUnpadded bytes)]
+  rfl
 
 end Base64
 

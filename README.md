@@ -7,7 +7,9 @@ protobuf codegen wired into Bazel, TLS 1.3 termination, and health + reflection
 services. It uses [`http2-lean`](https://github.com/pb64-lean/http2-lean) for
 generic HTTP/2, HPACK, network-runtime, trust-anchor, and TLS-session
 foundations, and [`tls13-lean`](https://github.com/pb64-lean/tls13-lean) for
-TLS 1.3 and cryptography. The Bazel module is named **`rules_lean_grpc`**.
+TLS 1.3 and cryptography. [`lean-common-utils`](https://github.com/pb64-lean/lean-common-utils)
+supplies endian, Base64, hex and percent-encoding helpers. The Bazel module is
+named **`rules_lean_grpc`**.
 
 The gRPC message framing, metadata, status, RPC lifecycle, deadlines, and
 cancellation layers are implemented in Lean in this repository. Its only
@@ -600,6 +602,7 @@ Use the same gRPC revision for all three modules, their dependency overrides
 and the Lean toolchain. For the TLS features in this checkout, follow the
 [service example](examples/grpc_service/MODULE.bazel) and adjust its three
 `local_path_override` paths relative to your root module. This checkout pins
+[`lean-common-utils` at `1127e34`](https://github.com/pb64-lean/lean-common-utils/tree/1127e3438dcabe2920224714008a75466d5ea123),
 [`http2-lean` at `5350b5c`](https://github.com/pb64-lean/http2-lean/tree/5350b5c1be849925dad797f0bd4966588a3839ed)
 and [`tls13-lean` at `025ec49`](https://github.com/pb64-lean/tls13-lean/tree/025ec49c68e3a6ef5f1745d3e3e52258b44a54c7).
 
@@ -646,7 +649,7 @@ archive_override(
 ```
 
 Bazel reads overrides only from the consumer's root module. Copy the
-`archive_override` blocks for `rules_lean`, `http2-lean` and `tls13-lean` from
+`archive_override` blocks for `rules_lean`, `lean-common-utils`, `http2-lean` and `tls13-lean` from
 the [module definition](MODULE.bazel) into that module. Register the
 Lean 4.35.0 toolchain from `@rules_lean_grpc//nix:toolchain.nix` as shown in
 the [service example](examples/grpc_service/MODULE.bazel).
@@ -742,7 +745,7 @@ do not establish end-to-end correctness of the server loop or imported code.
   `tls13-lean` shim. The HACL\* cryptographic
   primitives themselves carry externally machine-verified correctness proofs;
   the shims and `@[extern]` bindings do not.
-- **External dependencies**: `http2-lean`, `tls13-lean`, zlib (Bazel module), the vendored
+- **External dependencies**: `lean-common-utils`, `http2-lean`, `tls13-lean`, zlib (Bazel module), the vendored
   [Lean-zh/protobuf](https://github.com/Lean-zh/protobuf) runtime/plugin
   (Apache-2.0, `third_party/Lean-zh/`), grpc-proto's standard Health and
   Reflection schemas (Apache-2.0), and the Lean compiler/runtime.

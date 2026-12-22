@@ -24,6 +24,14 @@ archive_override(
     urls = ["https://github.com/pb64-lean/rules_lean/archive/adb58bc254ef17660fe151877ec87247eda17756.tar.gz"],
 )
 
+bazel_dep(name = "lean-common-utils", version = "0.1.0", repo_name = "lean_common_utils")
+archive_override(
+    module_name = "lean-common-utils",
+    integrity = "sha256-Nh+ief3YtcykINvzv3fBifQQxXNXCIyzR+IXv6gaxvM=",
+    strip_prefix = "lean-common-utils-1127e3438dcabe2920224714008a75466d5ea123",
+    urls = ["https://github.com/pb64-lean/lean-common-utils/archive/1127e3438dcabe2920224714008a75466d5ea123.tar.gz"],
+)
+
 # HTTP/2 framing, HPACK, and the shared transport runtime.
 bazel_dep(name = "http2-lean", version = "0.1.0", repo_name = "http2_lean")
 archive_override(
